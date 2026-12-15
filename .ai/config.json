@@ -1,0 +1,11 @@
+{
+  "validation": {
+    "target_python": "py314",
+    "disabled_rules": [
+      "FAIL-FAST-SILENT-EXCEPT"
+    ],
+    "test_paths": [
+      "tests/"
+    ]
+  }
+}

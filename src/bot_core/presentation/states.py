@@ -1,0 +1,33 @@
+"""Core Finite State Machine (FSM) state groups.
+
+Responsibility:
+    Defines strict `StatesGroup` definitions for multi-step core template flows:
+    - `AdminBroadcastState`: media/text broadcast composition and confirmation.
+    - `AdminUserSearchState`: searching users by Telegram ID, `@username`, or name.
+
+Invariants:
+    - Every FSM flow must be cleanly escapable via `/cancel` or the Cancel button.
+
+Dependencies:
+    aiogram.fsm.state.
+
+Extension Point:
+    Add feature-specific `StatesGroup` classes here or in dedicated modules per domain.
+"""
+
+from __future__ import annotations
+
+from aiogram.fsm.state import State, StatesGroup
+
+
+class AdminBroadcastState(StatesGroup):
+    """Two-step FSM for composing and confirming an admin broadcast."""
+
+    waiting_content = State()
+    confirm = State()
+
+
+class AdminUserSearchState(StatesGroup):
+    """Single-step FSM for searching a user in the admin panel."""
+
+    waiting_query = State()

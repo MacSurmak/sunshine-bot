@@ -1,0 +1,118 @@
+"""Pydantic v2 schema defining every UI string key across all supported languages.
+
+Responsibility:
+    Serves as the typed Single Source of Truth (SSOT) for the presentation layer:
+    every user-facing text, button label, and command description must be declared
+    as a field on one of these frozen models.
+
+Invariants:
+    - `extra="forbid"` rejects undeclared or misspelled YAML keys at boot time.
+    - All fields are non-empty strings.
+
+Dependencies:
+    pydantic.
+
+Extension Point:
+    Add a new frozen section model (e.g. `WeatherLexicon`) and attach it to
+    `LexiconSchema`, then add `locales/{lang}/weather.yaml` for each language.
+"""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class _LexiconSection(BaseModel):
+    """Base frozen section rejecting extra keys."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class CommonLexicon(_LexiconSection):
+    """Core user-facing commands, menus, timezone selector, and navigation buttons."""
+
+    cmd_start_desc: str = Field(min_length=1)
+    cmd_help_desc: str = Field(min_length=1)
+    cmd_lang_desc: str = Field(min_length=1)
+    cmd_cancel_desc: str = Field(min_length=1)
+    cmd_admin_desc: str = Field(min_length=1)
+
+    main_menu_title: str = Field(min_length=1)
+    invite_activated: str = Field(min_length=1)
+    invite_invalid: str = Field(min_length=1)
+    help_text: str = Field(min_length=1)
+    lang_choose: str = Field(min_length=1)
+    lang_updated: str = Field(min_length=1)
+    cancel_done: str = Field(min_length=1)
+    cancel_nothing: str = Field(min_length=1)
+    fallback_hint: str = Field(min_length=1)
+
+    btn_help: str = Field(min_length=1)
+    btn_lang: str = Field(min_length=1)
+    btn_admin: str = Field(min_length=1)
+    btn_back_main: str = Field(min_length=1)
+    btn_cancel: str = Field(min_length=1)
+    btn_lang_ru: str = Field(min_length=1)
+    btn_lang_en: str = Field(min_length=1)
+
+
+class AdminLexicon(_LexiconSection):
+    """Administrator panel texts, user management, search, invites, broadcast, and alerts."""
+
+    panel_title: str = Field(min_length=1)
+    users_title: str = Field(min_length=1)
+    users_empty: str = Field(min_length=1)
+    user_search_prompt: str = Field(min_length=1)
+    user_search_empty: str = Field(min_length=1)
+    user_search_results: str = Field(min_length=1)
+    user_card: str = Field(min_length=1)
+    user_toggled: str = Field(min_length=1)
+    user_ban_updated: str = Field(min_length=1)
+    invites_title: str = Field(min_length=1)
+    invites_empty: str = Field(min_length=1)
+    invite_created: str = Field(min_length=1)
+    invite_revoked: str = Field(min_length=1)
+    broadcast_prompt: str = Field(min_length=1)
+    broadcast_confirm: str = Field(min_length=1)
+    broadcast_done: str = Field(min_length=1)
+    alert_error_title: str = Field(min_length=1)
+
+    btn_users: str = Field(min_length=1)
+    btn_invites: str = Field(min_length=1)
+    btn_invite: str = Field(min_length=1)
+    btn_broadcast: str = Field(min_length=1)
+    btn_search_user: str = Field(min_length=1)
+    btn_ban: str = Field(min_length=1)
+    btn_unban: str = Field(min_length=1)
+    btn_grant_access: str = Field(min_length=1)
+    btn_revoke_access: str = Field(min_length=1)
+    btn_back_users: str = Field(min_length=1)
+    btn_confirm_send: str = Field(min_length=1)
+    btn_back_admin: str = Field(min_length=1)
+    status_active: str = Field(min_length=1)
+    status_blocked: str = Field(min_length=1)
+    status_banned: str = Field(min_length=1)
+    status_unbanned: str = Field(min_length=1)
+    status_yes: str = Field(min_length=1)
+    status_no: str = Field(min_length=1)
+
+
+class ErrorsLexicon(_LexiconSection):
+    """Access control, ban, rate-limit, and unexpected error messages."""
+
+    access_denied: str = Field(min_length=1)
+    access_denied_alert: str = Field(min_length=1)
+    user_banned: str = Field(min_length=1)
+    user_banned_alert: str = Field(min_length=1)
+    admin_only: str = Field(min_length=1)
+    throttling_warning: str = Field(min_length=1)
+    callback_locked: str = Field(min_length=1)
+    unexpected_error: str = Field(min_length=1)
+
+
+class LexiconSchema(_LexiconSection):
+    """Complete typed UI string bundle for a single language."""
+
+    common: CommonLexicon
+    admin: AdminLexicon
+    errors: ErrorsLexicon

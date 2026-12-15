@@ -1,0 +1,94 @@
+# ==============================================================================
+# NON-SECRET RUNTIME CONFIGURATION (validated via Pydantic v2 at startup)
+# Copy this file to `config.yaml` and adjust values for your bot.
+# All secrets (BOT_TOKEN, DB_*, REDIS_URL, ENCRYPTION_KEY, WEBHOOK_SECRET,
+# TELEGRAM_API_ID, TELEGRAM_API_HASH) belong strictly in .env.
+# ==============================================================================
+
+app:
+  # Human-readable bot/project name shown in startup logs
+  name: "tg-bot-template"
+  # Default IANA timezone for scheduler cron jobs and new users' initial timezone
+  # (all timestamps in DB and internal Python logic are stored strictly in UTC)
+  timezone: "Europe/Moscow"
+  # Loguru level: TRACE | DEBUG | INFO | SUCCESS | WARNING | ERROR | CRITICAL
+  log_level: "INFO"
+  # Optional path for rotating gzipped log file (e.g. "logs/bot.log"); empty = stderr only
+  log_file: ""
+
+telegram:
+  # Telegram numeric user IDs granted ADMIN role automatically (find yours via @userinfobot)
+  admin_ids:
+    - 123456789
+  # Fallback interface language when a user's Telegram language is not in supported_languages
+  default_language: "ru"
+  # Enabled locale folders under `locales/` (remove "en" if building a single-language RU bot)
+  supported_languages:
+    - "ru"
+    - "en"
+  # Access control policy enforced by AuthMiddleware:
+  # - "open":        anyone can use the bot immediately
+  # - "whitelist":   only admins and manually authorized users (via /admin -> Users)
+  # - "invite_only": unauthorized users need a single-use `/start inv_<token>` link
+  auth_mode: "open"
+  # Set true to route Bot API through the local sidecar (`http://telegram-bot-api:8081`)
+  # for 2000 MB file uploads/downloads. Requires TELEGRAM_API_ID & TELEGRAM_API_HASH in .env
+  # and starting via `make up-local-api`.
+  use_local_api: false
+
+throttling:
+  # Minimum milliseconds between consecutive inline button clicks per user (anti-double-click)
+  callback_lock_ms: 500
+  # Sliding window in seconds for counting rapid user messages (steps 1 and 2)
+  message_window_sec: 3
+  # Mute duration in seconds after a user exceeds the 3-message flood threshold
+  message_ban_sec: 10
+  # Minimum seconds between flood warning notices sent to the same user
+  message_warn_cooldown_sec: 10
+
+redis:
+  # Expiration for aiogram FSM state keys in seconds (86400 = 24h prevents stale state leaks)
+  fsm_state_ttl_sec: 86400
+  # Expiration for aiogram FSM data payloads in seconds
+  fsm_data_ttl_sec: 86400
+  # Minimum seconds between `users.last_seen_at` DB writes per user (prevents write spam)
+  last_seen_debounce_sec: 300
+  # Minimum seconds between repeated admin error alerts for the same exception class
+  error_alert_debounce_sec: 60
+
+database:
+  # SQLAlchemy async connection pool size (ignored automatically for SQLite DSNs)
+  pool_size: 5
+  # Temporary extra connections allowed above pool_size under burst load
+  max_overflow: 10
+  # Seconds to wait for a free connection from the pool before raising TimeoutError
+  pool_timeout_sec: 30
+  # Seconds before recycling idle connections to prevent stale TCP sockets
+  pool_recycle_sec: 300
+  # Set true only during local SQL debugging to log every generated SQL statement
+  echo_sql: false
+
+webhook:
+  # false = long-polling (recommended for most bots); true = aiohttp webhook server
+  # Note: set WEBHOOK_SECRET in .env for the X-Telegram-Bot-Api-Secret-Token header.
+  enabled: false
+  # Public HTTPS base URL (required when enabled: true), e.g. "https://bot.example.com"
+  base_url: ""
+  # HTTP path mounted on the webhook server
+  path: "/webhook/telegram"
+  # Internal bind host inside the container
+  host: "0.0.0.0"
+  # Internal bind port for incoming Telegram webhook POST requests
+  port: 8080
+
+health:
+  # Exposes /health/live and /health/ready for Docker and Kubernetes probes
+  enabled: true
+  host: "0.0.0.0"
+  port: 8081
+
+scheduler:
+  # Enables APScheduler for cron jobs and one-off timers
+  enabled: true
+  # Set true when scaling to multiple webhook replicas and running `scheduler_entry.py` separately
+  standalone_mode: false

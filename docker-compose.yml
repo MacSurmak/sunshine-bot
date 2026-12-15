@@ -1,0 +1,100 @@
+services:
+  # ============================================================================
+  # Internal Redis 8 sidecar (ALWAYS active, strictly private to bot_internal)
+  # Stores FSM states/data (with TTL), active UI screen IDs (AOF persistent),
+  # throttling counters, and debounce locks. Never exposed on host ports.
+  # ============================================================================
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - bot_internal
+
+  # ============================================================================
+  # Optional local PostgreSQL 18 (enabled ONLY via `--profile local-db`)
+  # Reads the exact same DB_NAME / DB_USER / DB_PASSWORD variables as the bot.
+  # Without this profile, set DB_HOST in .env to your external homelab PG 18.
+  # ============================================================================
+  postgres:
+    image: postgres:18-alpine
+    profiles: ["local-db"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-bot_db}
+      POSTGRES_USER: ${DB_USER:-bot_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-bot_pass}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - bot_internal
+
+  # ============================================================================
+  # Optional Local Telegram Bot API Server (enabled ONLY via `--profile local-api`)
+  # Lifts Telegram's 50 MB upload / 20 MB download caps to 2000 MB natively on
+  # aiogram without any user session. Set TELEGRAM_API_ID & TELEGRAM_API_HASH in
+  # .env, set `telegram.use_local_api: true` in config.yaml, and run `make up-local-api`.
+  # ============================================================================
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    profiles: ["local-api"]
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - tg_bot_api_data:/var/lib/telegram-bot-api
+    networks:
+      - bot_internal
+
+  # ============================================================================
+  # Main Telegram Bot Service
+  # ============================================================================
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data
+      - tg_bot_api_data:/var/lib/telegram-bot-api
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+        required: false
+      telegram-bot-api:
+        condition: service_started
+        required: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - bot_internal
+
+volumes:
+  redis_data:
+  postgres_data:
+  tg_bot_api_data:
+
+networks:
+  bot_internal:
+    driver: bridge

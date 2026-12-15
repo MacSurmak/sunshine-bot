@@ -1,0 +1,33 @@
+name: CI Quality Gate
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.14
+        run: uv python install 3.14
+
+      - name: Install project and dev dependencies
+        run: |
+          uv venv .venv --python 3.14
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Ruff lint check
+        run: .venv/bin/ruff check src tests migrations
+
+      - name: Mypy strict type check
+        run: .venv/bin/mypy src
+
+      - name: Pytest with coverage
+        run: .venv/bin/pytest --cov=bot_core --cov-report=term-missing

@@ -1,0 +1,11 @@
+{
+  "pythonVersion": "3.14",
+  "include": [
+    "src",
+    "migrations",
+    "tests"
+  ],
+  "extraPaths": [
+    "src"
+  ]
+}
