@@ -29,10 +29,11 @@ from redis.asyncio import Redis
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.base import Base
 from bot_core.domain.models import Invite, User
+from bot_core.domain.sunshine import ContextNote, DailyDigest, ShortlistLog
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.lexicon.loader import LexiconRegistry, load_lexicon
 
-__all__: Final[tuple[str, ...]] = ("PROJECT_ROOT", "Invite", "User")
+__all__: Final[tuple[str, ...]] = ("PROJECT_ROOT", "ContextNote", "DailyDigest", "Invite", "ShortlistLog", "User")
 
 PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 
@@ -45,6 +46,8 @@ def test_settings() -> Settings:
         env={
             "BOT_TOKEN": "123456:TEST_TOKEN_VALUE",
             "REDIS_URL": "redis://localhost:6379/0",
+            "OPENWEATHER_API_KEY": "test_owm_key",
+            "LLM_API_KEY": "sk-test_llm_key",
         },
         db_dsn_override="sqlite+aiosqlite:///:memory:",
     )

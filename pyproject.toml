@@ -3,9 +3,9 @@ requires = ["setuptools>=80.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tg-bot-template"
-version = "1.4.0"
-description = "Production-ready, strictly typed aiogram 3.x Telegram bot template (Python 3.14+)"
+name = "sunshine-bot"
+version = "0.1.0"
+description = "Personal morning digest, hyperlocal weather, and adaptive nickname Telegram bot (Python 3.14+)"
 requires-python = ">=3.14"
 dependencies = [
     "aiogram>=3.34.0,<4.0.0",
@@ -21,6 +21,7 @@ dependencies = [
     "aiohttp>=3.14.5",
     "httpx>=0.29.0",
     "cryptography>=51.0.1",
+    "numpy>=2.2.0",
 ]
 
 [project.optional-dependencies]

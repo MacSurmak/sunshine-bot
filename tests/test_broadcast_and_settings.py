@@ -148,6 +148,8 @@ def test_load_settings_fails_fast_on_missing_token_and_local_api_creds(tmp_path:
         "DB_USER": "bot_user",
         "DB_PASSWORD": "secret",
         "REDIS_URL": "redis://localhost:6379/0",
+        "OPENWEATHER_API_KEY": "test_owm_key",
+        "LLM_API_KEY": "sk-test_llm_key",
     }
     with pytest.raises(StartupValidationError):
         load_settings(config_path=PROJECT_ROOT / "config.example.yaml", env=base_db_env)
@@ -188,6 +190,8 @@ def test_load_settings_accepts_optional_encryption_key_and_webhook_secret() -> N
         "DB_USER": "bot_user",
         "DB_PASSWORD": "secret",
         "REDIS_URL": "redis://localhost:6379/0",
+        "OPENWEATHER_API_KEY": "test_owm_key",
+        "LLM_API_KEY": "sk-test_llm_key",
     }
     without_optional = load_settings(
         config_path=PROJECT_ROOT / "config.example.yaml",

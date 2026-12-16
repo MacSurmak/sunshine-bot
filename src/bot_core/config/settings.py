@@ -6,14 +6,14 @@ Responsibility:
     fail-fast before any service starts.
 
 Invariants:
-    - Secrets (`BOT_TOKEN`, `DB_*`, `REDIS_URL`, optional `ENCRYPTION_KEY`,
-      `WEBHOOK_SECRET`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`) MUST come exclusively
-      from environment variables; never stored in `config.yaml`.
+    - Secrets (`BOT_TOKEN`, `DB_*`, `REDIS_URL`, `OPENWEATHER_API_KEY`, `LLM_API_KEY`,
+      optional `ENCRYPTION_KEY`, `WEBHOOK_SECRET`, `TELEGRAM_API_ID`,
+      `TELEGRAM_API_HASH`) MUST come exclusively from environment variables;
+      never stored in `config.yaml`.
     - Single uniform DB configuration format (`DB_HOST`, `DB_PORT`, `DB_NAME`,
       `DB_USER`, `DB_PASSWORD`) for both local compose Postgres and external PG 18.
-    - When `telegram.use_local_api` is true, `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`
-      are enforced fail-fast at startup.
-    - Zero fallback defaults for required secrets (`NO-ENV-FALLBACK`).
+    - Model generation parameters (temperature, top_p) live in OpenWebUI defaults
+      and are intentionally omitted from `LlmSettings`.
     - All settings models are frozen (`ConfigDict(frozen=True, extra="forbid")`).
 
 Dependencies:
@@ -21,7 +21,7 @@ Dependencies:
     bot_core.domain.exceptions.
 
 Extension Point:
-    Add new nested frozen Pydantic models (e.g. `LlmSettings`, `WeatherSettings`)
+    Add new nested frozen Pydantic models (e.g. `ImmichSettings`, `CartographySettings`)
     to `Settings` and declare matching sections in `config.example.yaml`.
 """
 
@@ -124,6 +124,52 @@ class TelegramSettings(_StrictModel):
         return self
 
 
+class WeatherHomeSettings(_StrictModel):
+    """Hyperlocal coordinate anchor for home weather (e.g. MSU Main Building)."""
+
+    label: str = Field(min_length=1)
+    lat: float = Field(ge=-90.0, le=90.0)
+    lon: float = Field(ge=-180.0, le=180.0)
+
+
+class WeatherCitySettings(_StrictModel):
+    """Additional named city for weather comparisons and quick lookup."""
+
+    label: str = Field(min_length=1)
+    query: str = Field(min_length=1)
+
+
+class WeatherSettings(_StrictModel):
+    """OpenWeatherMap locations and request timeout settings."""
+
+    home: WeatherHomeSettings
+    extra_cities: tuple[WeatherCitySettings, ...]
+    timeout_sec: int = Field(ge=3, le=60)
+
+
+class LlmSettings(_StrictModel):
+    """OpenWebUI / OpenAI-compatible gateway settings (model params stay in OpenWebUI)."""
+
+    base_url: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    timeout_sec: int = Field(ge=10, le=300)
+    max_tool_steps: int = Field(ge=2, le=12)
+    enable_web_search: bool
+    knowledge_collection_id: str
+
+
+class DigestSettings(_StrictModel):
+    """Scheduled morning digest and blind nickname shortlist parameters."""
+
+    morning_hour: int = Field(ge=0, le=23)
+    morning_minute: int = Field(ge=0, le=59)
+    target_telegram_id: int = Field(ge=0)
+    space_path: str = Field(min_length=1)
+    taste_count: int = Field(ge=1, le=50)
+    explore_count: int = Field(ge=1, le=50)
+    history_context_days: int = Field(ge=1, le=30)
+
+
 class ThrottlingSettings(_StrictModel):
     """Rate-limiting thresholds for callback double-clicks and message flooding."""
 
@@ -190,6 +236,8 @@ class SecretsSettings(_StrictModel):
     bot_token: SecretStr
     db_dsn: SecretStr
     redis_url: SecretStr
+    openweather_api_key: SecretStr
+    llm_api_key: SecretStr
     encryption_key: SecretStr | None = None
     webhook_secret: SecretStr | None = None
     telegram_api_id: SecretStr | None = None
@@ -201,6 +249,9 @@ class _YamlRootSettings(_StrictModel):
 
     app: AppSettings
     telegram: TelegramSettings
+    weather: WeatherSettings
+    llm: LlmSettings
+    digest: DigestSettings
     throttling: ThrottlingSettings
     redis: RedisSettings
     database: DatabaseSettings
@@ -214,6 +265,9 @@ class Settings(_StrictModel):
 
     app: AppSettings
     telegram: TelegramSettings
+    weather: WeatherSettings
+    llm: LlmSettings
+    digest: DigestSettings
     throttling: ThrottlingSettings
     redis: RedisSettings
     database: DatabaseSettings
@@ -328,6 +382,8 @@ def load_settings(
             bot_token=SecretStr(_require_env(source_env, "BOT_TOKEN")),
             db_dsn=SecretStr(db_dsn),
             redis_url=SecretStr(_require_env(source_env, "REDIS_URL")),
+            openweather_api_key=SecretStr(_require_env(source_env, "OPENWEATHER_API_KEY")),
+            llm_api_key=SecretStr(_require_env(source_env, "LLM_API_KEY")),
             encryption_key=_optional_env(source_env, "ENCRYPTION_KEY"),
             webhook_secret=_optional_env(source_env, "WEBHOOK_SECRET"),
             telegram_api_id=tg_api_id,
@@ -340,6 +396,9 @@ def load_settings(
     return Settings(
         app=yaml_cfg.app,
         telegram=yaml_cfg.telegram,
+        weather=yaml_cfg.weather,
+        llm=yaml_cfg.llm,
+        digest=yaml_cfg.digest,
         throttling=yaml_cfg.throttling,
         redis=yaml_cfg.redis,
         database=yaml_cfg.database,
