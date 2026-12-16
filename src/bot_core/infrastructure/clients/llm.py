@@ -1,0 +1,230 @@
+"""Async OpenWebUI / OpenAI-compatible chat completions client with tool-calling support.
+
+Responsibility:
+    Sends stateless Chat Completions requests to OpenWebUI (`/api/chat/completions`)
+    or any OpenAI-compatible gateway using the shared `httpx.AsyncClient`.
+
+Invariants:
+    - Never overrides model generation parameters (`temperature`, `top_p`, etc.) so
+      OpenWebUI workspace model defaults remain the single source of truth.
+    - When `enable_web_search` is True on a call, passes `features.web_search=True`
+      and `params.function_calling="legacy"` per OpenWebUI stateless API contract.
+    - Zero `Any` annotations; uses explicit recursive JSON value type aliases.
+
+Dependencies:
+    http, json, typing, dataclasses, httpx, pydantic, bot_core.domain.exceptions.
+
+Extension Point:
+    Attach OpenWebUI `files` (`Knowledge` collections) via `knowledge_collection_id`
+    or add new OpenAI tool schemas in application services.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from http import HTTPStatus
+from typing import Final
+
+import httpx
+from pydantic import BaseModel, ConfigDict, SecretStr
+
+from bot_core.domain.exceptions import DomainError
+
+type JsonPrimitive = str | int | float | bool | None
+type JsonValue = JsonPrimitive | list[JsonValue] | dict[str, JsonValue]
+type ChatMessage = dict[str, JsonValue]
+type ToolSchema = dict[str, JsonValue]
+
+_EMPTY_ARGS: Final[str] = "{}"
+
+
+class LlmClientError(DomainError):
+    """Raised when the OpenWebUI / LLM gateway returns an error or invalid payload."""
+
+
+class _ApiToolFunction(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    name: str
+    arguments: str = _EMPTY_ARGS
+
+
+class _ApiToolCall(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: str
+    type: str = "function"
+    function: _ApiToolFunction
+
+
+class _ApiChoiceMessage(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    role: str = "assistant"
+    content: str | None = None
+    tool_calls: tuple[_ApiToolCall, ...] | None = None
+
+
+class _ApiChoice(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    message: _ApiChoiceMessage
+    finish_reason: str | None = None
+
+
+class _ApiResponse(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    choices: tuple[_ApiChoice, ...]
+
+
+@dataclass(frozen=True)
+class LlmToolCall:
+    """Normalized function call requested by the model."""
+
+    call_id: str
+    name: str
+    arguments: dict[str, JsonValue]
+    raw_arguments: str
+
+
+@dataclass(frozen=True)
+class LlmResponse:
+    """Parsed assistant turn from OpenWebUI / OpenAI Chat Completions."""
+
+    content: str
+    finish_reason: str
+    tool_calls: tuple[LlmToolCall, ...]
+
+    def to_assistant_message(self) -> ChatMessage:
+        """Converts this response back into a valid OpenAI `assistant` history message."""
+        if not self.tool_calls:
+            return {"role": "assistant", "content": self.content}
+        serialized_calls: list[JsonValue] = [
+            {
+                "id": tc.call_id,
+                "type": "function",
+                "function": {"name": tc.name, "arguments": tc.raw_arguments},
+            }
+            for tc in self.tool_calls
+        ]
+        return {
+            "role": "assistant",
+            "content": self.content if self.content else None,
+            "tool_calls": serialized_calls,
+        }
+
+
+def make_tool_result_message(call_id: str, payload: dict[str, JsonValue]) -> ChatMessage:
+    """Builds a standard OpenAI `tool` role message for the next loop iteration."""
+    return {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": json.dumps(payload, ensure_ascii=False),
+    }
+
+
+def _parse_tool_args(raw: str) -> dict[str, JsonValue]:
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        msg = f"Invalid JSON in tool arguments: {exc}"
+        raise LlmClientError(msg) from exc
+    if not isinstance(parsed, dict):
+        msg = "Tool call arguments must decode to a JSON object"
+        raise LlmClientError(msg)
+    return parsed
+
+
+class OpenWebUiClient:
+    """Async OpenWebUI Chat Completions client preserving model defaults."""
+
+    def __init__(
+        self,
+        http_client: httpx.AsyncClient,
+        *,
+        base_url: str,
+        api_key: SecretStr,
+        model: str,
+        timeout_sec: float = 120.0,
+        knowledge_collection_id: str = "",
+    ) -> None:
+        self._http = http_client
+        self._base_url = base_url
+        self._api_key = api_key
+        self._model = model
+        self._timeout_sec = timeout_sec
+        self._knowledge_collection_id = knowledge_collection_id.strip()
+
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        tools: list[ToolSchema] | None = None,
+        use_web_search: bool = False,
+        use_knowledge: bool = False,
+    ) -> LlmResponse:
+        """Executes a single Chat Completions turn against OpenWebUI."""
+        payload: dict[str, JsonValue] = {
+            "model": self._model,
+            "messages": list(messages),
+        }
+        if tools:
+            payload["tools"] = list(tools)
+            payload["tool_choice"] = "auto"
+
+        features: dict[str, JsonValue] = {}
+        if use_web_search:
+            features["web_search"] = True
+        if features:
+            payload["features"] = features
+
+        if use_knowledge and self._knowledge_collection_id:
+            payload["files"] = [{"type": "collection", "id": self._knowledge_collection_id}]
+
+        if use_web_search or (use_knowledge and self._knowledge_collection_id):
+            payload["params"] = {"function_calling": "legacy"}
+
+        headers = {
+            "Authorization": f"Bearer {self._api_key.get_secret_value()}",
+            "Content-Type": "application/json",
+        }
+        try:
+            response = await self._http.post(
+                self._base_url,
+                json=payload,
+                headers=headers,
+                timeout=self._timeout_sec,
+            )
+        except httpx.HTTPError as exc:
+            msg = f"OpenWebUI request failed: {exc}"
+            raise LlmClientError(msg) from exc
+
+        if response.status_code != HTTPStatus.OK:
+            msg = f"OpenWebUI returned HTTP {response.status_code}: {response.text[:300]}"
+            raise LlmClientError(msg)
+
+        parsed = _ApiResponse.model_validate(response.json())
+        if not parsed.choices:
+            msg = "OpenWebUI returned empty choices list"
+            raise LlmClientError(msg)
+
+        choice = parsed.choices[0]
+        raw_calls = choice.message.tool_calls or ()
+        tool_calls = tuple(
+            LlmToolCall(
+                call_id=tc.id,
+                name=tc.function.name,
+                arguments=_parse_tool_args(tc.function.arguments),
+                raw_arguments=tc.function.arguments,
+            )
+            for tc in raw_calls
+        )
+        return LlmResponse(
+            content=(choice.message.content or "").strip(),
+            finish_reason=choice.finish_reason or "stop",
+            tool_calls=tool_calls,
+        )

@@ -1,0 +1,548 @@
+"""Pure-numpy multi-modal nickname sampler (v3.1) over precomputed OpenCorpora `.npz`.
+
+Responsibility:
+    Loads the precomputed `nicknames_space.npz` artifact once at startup (zero pickle,
+    zero runtime ML) and samples diversified blind shortlists combining reaction-calibrated
+    taste matches (CSLS + LogSumExp + MMR) with fresh random exploration.
+
+Invariants:
+    - Zero runtime ML dependencies (`numpy` only).
+    - `sample_blind_shortlist` shuffles taste and explore candidates and strips the
+      `source` tag from the LLM-facing list while keeping `word -> source` for DB logging.
+    - Strictly typed (`mypy --strict`) with immutable `MappingProxyType` lookup maps.
+
+Dependencies:
+    dataclasses, json, pathlib, types, typing, numpy, bot_core.domain.exceptions.
+
+Extension Point:
+    Tune `SamplerConfig` hyperparameters via `config.yaml` (`digest.taste_count`,
+    `digest.explore_count`).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Final
+
+import numpy as np
+import numpy.typing as npt
+
+from bot_core.domain.exceptions import DomainError
+
+REQUIRED_SPACE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "words",
+        "lemmas",
+        "gender",
+        "number",
+        "is_indeclinable",
+        "zipf",
+        "E",
+        "r_k",
+        "b_init",
+        "meta_json",
+    }
+)
+
+GENDER_LABELS: Final[MappingProxyType[int, str]] = MappingProxyType(
+    {
+        0: "masc",
+        1: "femn",
+        2: "neut",
+        3: "none",
+    }
+)
+NUMBER_LABELS: Final[MappingProxyType[int, str]] = MappingProxyType(
+    {
+        0: "sing",
+        1: "plur",
+    }
+)
+
+ABSTRACT_SUFFIXES: Final[tuple[str, ...]] = (
+    "ость",
+    "есть",
+    "ение",
+    "ание",
+    "яние",
+    "тие",
+    "ция",
+    "сия",
+    "ство",
+    "изм",
+)
+
+SOURCE_TASTE: Final[str] = "taste"
+SOURCE_EXPLORE: Final[str] = "explore"
+
+HEART_WEIGHT: Final[float] = 1.0
+LAUGH_WEIGHT: Final[float] = 0.8
+DISLIKE_WEIGHT: Final[float] = 1.0
+
+_EPS_STD: Final[float] = 1e-12
+_MIN_EXP_WEIGHT: Final[float] = 1e-6
+_TANH_SCALE: Final[float] = 2.0
+_LSE_SHARPNESS: Final[float] = 2.5
+_RECENT_WINDOW_DAYS: Final[float] = 180.0
+_PREFERRED_MAX_LEN: Final[int] = 10
+_LONG_WORD_STEP_PENALTY: Final[float] = 0.30
+_ABSTRACT_SUFFIX_PENALTY: Final[float] = 1.30
+_FAMILIARITY_CENTER_ZIPF: Final[float] = 2.6
+_FAMILIARITY_SCALE_ZIPF: Final[float] = 0.45
+
+
+class SamplerError(DomainError):
+    """Raised when space loading or shortlist sampling fails."""
+
+
+@dataclass(frozen=True)
+class NicknameSpace:
+    """In-memory precomputed Russian noun embedding space loaded from `.npz`."""
+
+    words: npt.NDArray[np.str_]
+    lemmas: npt.NDArray[np.str_]
+    gender: npt.NDArray[np.int8]
+    number: npt.NDArray[np.int8]
+    is_indeclinable: npt.NDArray[np.bool_]
+    zipf: npt.NDArray[np.float32]
+    semantic: npt.NDArray[np.float32]
+    r_k: npt.NDArray[np.float32]
+    b_init: npt.NDArray[np.float32]
+    form_penalty: npt.NDArray[np.float32]
+    familiarity: npt.NDArray[np.float32]
+    meta: MappingProxyType[str, str | int | float]
+    word_to_index: MappingProxyType[str, int]
+
+
+@dataclass(frozen=True)
+class ReactionRecord:
+    """Weighted historical user reaction on a specific dictionary word index."""
+
+    word_index: int
+    weight: float
+    age_days: float
+
+
+@dataclass(frozen=True)
+class SamplerState:
+    """Snapshot of shown history, likes/dislikes, and temporary cooldown exclusions."""
+
+    shown_indices: tuple[int, ...]
+    shown_age_days: tuple[float, ...]
+    likes: tuple[ReactionRecord, ...]
+    dislikes: tuple[ReactionRecord, ...]
+    session_excluded: frozenset[int]
+
+
+@dataclass(frozen=True)
+class SamplerConfig:
+    """Hyperparameters controlling taste attraction, exploration, and MMR diversity."""
+
+    prior_weight: float
+    prior_floor_ratio: float
+    prior_decay_reactions: float
+    like_weight: float
+    dislike_weight: float
+    familiarity_weight: float
+    repulsion_weight: float
+    form_penalty_weight: float
+    tau_like_days: float
+    tau_dislike_days: float
+    tau_repulsion_days: float
+    taste_top_k: int
+    taste_pool_size: int
+    taste_count: int
+    taste_temperature: float
+    explore_pool_size: int
+    explore_count: int
+    explore_temperature: float
+    lambda_mmr: float
+
+
+@dataclass(frozen=True)
+class CandidateResult:
+    """Single sampled Russian noun candidate with metadata and scoring breakdown."""
+
+    index: int
+    word: str
+    lemma: str
+    gender: str
+    number: str
+    is_indeclinable: bool
+    zipf: float
+    source: str
+    final_logit: float
+    prior_score: float
+    taste_score: float
+
+
+@dataclass(frozen=True)
+class BlindShortlist:
+    """Shuffled LLM-facing shortlist plus hidden `word -> source` mapping for DB telemetry."""
+
+    candidates: tuple[CandidateResult, ...]
+    blind_words: tuple[str, ...]
+    source_by_word: MappingProxyType[str, str]
+
+
+def make_sampler_config(
+    *,
+    taste_count: int = 15,
+    explore_count: int = 15,
+) -> SamplerConfig:
+    """Creates canonical v3.1 hyperparameters scaled to the requested shortlist split."""
+    pool_size = max(80, max(taste_count, explore_count) * 4)
+    return SamplerConfig(
+        prior_weight=0.80,
+        prior_floor_ratio=0.35,
+        prior_decay_reactions=30.0,
+        like_weight=1.10,
+        dislike_weight=1.20,
+        familiarity_weight=0.25,
+        repulsion_weight=1.40,
+        form_penalty_weight=1.00,
+        tau_like_days=45.0,
+        tau_dislike_days=90.0,
+        tau_repulsion_days=14.0,
+        taste_top_k=max(220, pool_size * 3),
+        taste_pool_size=pool_size,
+        taste_count=taste_count,
+        taste_temperature=0.35,
+        explore_pool_size=pool_size,
+        explore_count=explore_count,
+        explore_temperature=0.85,
+        lambda_mmr=0.45,
+    )
+
+
+def _compute_form_penalty(words: npt.NDArray[np.str_]) -> npt.NDArray[np.float32]:
+    penalties = np.zeros(words.shape[0], dtype=np.float32)
+    for idx, raw_w in enumerate(words):
+        word = str(raw_w)
+        pen = 0.0
+        if len(word) > _PREFERRED_MAX_LEN:
+            pen += _LONG_WORD_STEP_PENALTY * float(len(word) - _PREFERRED_MAX_LEN)
+        if word.endswith(ABSTRACT_SUFFIXES):
+            pen += _ABSTRACT_SUFFIX_PENALTY
+        penalties[idx] = float(pen)
+    return penalties
+
+
+def _compute_familiarity(zipf: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    scaled = (zipf - _FAMILIARITY_CENTER_ZIPF) / _FAMILIARITY_SCALE_ZIPF
+    return np.asarray(np.tanh(scaled), dtype=np.float32)
+
+
+def load_nickname_space(path: Path) -> NicknameSpace:
+    """Loads `nicknames_space.npz` strictly without pickle."""
+    if not path.is_file():
+        msg = f"Nickname space file does not exist: {path}"
+        raise SamplerError(msg)
+    with np.load(path, allow_pickle=False) as data:
+        missing = REQUIRED_SPACE_KEYS.difference(data.files)
+        if missing:
+            msg = f"Missing keys in {path}: {sorted(missing)}"
+            raise SamplerError(msg)
+        words = np.asarray(data["words"], dtype=str)
+        lemmas = np.asarray(data["lemmas"], dtype=str)
+        gender = np.asarray(data["gender"], dtype=np.int8)
+        number = np.asarray(data["number"], dtype=np.int8)
+        is_indeclinable = np.asarray(data["is_indeclinable"], dtype=np.bool_)
+        zipf = np.asarray(data["zipf"], dtype=np.float32)
+        semantic = np.asarray(data["E"], dtype=np.float32)
+        r_k = np.asarray(data["r_k"], dtype=np.float32)
+        b_init = np.asarray(data["b_init"], dtype=np.float32)
+        meta_raw = str(data["meta_json"].item())
+
+    parsed_meta = json.loads(meta_raw)
+    if not isinstance(parsed_meta, dict):
+        msg = "meta_json inside nicknames_space.npz must decode to a JSON object"
+        raise SamplerError(msg)
+    n_words = words.shape[0]
+    if semantic.shape[0] != n_words or r_k.shape[0] != n_words or b_init.shape[0] != n_words:
+        msg = "Mismatched array lengths inside nicknames_space.npz"
+        raise SamplerError(msg)
+
+    word_to_index = MappingProxyType({str(w): idx for idx, w in enumerate(words)})
+    return NicknameSpace(
+        words=words,
+        lemmas=lemmas,
+        gender=gender,
+        number=number,
+        is_indeclinable=is_indeclinable,
+        zipf=zipf,
+        semantic=semantic,
+        r_k=r_k,
+        b_init=b_init,
+        form_penalty=_compute_form_penalty(words),
+        familiarity=_compute_familiarity(zipf),
+        meta=MappingProxyType(parsed_meta),
+        word_to_index=word_to_index,
+    )
+
+
+def _bounded_zscore(values: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    mean_v = float(np.mean(values))
+    std_v = float(np.std(values))
+    if std_v <= _EPS_STD:
+        return np.zeros_like(values, dtype=np.float32)
+    z = (values - mean_v) / std_v
+    return np.asarray(np.tanh(z / _TANH_SCALE), dtype=np.float32)
+
+
+def _csls_against_index(space: NicknameSpace, anchor_idx: int) -> npt.NDArray[np.float32]:
+    sims = space.semantic @ space.semantic[anchor_idx]
+    return np.asarray(2.0 * sims - space.r_k - float(space.r_k[anchor_idx]), dtype=np.float32)
+
+
+def _multimodal_attraction(
+    space: NicknameSpace,
+    records: tuple[ReactionRecord, ...],
+    tau_days: float,
+) -> npt.NDArray[np.float32]:
+    n_words = space.words.shape[0]
+    if not records:
+        return np.zeros(n_words, dtype=np.float32)
+
+    terms = np.empty((len(records), n_words), dtype=np.float64)
+    for row, rec in enumerate(records):
+        w = max(rec.weight * float(np.exp(-rec.age_days / tau_days)), _MIN_EXP_WEIGHT)
+        csls = _csls_against_index(space, rec.word_index).astype(np.float64)
+        csls_std = float(np.std(csls))
+        if csls_std > _EPS_STD:
+            csls_z = (csls - float(np.mean(csls))) / csls_std
+        else:
+            csls_z = np.zeros_like(csls)
+        terms[row] = _LSE_SHARPNESS * csls_z + np.log(w)
+
+    max_term = np.max(terms, axis=0)
+    lse = max_term + np.log(np.sum(np.exp(terms - max_term[np.newaxis, :]), axis=0))
+    return _bounded_zscore(np.asarray(lse / _LSE_SHARPNESS, dtype=np.float32))
+
+
+def _compute_repulsion(
+    space: NicknameSpace,
+    state: SamplerState,
+    cfg: SamplerConfig,
+) -> npt.NDArray[np.float32]:
+    n_words = space.words.shape[0]
+    if not state.shown_indices:
+        return np.zeros(n_words, dtype=np.float32)
+
+    shown_arr = np.asarray(state.shown_indices, dtype=np.int64)
+    age_arr = np.asarray(state.shown_age_days, dtype=np.float32)
+    decays = np.asarray(np.exp(-age_arr / cfg.tau_repulsion_days), dtype=np.float32)
+    sims = space.semantic @ space.semantic[shown_arr].T
+    pos_sims = np.maximum(sims, 0.0)
+    return np.asarray((pos_sims * pos_sims) @ decays, dtype=np.float32)
+
+
+def _build_eligible_mask(space: NicknameSpace, state: SamplerState) -> npt.NDArray[np.bool_]:
+    eligible = np.ones(space.words.shape[0], dtype=np.bool_)
+    for idx in state.session_excluded:
+        eligible[idx] = False
+    for idx, age in zip(state.shown_indices, state.shown_age_days, strict=True):
+        if age < _RECENT_WINDOW_DAYS:
+            eligible[idx] = False
+    return eligible
+
+
+def _truncate_top_k(
+    candidate_indices: npt.NDArray[np.int64],
+    scores: npt.NDArray[np.float32],
+    top_k: int,
+) -> npt.NDArray[np.int64]:
+    if candidate_indices.shape[0] <= top_k:
+        return candidate_indices
+    cand_scores = scores[candidate_indices]
+    part = np.argpartition(cand_scores, -top_k)[-top_k:]
+    return np.asarray(candidate_indices[part], dtype=np.int64)
+
+
+def _softmax_sample_pool(
+    indices: npt.NDArray[np.int64],
+    logits: npt.NDArray[np.float32],
+    pool_size: int,
+    temperature: float,
+    rng: np.random.Generator,
+) -> npt.NDArray[np.int64]:
+    scores = logits[indices].astype(np.float64)
+    scaled = (scores - np.max(scores)) / temperature
+    exp_s = np.exp(scaled)
+    probs = exp_s / np.sum(exp_s)
+    actual_pool = min(pool_size, indices.shape[0])
+    chosen = rng.choice(indices.shape[0], size=actual_pool, replace=False, p=probs)
+    return np.asarray(indices[chosen], dtype=np.int64)
+
+
+def _mmr_select_with_existing(
+    space: NicknameSpace,
+    pool_indices: npt.NDArray[np.int64],
+    pool_logits: npt.NDArray[np.float32],
+    *,
+    count: int,
+    lambda_mmr: float,
+    already_selected: list[int],
+) -> list[int]:
+    if pool_indices.shape[0] == 0 or count <= 0:
+        return []
+    if pool_indices.shape[0] <= count:
+        order = np.argsort(pool_logits)[::-1]
+        return [int(pool_indices[int(i)]) for i in order]
+
+    pool_sem = space.semantic[pool_indices]
+    rel_norm = _bounded_zscore(pool_logits)
+    available = np.ones(pool_indices.shape[0], dtype=np.bool_)
+    selected_global: list[int] = []
+
+    if already_selected:
+        existing_sem = space.semantic[np.asarray(already_selected, dtype=np.int64)]
+        max_sim = np.max(pool_sem @ existing_sem.T, axis=1)
+    else:
+        first_local = int(np.argmax(rel_norm))
+        selected_global.append(int(pool_indices[first_local]))
+        available[first_local] = False
+        max_sim = pool_sem @ pool_sem[first_local]
+
+    while len(selected_global) < count and bool(np.any(available)):
+        mmr_scores = lambda_mmr * rel_norm - (1.0 - lambda_mmr) * max_sim
+        mmr_scores[~available] = -np.inf
+        best_local = int(np.argmax(mmr_scores))
+        selected_global.append(int(pool_indices[best_local]))
+        available[best_local] = False
+        new_sim = pool_sem @ pool_sem[best_local]
+        max_sim = np.maximum(max_sim, new_sim)
+
+    return selected_global
+
+
+def sample_blind_shortlist(
+    space: NicknameSpace,
+    state: SamplerState,
+    cfg: SamplerConfig,
+    seed: int,
+) -> BlindShortlist:
+    """Samples `taste_count + explore_count` candidates and shuffles them blindly."""
+    rng = np.random.default_rng(seed)
+
+    total_reactions = len(state.likes) + len(state.dislikes)
+    decay = float(np.exp(-float(total_reactions) / cfg.prior_decay_reactions))
+    eff_prior_w = cfg.prior_weight * (
+        cfg.prior_floor_ratio + (1.0 - cfg.prior_floor_ratio) * decay
+    )
+    prior_term = np.asarray(eff_prior_w * _bounded_zscore(space.b_init), dtype=np.float32)
+
+    like_term = np.asarray(
+        cfg.like_weight * _multimodal_attraction(space, state.likes, cfg.tau_like_days),
+        dtype=np.float32,
+    )
+    dislike_term = np.asarray(
+        cfg.dislike_weight * _multimodal_attraction(space, state.dislikes, cfg.tau_dislike_days),
+        dtype=np.float32,
+    )
+    taste_term = np.asarray(like_term - dislike_term, dtype=np.float32)
+    repulsion = _compute_repulsion(space, state, cfg)
+
+    base_logits = np.asarray(
+        prior_term
+        + cfg.familiarity_weight * space.familiarity
+        - dislike_term
+        - cfg.repulsion_weight * repulsion
+        - cfg.form_penalty_weight * space.form_penalty,
+        dtype=np.float32,
+    )
+    taste_logits = np.asarray(base_logits + like_term, dtype=np.float32)
+
+    eligible_mask = _build_eligible_mask(space, state)
+    eligible_idx = np.flatnonzero(eligible_mask)
+    total_needed = cfg.taste_count + cfg.explore_count
+    if eligible_idx.shape[0] < total_needed:
+        msg = "Not enough eligible words left in nickname vocabulary"
+        raise SamplerError(msg)
+
+    selected_taste: list[int] = []
+    if state.likes:
+        taste_domain = _truncate_top_k(eligible_idx, taste_logits, cfg.taste_top_k)
+        taste_pool = _softmax_sample_pool(
+            taste_domain,
+            taste_logits,
+            cfg.taste_pool_size,
+            cfg.taste_temperature,
+            rng,
+        )
+        selected_taste = _mmr_select_with_existing(
+            space,
+            taste_pool,
+            taste_logits[taste_pool],
+            count=cfg.taste_count,
+            lambda_mmr=cfg.lambda_mmr,
+            already_selected=[],
+        )
+
+    explore_target = total_needed - len(selected_taste)
+    explore_mask = eligible_mask.copy()
+    for idx in selected_taste:
+        explore_mask[idx] = False
+    explore_idx = np.flatnonzero(explore_mask)
+    explore_pool = _softmax_sample_pool(
+        explore_idx,
+        base_logits,
+        cfg.explore_pool_size,
+        cfg.explore_temperature,
+        rng,
+    )
+    selected_explore = _mmr_select_with_existing(
+        space,
+        explore_pool,
+        base_logits[explore_pool],
+        count=explore_target,
+        lambda_mmr=cfg.lambda_mmr,
+        already_selected=selected_taste,
+    )
+
+    candidates: list[CandidateResult] = []
+    for idx in selected_taste:
+        candidates.append(
+            _build_candidate(space, idx, source=SOURCE_TASTE, logits=taste_logits, prior_term=prior_term, taste_term=taste_term)
+        )
+    for idx in selected_explore:
+        candidates.append(
+            _build_candidate(space, idx, source=SOURCE_EXPLORE, logits=base_logits, prior_term=prior_term, taste_term=taste_term)
+        )
+
+    perm = rng.permutation(len(candidates))
+    shuffled = tuple(candidates[int(i)] for i in perm)
+    blind_words = tuple(cand.word for cand in shuffled)
+    source_map = MappingProxyType({cand.word: cand.source for cand in shuffled})
+    return BlindShortlist(
+        candidates=shuffled,
+        blind_words=blind_words,
+        source_by_word=source_map,
+    )
+
+
+def _build_candidate(
+    space: NicknameSpace,
+    idx: int,
+    *,
+    source: str,
+    logits: npt.NDArray[np.float32],
+    prior_term: npt.NDArray[np.float32],
+    taste_term: npt.NDArray[np.float32],
+) -> CandidateResult:
+    return CandidateResult(
+        index=idx,
+        word=str(space.words[idx]),
+        lemma=str(space.lemmas[idx]),
+        gender=GENDER_LABELS[int(space.gender[idx])],
+        number=NUMBER_LABELS[int(space.number[idx])],
+        is_indeclinable=bool(space.is_indeclinable[idx]),
+        zipf=float(space.zipf[idx]),
+        source=source,
+        final_logit=float(logits[idx]),
+        prior_score=float(prior_term[idx]),
+        taste_score=float(taste_term[idx]),
+    )
