@@ -13,8 +13,8 @@ Dependencies:
     pydantic.
 
 Extension Point:
-    Add a new frozen section model (e.g. `WeatherLexicon`) and attach it to
-    `LexiconSchema`, then add `locales/{lang}/weather.yaml` for each language.
+    Add a new frozen section model (e.g. `CartographyLexicon`) and attach it to
+    `LexiconSchema`, then add `locales/{lang}/cartography.yaml` for each language.
 """
 
 from __future__ import annotations
@@ -110,9 +110,67 @@ class ErrorsLexicon(_LexiconSection):
     unexpected_error: str = Field(min_length=1)
 
 
+class SunshineLexicon(_LexiconSection):
+    """Sunshine-bot weather, morning digests, reactions, collection, support, and notes."""
+
+    cmd_weather_desc: str = Field(min_length=1)
+    cmd_collection_desc: str = Field(min_length=1)
+    cmd_note_desc: str = Field(min_length=1)
+    cmd_notes_desc: str = Field(min_length=1)
+    cmd_test_digest_desc: str = Field(min_length=1)
+
+    btn_weather: str = Field(min_length=1)
+    btn_support: str = Field(min_length=1)
+    btn_support_more: str = Field(min_length=1)
+    btn_collection: str = Field(min_length=1)
+    btn_back_weather: str = Field(min_length=1)
+    btn_react_heart: str = Field(min_length=1)
+    btn_react_laugh: str = Field(min_length=1)
+    btn_react_dislike: str = Field(min_length=1)
+    btn_note_done: str = Field(min_length=1)
+
+    weather_menu_title: str = Field(min_length=1)
+    weather_card: str = Field(min_length=1)
+    weather_daylight_line: str = Field(min_length=1)
+    weather_wind_calm: str = Field(min_length=1)
+    weather_wind_breezy: str = Field(min_length=1)
+    weather_wind_strong: str = Field(min_length=1)
+    weather_wind_storm: str = Field(min_length=1)
+    weather_not_found: str = Field(min_length=1)
+    weather_error: str = Field(min_length=1)
+
+    reaction_saved_heart: str = Field(min_length=1)
+    reaction_saved_laugh: str = Field(min_length=1)
+    reaction_saved_dislike: str = Field(min_length=1)
+    reaction_missing: str = Field(min_length=1)
+
+    digest_fallback_header: str = Field(min_length=1)
+    digest_fallback_weather_line: str = Field(min_length=1)
+    digest_fallback_footer: str = Field(min_length=1)
+
+    collection_title: str = Field(min_length=1)
+    collection_empty: str = Field(min_length=1)
+    collection_item: str = Field(min_length=1)
+
+    support_fallback: str = Field(min_length=1)
+
+    note_usage: str = Field(min_length=1)
+    note_saved: str = Field(min_length=1)
+    note_when_none: str = Field(min_length=1)
+    notes_title: str = Field(min_length=1)
+    notes_empty: str = Field(min_length=1)
+    notes_item: str = Field(min_length=1)
+    note_marked_done: str = Field(min_length=1)
+    note_not_found: str = Field(min_length=1)
+
+    test_digest_sent: str = Field(min_length=1)
+    test_digest_failed: str = Field(min_length=1)
+
+
 class LexiconSchema(_LexiconSection):
     """Complete typed UI string bundle for a single language."""
 
     common: CommonLexicon
     admin: AdminLexicon
     errors: ErrorsLexicon
+    sunshine: SunshineLexicon

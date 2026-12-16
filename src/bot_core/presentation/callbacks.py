@@ -45,3 +45,17 @@ class PageCb(CallbackData, prefix="pg"):
 
     scope: str
     page: int
+
+
+class SunshineCb(CallbackData, prefix="sn"):
+    """Sunshine-bot navigation and action callbacks (weather, support, collection, notes)."""
+
+    action: str
+    item_id: int = 0
+
+
+class DigestReactCb(CallbackData, prefix="dr"):
+    """User reaction callback attached to a delivered morning/evening digest."""
+
+    digest_id: int
+    reaction: str

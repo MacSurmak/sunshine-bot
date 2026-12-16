@@ -29,7 +29,7 @@ from typing import Final
 import httpx
 from pydantic import BaseModel, ConfigDict, SecretStr
 
-from bot_core.domain.exceptions import DomainError
+from bot_core.domain.exceptions import BotCoreError
 
 type JsonPrimitive = str | int | float | bool | None
 type JsonValue = JsonPrimitive | list[JsonValue] | dict[str, JsonValue]
@@ -39,7 +39,7 @@ type ToolSchema = dict[str, JsonValue]
 _EMPTY_ARGS: Final[str] = "{}"
 
 
-class LlmClientError(DomainError):
+class LlmClientError(BotCoreError):
     """Raised when the OpenWebUI / LLM gateway returns an error or invalid payload."""
 
 

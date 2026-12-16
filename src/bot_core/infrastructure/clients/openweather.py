@@ -27,7 +27,7 @@ from typing import Final
 import httpx
 from pydantic import BaseModel, ConfigDict, SecretStr
 
-from bot_core.domain.exceptions import DomainError
+from bot_core.domain.exceptions import BotCoreError
 
 _OWM_CURRENT_URL: Final[str] = "https://api.openweathermap.org/data/2.5/weather"
 _WIND_CALM_MAX: Final[int] = 5
@@ -37,7 +37,7 @@ _SECONDS_PER_HOUR: Final[int] = 3600
 _SECONDS_PER_MINUTE: Final[int] = 60
 
 
-class WeatherClientError(DomainError):
+class WeatherClientError(BotCoreError):
     """Raised when OpenWeatherMap returns an unexpected HTTP or payload error."""
 
 

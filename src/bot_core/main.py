@@ -4,12 +4,13 @@ Responsibility:
     Bootstraps all subsystems in deterministic order:
     1. Load & validate Settings (`config.yaml` + `.env` secrets)
     2. Configure Loguru + stdlib interception
-    3. Load & parity-check YAML locales
+    3. Load & parity-check YAML locales (`common`, `admin`, `errors`, `sunshine`)
     4. Initialize DatabaseManager (`SELECT 1`), RedisManager (`PING`), optional
-       FernetVault, and managed `httpx.AsyncClient`
-    5. Assemble Bot (supporting optional Local Bot API server for 2 GB files),
-       Dispatcher, outer middleware pipeline, ScreenManager, BroadcastService
-    6. Start optional HealthServer and embedded APScheduler
+       FernetVault, managed `httpx.AsyncClient`, OpenWeatherClient, OpenWebUiClient,
+       and optional precomputed `NicknameSpace` (`.npz`)
+    5. Assemble Bot, Dispatcher, outer middleware pipeline, ScreenManager,
+       BroadcastService, DigestService, NoteService, SupportService
+    6. Start optional HealthServer and embedded APScheduler with daily morning digest cron
     7. Run either polling or aiohttp webhook server with clean SIGTERM graceful shutdown
 
 Invariants:
@@ -19,11 +20,11 @@ Invariants:
       Redis, DB) are released deterministically in `finally`.
 
 Dependencies:
-    asyncio, pathlib, signal, sys, aiogram, aiohttp, httpx, loguru, bot_core.*.
+    asyncio, dataclasses, pathlib, signal, sys, aiogram, aiohttp, httpx, loguru, bot_core.*.
 
 Extension Point:
-    Pass feature routers to `build_root_router(extra_routers=...)`, inject `http_client`
-    or `vault` in handlers via DI, and register feature cron jobs on `scheduler_manager`.
+    Register additional Phase 2 feature routers and cron jobs (e.g. evening reminder)
+    alongside `sunshine_router` and `morning_digest`.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import signal
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -43,19 +45,31 @@ from aiogram.utils.callback_answer import CallbackAnswerMiddleware
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot_core import __version__
 from bot_core.application.broadcast import BroadcastService
+from bot_core.application.digest_service import DigestService
+from bot_core.application.note_service import NoteService
+from bot_core.application.support_service import SupportService
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
+from bot_core.infrastructure.clients.llm import OpenWebUiClient
+from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.crypto.fernet import FernetVault
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.health.server import HealthServer
+from bot_core.infrastructure.nicknames.sampler import (
+    NicknameSpace,
+    SamplerError,
+    load_nickname_space,
+)
 from bot_core.infrastructure.redis.client import RedisManager
 from bot_core.infrastructure.scheduler.runner import SchedulerManager
-from bot_core.lexicon.loader import load_lexicon
+from bot_core.lexicon.loader import LexiconRegistry, load_lexicon
 from bot_core.logging_setup import configure_logging
 from bot_core.presentation.handlers import build_root_router
+from bot_core.presentation.handlers.sunshine import router as sunshine_router
 from bot_core.presentation.keyboards.commands import set_bot_commands
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 from bot_core.presentation.middlewares import (
@@ -64,6 +78,16 @@ from bot_core.presentation.middlewares import (
     ThrottlingMiddleware,
     UserContextMiddleware,
 )
+
+
+@dataclass(frozen=True)
+class _SunshineBundle:
+    """Bundled sunshine-bot domain clients and application services."""
+
+    openweather_client: OpenWeatherClient
+    digest_service: DigestService
+    note_service: NoteService
+    support_service: SupportService
 
 
 def _install_signal_handlers(stop_event: asyncio.Event) -> None:
@@ -141,14 +165,116 @@ def _resolve_locales_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "locales"
 
 
+def _load_optional_nickname_space(space_path_str: str) -> NicknameSpace | None:
+    """Loads the precomputed `.npz` nickname space if present, warning gracefully if missing."""
+    space_path = Path(space_path_str)
+    if not space_path.is_file():
+        logger.warning(
+            "Nickname space file not found at '{}' — weather/notes work normally, "
+            "digests will use weather-only fallback until the file is placed there.",
+            space_path,
+        )
+        return None
+    try:
+        space = load_nickname_space(space_path)
+    except SamplerError as exc:
+        logger.error("Failed to load nickname space '{}': {}", space_path, exc)
+        return None
+    logger.info("Loaded NicknameSpace from '{}' ({} words)", space_path, space.words.shape[0])
+    return space
+
+
+def _build_sunshine_bundle(
+    *,
+    settings: Settings,
+    http_client: httpx.AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    screen_manager: ScreenManager,
+) -> _SunshineBundle:
+    """Instantiates OpenWeather, OpenWebUI, NicknameSpace, and sunshine application services."""
+    openweather_client = OpenWeatherClient(
+        http_client=http_client,
+        api_key=settings.secrets.openweather_api_key,
+        timeout_sec=float(settings.weather.timeout_sec),
+    )
+    llm_client = OpenWebUiClient(
+        http_client=http_client,
+        base_url=settings.llm.base_url,
+        api_key=settings.secrets.llm_api_key,
+        model=settings.llm.model,
+        timeout_sec=float(settings.llm.timeout_sec),
+        knowledge_collection_id=settings.llm.knowledge_collection_id,
+    )
+    nickname_space = _load_optional_nickname_space(settings.digest.space_path)
+    digest_service = DigestService(
+        session_factory=session_factory,
+        weather_client=openweather_client,
+        llm_client=llm_client,
+        screen_manager=screen_manager,
+        settings=settings,
+        nickname_space=nickname_space,
+    )
+    return _SunshineBundle(
+        openweather_client=openweather_client,
+        digest_service=digest_service,
+        note_service=NoteService(llm_client=llm_client, settings=settings),
+        support_service=SupportService(llm_client=llm_client),
+    )
+
+
+def _build_dispatcher(
+    *,
+    settings: Settings,
+    db_manager: DatabaseManager,
+    redis_manager: RedisManager,
+    lexicon: LexiconRegistry,
+    screen_manager: ScreenManager,
+    broadcast_service: BroadcastService,
+    http_client: httpx.AsyncClient,
+    vault: FernetVault | None,
+    sunshine: _SunshineBundle,
+) -> Dispatcher:
+    """Wires DI keys, outer middleware pipeline, and core + sunshine routers."""
+    dp = Dispatcher(storage=redis_manager.fsm_storage)
+    dp["settings"] = settings
+    dp["redis_client"] = redis_manager.client
+    dp["lexicon"] = lexicon
+    dp["screen_manager"] = screen_manager
+    dp["broadcast_service"] = broadcast_service
+    dp["http_client"] = http_client
+    dp["vault"] = vault
+    dp["openweather_client"] = sunshine.openweather_client
+    dp["digest_service"] = sunshine.digest_service
+    dp["note_service"] = sunshine.note_service
+    dp["support_service"] = sunshine.support_service
+
+    dp.update.outer_middleware(DbSessionMiddleware(db_manager.session_factory))
+    dp.update.outer_middleware(
+        UserContextMiddleware(
+            settings=settings,
+            redis_client=redis_manager.client,
+            screen_manager=screen_manager,
+        )
+    )
+    dp.update.outer_middleware(AuthMiddleware(settings))
+    dp.update.outer_middleware(
+        ThrottlingMiddleware(
+            redis_client=redis_manager.client,
+            throttling_settings=settings.throttling,
+        )
+    )
+    dp.callback_query.middleware(CallbackAnswerMiddleware())
+    dp.include_router(build_root_router(extra_routers=[sunshine_router]))
+    return dp
+
+
 async def run_bot(settings: Settings) -> None:
     """Bootstraps all dependencies and runs the bot until shutdown."""
     configure_logging(settings.app.log_level, log_file=settings.app.log_file)
     logger.info("Starting {} v{}", settings.app.name, __version__)
 
-    locales_dir = _resolve_locales_dir()
     lexicon = load_lexicon(
-        locales_dir,
+        _resolve_locales_dir(),
         languages=settings.telegram.supported_languages,
         default_language=settings.telegram.default_language,
     )
@@ -185,35 +311,23 @@ async def run_bot(settings: Settings) -> None:
         bot=bot,
         session_factory=db_manager.session_factory,
     )
-
-    dp = Dispatcher(storage=redis_manager.fsm_storage)
-    dp["settings"] = settings
-    dp["redis_client"] = redis_manager.client
-    dp["lexicon"] = lexicon
-    dp["screen_manager"] = screen_manager
-    dp["broadcast_service"] = broadcast_service
-    dp["http_client"] = http_client
-    dp["vault"] = vault
-
-    # Strict outer_middleware pipeline (executes before filters and handlers)
-    dp.update.outer_middleware(DbSessionMiddleware(db_manager.session_factory))
-    dp.update.outer_middleware(
-        UserContextMiddleware(
-            settings=settings,
-            redis_client=redis_manager.client,
-            screen_manager=screen_manager,
-        )
+    sunshine = _build_sunshine_bundle(
+        settings=settings,
+        http_client=http_client,
+        session_factory=db_manager.session_factory,
+        screen_manager=screen_manager,
     )
-    dp.update.outer_middleware(AuthMiddleware(settings))
-    dp.update.outer_middleware(
-        ThrottlingMiddleware(
-            redis_client=redis_manager.client,
-            throttling_settings=settings.throttling,
-        )
+    dp = _build_dispatcher(
+        settings=settings,
+        db_manager=db_manager,
+        redis_manager=redis_manager,
+        lexicon=lexicon,
+        screen_manager=screen_manager,
+        broadcast_service=broadcast_service,
+        http_client=http_client,
+        vault=vault,
+        sunshine=sunshine,
     )
-    dp.callback_query.middleware(CallbackAnswerMiddleware())
-
-    dp.include_router(build_root_router())
     await set_bot_commands(bot, lexicon)
 
     health_server: HealthServer | None = None
@@ -230,7 +344,19 @@ async def run_bot(settings: Settings) -> None:
     scheduler_manager: SchedulerManager | None = None
     if settings.scheduler.enabled and not settings.scheduler.standalone_mode:
         scheduler_manager = SchedulerManager(settings.tz)
+        scheduler_manager.add_cron_job(
+            sunshine.digest_service.run_scheduled_morning_digest,
+            job_id="morning_digest",
+            hour=str(settings.digest.morning_hour),
+            minute=str(settings.digest.morning_minute),
+        )
         scheduler_manager.start()
+        logger.info(
+            "Scheduled morning_digest cron at {:02d}:{:02d} ({})",
+            settings.digest.morning_hour,
+            settings.digest.morning_minute,
+            settings.app.timezone,
+        )
 
     stop_event = asyncio.Event()
     _install_signal_handlers(stop_event)

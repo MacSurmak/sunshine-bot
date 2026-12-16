@@ -1,13 +1,13 @@
 """Multilingual Telegram BotCommand menu registration (global and per-chat).
 
 Responsibility:
-    Registers localized `/start`, `/help`, `/lang`, `/cancel` commands globally
-    for each supported language at startup, and synchronizes per-chat command
-    menus via `BotCommandScopeChat` whenever a user starts the bot or switches
-    language (also exposing `/admin` exclusively to administrators).
+    Registers localized core and sunshine-bot commands globally for each supported
+    language at startup, and synchronizes per-chat command menus via
+    `BotCommandScopeChat` (exposing `/admin`, `/note`, `/notes`, `/test_digest`
+    exclusively to administrators).
 
 Invariants:
-    - Command descriptions come strictly from `LexiconSchema.common`.
+    - Command descriptions come strictly from `LexiconSchema`.
 
 Dependencies:
     aiogram, bot_core.lexicon.loader.
@@ -31,15 +31,26 @@ def _build_commands(
     is_admin: bool,
 ) -> list[BotCommand]:
     """Builds the localized BotCommand list for a user or global scope."""
-    l10n = lexicon.get(lang).common
+    bundle = lexicon.get(lang)
+    common = bundle.common
+    sunshine = bundle.sunshine
     commands = [
-        BotCommand(command="start", description=l10n.cmd_start_desc),
-        BotCommand(command="help", description=l10n.cmd_help_desc),
-        BotCommand(command="lang", description=l10n.cmd_lang_desc),
-        BotCommand(command="cancel", description=l10n.cmd_cancel_desc),
+        BotCommand(command="start", description=common.cmd_start_desc),
+        BotCommand(command="weather", description=sunshine.cmd_weather_desc),
+        BotCommand(command="collection", description=sunshine.cmd_collection_desc),
+        BotCommand(command="help", description=common.cmd_help_desc),
+        BotCommand(command="lang", description=common.cmd_lang_desc),
+        BotCommand(command="cancel", description=common.cmd_cancel_desc),
     ]
     if is_admin:
-        commands.append(BotCommand(command="admin", description=l10n.cmd_admin_desc))
+        commands.extend(
+            [
+                BotCommand(command="note", description=sunshine.cmd_note_desc),
+                BotCommand(command="notes", description=sunshine.cmd_notes_desc),
+                BotCommand(command="test_digest", description=sunshine.cmd_test_digest_desc),
+                BotCommand(command="admin", description=common.cmd_admin_desc),
+            ]
+        )
     return commands
 
 

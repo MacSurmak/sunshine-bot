@@ -1,9 +1,10 @@
 """YAML locale loader with startup key and placeholder parity verification.
 
 Responsibility:
-    Loads modular YAML files (`common.yaml`, `admin.yaml`, `errors.yaml`) for every
-    configured language, validates them against `LexiconSchema`, and verifies that
-    every `{placeholder}` set matches identically across all languages.
+    Loads modular YAML files (`common.yaml`, `admin.yaml`, `errors.yaml`,
+    `sunshine.yaml`) for every configured language, validates them against
+    `LexiconSchema`, and verifies that every `{placeholder}` set matches
+    identically across all languages.
 
 Invariants:
     - Explicit file list (zero `glob`/`rglob` filesystem heuristics).
@@ -29,7 +30,7 @@ from pydantic import ValidationError
 from bot_core.domain.exceptions import LexiconValidationError
 from bot_core.lexicon.schema import LexiconSchema
 
-_LOCALE_SECTIONS: Final[tuple[str, ...]] = ("common", "admin", "errors")
+_LOCALE_SECTIONS: Final[tuple[str, ...]] = ("common", "admin", "errors", "sunshine")
 
 
 def _extract_placeholders(template: str) -> frozenset[str]:
@@ -91,20 +92,7 @@ def load_lexicon(
     languages: tuple[str, ...],
     default_language: str,
 ) -> LexiconRegistry:
-    """Loads, validates, and cross-checks YAML locales for all configured languages.
-
-    Args:
-        locales_dir: Root directory containing per-language subdirectories.
-        languages: Ordered tuple of language codes to load (e.g. ("ru", "en")).
-        default_language: Canonical fallback language code.
-
-    Returns:
-        Validated LexiconRegistry.
-
-    Raises:
-        LexiconValidationError: If any file is missing, fails schema validation,
-            or has placeholder mismatches relative to `default_language`.
-    """
+    """Loads, validates, and cross-checks YAML locales for all configured languages."""
     bundles: dict[str, LexiconSchema] = {}
     for lang in languages:
         sections: dict[str, dict[str, str]] = {}

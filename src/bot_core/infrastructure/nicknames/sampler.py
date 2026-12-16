@@ -30,7 +30,7 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 
-from bot_core.domain.exceptions import DomainError
+from bot_core.domain.exceptions import BotCoreError
 
 REQUIRED_SPACE_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -94,7 +94,7 @@ _FAMILIARITY_CENTER_ZIPF: Final[float] = 2.6
 _FAMILIARITY_SCALE_ZIPF: Final[float] = 0.45
 
 
-class SamplerError(DomainError):
+class SamplerError(BotCoreError):
     """Raised when space loading or shortlist sampling fails."""
 
 

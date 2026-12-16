@@ -1,17 +1,17 @@
 """Core user navigation inline keyboard builders.
 
 Responsibility:
-    Builds the main menu, language selector, and back-to-main inline keyboards
-    strictly from `LexiconSchema` and typed `CallbackData`.
+    Builds the main menu (including sunshine-bot feature buttons), language selector,
+    and back-to-main inline keyboards strictly from `LexiconSchema` and typed `CallbackData`.
 
 Invariants:
-    - Zero raw strings; every label is sourced from `LexiconSchema.common`.
+    - Zero raw strings; every label is sourced from `LexiconSchema`.
 
 Dependencies:
     aiogram.types, bot_core.lexicon.schema, bot_core.presentation.callbacks.
 
 Extension Point:
-    Add project-specific top-level feature buttons to `main_menu_kb`.
+    Add Phase 2 top-level feature buttons (e.g. map/photo memory) to `main_menu_kb`.
 """
 
 from __future__ import annotations
@@ -19,12 +19,28 @@ from __future__ import annotations
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot_core.lexicon.schema import LexiconSchema
-from bot_core.presentation.callbacks import AdminCb, LangCb, MenuCb
+from bot_core.presentation.callbacks import AdminCb, LangCb, MenuCb, SunshineCb
 
 
 def main_menu_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup:
     """Builds the main menu inline keyboard, optionally showing the admin button."""
     rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_weather,
+                callback_data=SunshineCb(action="weather").pack(),
+            ),
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_support,
+                callback_data=SunshineCb(action="support").pack(),
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_collection,
+                callback_data=SunshineCb(action="collection").pack(),
+            ),
+        ],
         [
             InlineKeyboardButton(
                 text=l10n.common.btn_help,
