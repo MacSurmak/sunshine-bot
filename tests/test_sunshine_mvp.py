@@ -24,7 +24,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot_core.application.digest_service import (
     DigestService,
@@ -45,6 +44,7 @@ from bot_core.infrastructure.clients.llm import (
     ToolSchema,
 )
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
+from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
 from bot_core.infrastructure.nicknames.sampler import (
@@ -114,14 +114,14 @@ def test_strip_rag_citations_removes_brackets_cleanly() -> None:
 @pytest.mark.asyncio
 async def test_digest_service_agentic_loop_and_web_search_gating(
     tmp_path: Path,
-    session_factory: async_sessionmaker[AsyncSession],
+    db_manager: DatabaseManager,
     test_settings: Settings,
     test_lexicon: LexiconRegistry,
 ) -> None:
     """Runs full 2-step tool loop, enforces step-1 web_search, and persists DB state."""
     space = _build_synthetic_space(tmp_path)
 
-    async with session_factory() as session:
+    async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
         await user_repo.create(
             telegram_id=777,
@@ -164,10 +164,9 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
             )
         tool_msg = messages[-1]
         payload = json.loads(str(tool_msg["content"]))
-        assert "source" not in payload
-        seen_candidates.extend(payload["candidates"])
-        chosen = payload["candidates"][0]
         if len(recorded_flags) == 2:
+            assert "source" not in payload
+            seen_candidates.extend(payload["candidates"])
             # First try an invented word to verify self-correction
             return LlmResponse(
                 content="",
@@ -185,6 +184,8 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
                     ),
                 ),
             )
+        assert "error" in payload
+        chosen = seen_candidates[0]
         return LlmResponse(
             content="",
             finish_reason="tool_calls",
@@ -210,7 +211,7 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
     mock_screen.push_screen = AsyncMock(return_value=None)
 
     service = DigestService(
-        session_factory=session_factory,
+        session_factory=db_manager.session_factory,
         weather_client=mock_weather,
         llm_client=mock_llm,
         screen_manager=mock_screen,
@@ -228,7 +229,7 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
     assert recorded_flags[2] == (False, False)
     mock_screen.push_screen.assert_awaited_once()
 
-    async with session_factory() as session:
+    async with db_manager.session_factory() as session:
         repo = SunshineRepository(session)
         stored = await repo.get_digest_by_id(result.digest_id)
         assert stored is not None
@@ -243,14 +244,14 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
 @pytest.mark.asyncio
 async def test_digest_service_falls_back_on_llm_error(
     tmp_path: Path,
-    session_factory: async_sessionmaker[AsyncSession],
+    db_manager: DatabaseManager,
     test_settings: Settings,
     test_lexicon: LexiconRegistry,
 ) -> None:
     """Delivers localized weather fallback digest when OpenWebUI is unreachable."""
     space = _build_synthetic_space(tmp_path)
 
-    async with session_factory() as session:
+    async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
         await user_repo.create(
             telegram_id=888,
@@ -274,7 +275,7 @@ async def test_digest_service_falls_back_on_llm_error(
     mock_screen.push_screen = AsyncMock(return_value=None)
 
     service = DigestService(
-        session_factory=session_factory,
+        session_factory=db_manager.session_factory,
         weather_client=mock_weather,
         llm_client=mock_llm,
         screen_manager=mock_screen,
@@ -291,7 +292,7 @@ async def test_digest_service_falls_back_on_llm_error(
 
 @pytest.mark.asyncio
 async def test_note_service_parses_date_and_falls_back_cleanly(
-    session_factory: async_sessionmaker[AsyncSession],
+    db_manager: DatabaseManager,
     test_settings: Settings,
 ) -> None:
     """NoteService persists LLM-parsed date/time and falls back to raw text on error."""
@@ -316,7 +317,7 @@ async def test_note_service_parses_date_and_falls_back_cleanly(
     )
     service = NoteService(llm_client=mock_llm, settings=test_settings)
 
-    async with session_factory() as session:
+    async with db_manager.session_factory() as session:
         note = await service.create_note_from_text(
             session=session,
             author_telegram_id=100,
@@ -356,11 +357,11 @@ async def test_support_service_strips_citations_and_returns_html() -> None:
 @pytest.mark.asyncio
 async def test_build_sampler_state_maps_reactions_and_cooldowns(
     tmp_path: Path,
-    session_factory: async_sessionmaker[AsyncSession],
+    db_manager: DatabaseManager,
 ) -> None:
     """build_sampler_state accurately translates DB digests and cooldown words."""
     space = _build_synthetic_space(tmp_path)
-    async with session_factory() as session:
+    async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
         user = await user_repo.create(
             telegram_id=999,
