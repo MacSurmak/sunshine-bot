@@ -1,40 +1,54 @@
-"""Async OpenWeatherMap client preserving botRW_weather.py wind guidance + hyperlocal coords.
+"""Async OpenWeatherMap client preserving botRW_weather.py wind guidance + air quality.
 
 Responsibility:
-    Fetches live weather by exact coordinates (e.g. MSU Main Building / ГЗ МГУ)
-    or by city name (Kirov, Noyabrsk, or any user-entered city) using the shared
-    managed `httpx.AsyncClient`.
+    Fetches live weather by exact coordinates or by city name using the shared
+    managed `httpx.AsyncClient`, plus optional free Air Pollution AQI lookups.
 
 Invariants:
     - Zero synchronous HTTP calls; strictly uses the injected `httpx.AsyncClient`.
     - API key comes strictly from `SecretStr` (never hardcoded or logged).
     - Preserves the 4 wind-speed advice tiers from the original `botRW_weather.py`.
+    - Prompt summaries (`to_prompt_line()`) are strictly in Russian so no English
+      labels leak into generated digests.
 
 Dependencies:
-    datetime, typing, httpx, pydantic, bot_core.domain.exceptions.
+    datetime, http, types, typing, httpx, loguru, pydantic, bot_core.domain.exceptions.
 
 Extension Point:
-    Add Phase 2 forecast/historical weather methods (e.g. Open-Meteo historical
-    API for Immich photo dates) as sibling methods or a separate client.
+    Add Phase 2 historical weather methods (e.g. Open-Meteo for Immich photo dates)
+    as sibling methods or a separate client.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 from http import HTTPStatus
+from types import MappingProxyType
 from typing import Final
 
 import httpx
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, SecretStr
 
 from bot_core.domain.exceptions import BotCoreError
 
 _OWM_CURRENT_URL: Final[str] = "https://api.openweathermap.org/data/2.5/weather"
+_OWM_AIR_POLLUTION_URL: Final[str] = "https://api.openweathermap.org/data/2.5/air_pollution"
 _WIND_CALM_MAX: Final[int] = 5
 _WIND_BREEZY_MAX: Final[int] = 10
 _WIND_STRONG_MAX: Final[int] = 20
 _SECONDS_PER_HOUR: Final[int] = 3600
 _SECONDS_PER_MINUTE: Final[int] = 60
+
+_AQI_LABELS_RU: Final[MappingProxyType[int, str]] = MappingProxyType(
+    {
+        1: "отличный (AQI 1/5)",
+        2: "хороший (AQI 2/5)",
+        3: "умеренный (AQI 3/5)",
+        4: "плохой (AQI 4/5)",
+        5: "очень плохой (AQI 5/5)",
+    }
+)
 
 
 class WeatherClientError(BotCoreError):
@@ -43,6 +57,13 @@ class WeatherClientError(BotCoreError):
 
 class WeatherNotFoundError(WeatherClientError):
     """Raised when a requested city name cannot be resolved by OpenWeatherMap."""
+
+
+class _OwmCoord(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    lat: float | None = None
+    lon: float | None = None
 
 
 class _OwmMain(BaseModel):
@@ -77,6 +98,7 @@ class _OwmPayload(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     name: str
+    coord: _OwmCoord = _OwmCoord()
     main: _OwmMain
     wind: _OwmWind
     weather: tuple[_OwmWeatherItem, ...]
@@ -84,7 +106,7 @@ class _OwmPayload(BaseModel):
 
 
 class WeatherSnapshot(BaseModel):
-    """Normalized, immutable weather snapshot for display and LLM prompt context."""
+    """Normalized, immutable weather snapshot for display and Russian LLM prompt context."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -100,14 +122,16 @@ class WeatherSnapshot(BaseModel):
     sunrise_utc: datetime | None
     sunset_utc: datetime | None
     daylight_hm: str
+    lat: float | None = None
+    lon: float | None = None
 
     def to_prompt_line(self) -> str:
-        """Formats a concise single-line summary for LLM morning digest prompts."""
-        daylight_part = f", daylight {self.daylight_hm}" if self.daylight_hm else ""
+        """Formats a concise single-line Russian summary for LLM morning digest prompts."""
+        daylight_part = f", световой день {self.daylight_hm}" if self.daylight_hm else ""
         return (
-            f"{self.label}: {self.temp_c:+d}°C (feels {self.feels_like_c:+d}°C), "
-            f"{self.description}, wind {self.wind_speed_ms} m/s, "
-            f"humidity {self.humidity_pct}%{daylight_part}"
+            f"{self.label}: {self.temp_c:+d}°C (ощущается как {self.feels_like_c:+d}°C), "
+            f"{self.description}, ветер {self.wind_speed_ms} м/с, "
+            f"влажность {self.humidity_pct}%{daylight_part}"
         )
 
 
@@ -130,11 +154,11 @@ def _format_daylight(sunrise_ts: int, sunset_ts: int) -> tuple[datetime | None, 
     total_sec = sunset_ts - sunrise_ts
     hours = total_sec // _SECONDS_PER_HOUR
     minutes = (total_sec % _SECONDS_PER_HOUR) // _SECONDS_PER_MINUTE
-    return sunrise, sunset, f"{hours}h {minutes:02d}m"
+    return sunrise, sunset, f"{hours} ч {minutes:02d} мин"
 
 
 class OpenWeatherClient:
-    """Async OpenWeatherMap Current Weather client backed by a shared httpx client."""
+    """Async OpenWeatherMap Current Weather + Air Pollution client backed by httpx."""
 
     def __init__(
         self,
@@ -163,7 +187,7 @@ class OpenWeatherClient:
             "lang": lang,
             "appid": self._api_key.get_secret_value(),
         }
-        return await self._fetch(params=params, label_override=label)
+        return await self._fetch(params=params, label_override=label, fallback_coords=(lat, lon))
 
     async def get_by_city(
         self,
@@ -183,13 +207,49 @@ class OpenWeatherClient:
             "lang": lang,
             "appid": self._api_key.get_secret_value(),
         }
-        return await self._fetch(params=params, label_override=label)
+        return await self._fetch(params=params, label_override=label, fallback_coords=None)
+
+    async def get_air_quality(self, *, lat: float, lon: float) -> str | None:
+        """Fetches free OpenWeatherMap Air Pollution AQI label in Russian (fail-safe None)."""
+        params: dict[str, str | float] = {
+            "lat": lat,
+            "lon": lon,
+            "appid": self._api_key.get_secret_value(),
+        }
+        try:
+            response = await self._http.get(
+                _OWM_AIR_POLLUTION_URL,
+                params=params,
+                timeout=self._timeout_sec,
+            )
+        except httpx.HTTPError as exc:
+            logger.debug("OpenWeatherMap AQI fetch skipped: {}", exc)
+            return None
+
+        if response.status_code != HTTPStatus.OK:
+            return None
+
+        try:
+            data = response.json()
+            items = data.get("list")
+            if isinstance(items, list) and items:
+                first = items[0]
+                if isinstance(first, dict):
+                    main_block = first.get("main")
+                    if isinstance(main_block, dict):
+                        aqi_val = int(main_block["aqi"])
+                        return _AQI_LABELS_RU.get(aqi_val)
+        except (ValueError, TypeError, KeyError) as exc:
+            logger.debug("OpenWeatherMap AQI parse skipped: {}", exc)
+            return None
+        return None
 
     async def _fetch(
         self,
         *,
         params: dict[str, str | float],
         label_override: str | None,
+        fallback_coords: tuple[float, float] | None,
     ) -> WeatherSnapshot:
         try:
             response = await self._http.get(
@@ -212,6 +272,8 @@ class OpenWeatherClient:
         wind_ms = round(parsed.wind.speed)
         description = parsed.weather[0].description if parsed.weather else ""
         sunrise, sunset, daylight_hm = _format_daylight(parsed.sys.sunrise, parsed.sys.sunset)
+        lat = parsed.coord.lat if parsed.coord.lat is not None else (fallback_coords[0] if fallback_coords else None)
+        lon = parsed.coord.lon if parsed.coord.lon is not None else (fallback_coords[1] if fallback_coords else None)
         return WeatherSnapshot(
             label=label_override or parsed.name,
             city_name=parsed.name,
@@ -225,4 +287,6 @@ class OpenWeatherClient:
             sunrise_utc=sunrise,
             sunset_utc=sunset,
             daylight_hm=daylight_hm,
+            lat=lat,
+            lon=lon,
         )

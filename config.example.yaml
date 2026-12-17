@@ -31,12 +31,12 @@ telegram:
   use_local_api: false
 
 weather:
-  # Primary hyperlocal home coordinates (MSU Main Building / ГЗ МГУ, Vorobyovy Gory)
+  # Initial seed location (seeded once into DB `saved_places`, then managed in bot UI)
   home:
-    label: "ГЗ МГУ"
+    label: "Воробьёвы горы"
     lat: 55.7029
     lon: 37.5308
-  # Additional cities included in the morning comparison and quick weather menu
+  # Additional initial seed cities for comparison and quick weather menu
   extra_cities:
     - label: "Киров"
       query: "Kirov,RU"

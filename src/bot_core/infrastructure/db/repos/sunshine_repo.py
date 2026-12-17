@@ -1,15 +1,16 @@
-"""Repository for sunshine-bot digests, shortlist cooldowns, and context notes.
+"""Repository for sunshine-bot digests, shortlist cooldowns, context notes, and saved places.
 
 Responsibility:
     Encapsulates all SQLAlchemy 2.x async queries for `DailyDigest`, `ShortlistLog`,
-    and `ContextNote` using the request-scoped or job-scoped `AsyncSession`.
+    `ContextNote`, and `SavedPlace` using the request-scoped or job-scoped `AsyncSession`.
 
 Invariants:
     - Never opens its own engine or session; strictly reuses the injected `AsyncSession`.
     - All timestamps are persisted and queried in UTC.
+    - `set_current_place` atomically guarantees strictly ONE `SavedPlace.is_current=True`.
 
 Dependencies:
-    datetime, json, sqlalchemy, bot_core.domain.sunshine.
+    datetime, json, sqlalchemy, bot_core.config.settings, bot_core.domain.sunshine.
 
 Extension Point:
     Add Phase 2/3 queries (e.g. Immich photo memory history) as new methods here.
@@ -21,14 +22,16 @@ import json
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Final
 
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot_core.config.settings import WeatherSettings
 from bot_core.domain.sunshine import (
     ContextNote,
     DailyDigest,
     DigestReaction,
     DigestType,
+    SavedPlace,
     ShortlistLog,
 )
 
@@ -39,7 +42,7 @@ _FAVORITE_REACTIONS: Final[tuple[str, ...]] = (
 
 
 class SunshineRepository:
-    """Async data-access layer for digests, reactions, shortlists, and context notes."""
+    """Async data-access layer for digests, reactions, shortlists, notes, and saved places."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -235,4 +238,107 @@ class SunshineRepository:
             return False
         note.is_done = True
         await self._session.flush()
+        return True
+
+    async def list_places(self) -> list[SavedPlace]:
+        """Returns all saved places ordered with the current location first."""
+        stmt = select(SavedPlace).order_by(
+            desc(SavedPlace.is_current),
+            SavedPlace.sort_order.asc(),
+            SavedPlace.id.asc(),
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def ensure_default_places(self, weather_cfg: WeatherSettings) -> list[SavedPlace]:
+        """Seeds initial saved places from config once if the DB table is empty."""
+        existing = await self.list_places()
+        if existing:
+            return existing
+
+        home_name = (
+            "Воробьёвы горы"
+            if weather_cfg.home.label.strip().lower() in {"гз мгу", "мгу"}
+            else weather_cfg.home.label
+        )
+        seeded: list[SavedPlace] = [
+            SavedPlace(
+                name=home_name,
+                query_city=None,
+                lat=weather_cfg.home.lat,
+                lon=weather_cfg.home.lon,
+                is_current=True,
+                sort_order=0,
+            )
+        ]
+        for idx, city in enumerate(weather_cfg.extra_cities, start=1):
+            seeded.append(
+                SavedPlace(
+                    name=city.label,
+                    query_city=city.query,
+                    lat=None,
+                    lon=None,
+                    is_current=False,
+                    sort_order=idx,
+                )
+            )
+        self._session.add_all(seeded)
+        await self._session.flush()
+        return await self.list_places()
+
+    async def get_place_by_id(self, place_id: int) -> SavedPlace | None:
+        """Fetches a saved place by primary key."""
+        return await self._session.get(SavedPlace, place_id)
+
+    async def add_place(
+        self,
+        *,
+        name: str,
+        query_city: str | None = None,
+        lat: float | None = None,
+        lon: float | None = None,
+        is_current: bool = False,
+    ) -> SavedPlace:
+        """Adds a new saved place to PostgreSQL."""
+        existing = await self.list_places()
+        if is_current:
+            await self._session.execute(update(SavedPlace).values(is_current=False))
+        place = SavedPlace(
+            name=name.strip(),
+            query_city=query_city.strip() if query_city else None,
+            lat=lat,
+            lon=lon,
+            is_current=is_current or not existing,
+            sort_order=len(existing),
+        )
+        self._session.add(place)
+        await self._session.flush()
+        return place
+
+    async def set_current_place(self, place_id: int) -> SavedPlace | None:
+        """Atomically switches the active `is_current=True` focus location."""
+        target = await self._session.get(SavedPlace, place_id)
+        if target is None:
+            return None
+        await self._session.execute(update(SavedPlace).values(is_current=False))
+        target.is_current = True
+        await self._session.flush()
+        return target
+
+    async def delete_place(self, place_id: int) -> bool:
+        """Deletes a saved place unless it is the last remaining place."""
+        places = await self.list_places()
+        if len(places) <= 1:
+            return False
+        target = next((p for p in places if p.id == place_id), None)
+        if target is None:
+            return False
+        was_current = target.is_current
+        await self._session.delete(target)
+        await self._session.flush()
+        if was_current:
+            remaining = await self.list_places()
+            if remaining:
+                remaining[0].is_current = True
+                await self._session.flush()
         return True

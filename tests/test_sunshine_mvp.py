@@ -1,18 +1,25 @@
-"""Offline tests for sunshine-bot MVP services (DigestService, NoteService, SupportService).
+"""Offline tests for sunshine-bot 2-pass digest engine, external prompts, saved places, and geo telemetry.
 
 Responsibility:
-    Verifies the complete agentic morning digest loop (step-1 web_search gating,
-    blind shortlist stripping, invalid base_word self-correction, RAG citation removal,
-    DB persistence, and LLM outage fallback), `/note` date parsing, and support generation.
+    Verifies:
+    1. Pass 1 (Author) + Pass 2 (Editor) digest loop with external `prompts/*.md`,
+       `get_world_spot_weather`, step-1 `web_search` gating, invalid `base_word`
+       self-correction, RAG citation stripping, and absence of empty-notes boilerplate.
+    2. Weather-only fallback when OpenWebUI is unreachable.
+    3. `NoteService` with external `prompts/note_parser.md` + raw-text fallback.
+    4. `SavedPlace` DB auto-seeding, atomic `is_current` switching, and last-place protection.
+    5. `compute_daylight_delta_minutes` astronomical sign flip across winter solstice and
+       `PromptLoader` path-traversal validation.
+    6. `InstantCallbackAckMiddleware` and `build_sampler_state`.
 
 Invariants:
     - 100% offline: uses in-memory SQLite, synthetic NicknameSpace, and mock clients.
 
 Dependencies:
-    json, datetime, unittest.mock, numpy, pytest, sqlalchemy, bot_core.*.
+    json, datetime, pathlib, unittest.mock, numpy, pytest, sqlalchemy, bot_core.*.
 
 Extension Point:
-    Add Phase 2 handler/service tests (e.g. cartographic maps, Immich memories) here.
+    Add Phase 2 cartographic map & Immich photo-memory tests here.
 """
 
 from __future__ import annotations
@@ -35,6 +42,7 @@ from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
 from bot_core.domain.sunshine import DigestReaction, DigestType
+from bot_core.infrastructure.clients.geo import compute_daylight_delta_minutes, describe_kp_index
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     LlmClientError,
@@ -51,9 +59,12 @@ from bot_core.infrastructure.nicknames.sampler import (
     NicknameSpace,
     load_nickname_space,
 )
+from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 from bot_core.lexicon.loader import LexiconRegistry
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 from bot_core.presentation.middlewares.callback_ack import InstantCallbackAckMiddleware
+
+_PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 
 
 def _build_synthetic_space(tmp_path: Path, count: int = 120) -> NicknameSpace:
@@ -97,12 +108,14 @@ def _sample_weather(label: str, temp_c: int = -4) -> WeatherSnapshot:
         feels_like_c=temp_c - 4,
         wind_speed_ms=6,
         wind_advice_key="breezy",
-        description="snow",
+        description="снег",
         humidity_pct=82,
         pressure_hpa=1012,
         sunrise_utc=None,
         sunset_utc=None,
-        daylight_hm="7h 12m",
+        daylight_hm="7 ч 12 мин",
+        lat=55.7029,
+        lon=37.5308,
     )
 
 
@@ -113,13 +126,71 @@ def test_strip_rag_citations_removes_brackets_cleanly() -> None:
 
 
 @pytest.mark.asyncio
-async def test_digest_service_agentic_loop_and_web_search_gating(
+async def test_prompt_loader_reads_repo_prompts_and_blocks_traversal() -> None:
+    """PromptLoader reads all external Russian prompts and rejects path traversal."""
+    loader = PromptLoader(_PROMPTS_DIR)
+    author = await loader.read("digest_author")
+    editor = await loader.read("digest_editor")
+    note = await loader.read("note_parser")
+    assert "get_nickname_candidates" in author
+    assert "finalize_digest" in editor
+    assert "save_note" in note
+
+    with pytest.raises(PromptLoadError):
+        await loader.read("../secret")
+
+
+def test_geo_daylight_delta_and_kp_description() -> None:
+    """Daylight delta is negative before winter solstice and positive after Dec 21."""
+    before_solstice = compute_daylight_delta_minutes(55.7029, date(2026, 12, 10))
+    after_solstice = compute_daylight_delta_minutes(55.7029, date(2027, 1, 10))
+    assert before_solstice < 0
+    assert after_solstice > 0
+    assert "магнитная буря" in describe_kp_index(5.5)
+
+
+@pytest.mark.asyncio
+async def test_saved_places_crud_and_atomic_current_switch(
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+) -> None:
+    """Seeds default places, switches `is_current` atomically, and blocks deleting last place."""
+    async with db_manager.session_factory() as session:
+        repo = SunshineRepository(session)
+        places = await repo.ensure_default_places(test_settings.weather)
+        assert len(places) == 3
+        assert places[0].is_current is True
+        assert sum(1 for p in places if p.is_current) == 1
+
+        kirov = places[1]
+        switched = await repo.set_current_place(kirov.id)
+        assert switched is not None
+        assert switched.is_current is True
+
+        reordered = await repo.list_places()
+        assert reordered[0].id == kirov.id
+        assert sum(1 for p in reordered if p.is_current) == 1
+
+        added = await repo.add_place(name="Сочи", query_city="Sochi,RU")
+        assert added.name == "Сочи"
+        assert await repo.delete_place(added.id) is True
+
+        # Delete until 1 remains, then verify deletion is denied
+        for p in (await repo.list_places())[1:]:
+            assert await repo.delete_place(p.id) is True
+        remaining = await repo.list_places()
+        assert len(remaining) == 1
+        assert await repo.delete_place(remaining[0].id) is False
+
+
+@pytest.mark.asyncio
+async def test_digest_service_two_pass_loop_world_spot_and_editor(
     tmp_path: Path,
     db_manager: DatabaseManager,
     test_settings: Settings,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """Runs full 2-step tool loop, enforces step-1 web_search, and persists DB state."""
+    """Runs Pass 1 (author + world spot + self-correction) and Pass 2 (editor rewrite)."""
     space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
@@ -135,11 +206,13 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
         await session.commit()
 
     mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("MSU", -5))
-    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Kirov", -12))
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("Воробьёвы горы", -5))
+    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -12))
+    mock_weather.get_air_quality = AsyncMock(return_value="хороший (AQI 2/5)")
 
     recorded_flags: list[tuple[bool, bool]] = []
     seen_candidates: list[str] = []
+    first_user_prompt: list[str] = []
 
     async def fake_complete(
         messages: list[ChatMessage],
@@ -148,9 +221,10 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
         use_web_search: bool = False,
         use_knowledge: bool = False,
     ) -> LlmResponse:
-        _ = tools
         recorded_flags.append((use_web_search, use_knowledge))
-        if len(recorded_flags) == 1:
+        call_num = len(recorded_flags)
+        if call_num == 1:
+            first_user_prompt.append(str(messages[1]["content"]))
             return LlmResponse(
                 content="",
                 finish_reason="tool_calls",
@@ -161,14 +235,18 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
                         arguments={},
                         raw_arguments="{}",
                     ),
+                    LlmToolCall(
+                        call_id="call_spot",
+                        name="get_world_spot_weather",
+                        arguments={},
+                        raw_arguments="{}",
+                    ),
                 ),
             )
-        tool_msg = messages[-1]
-        payload = json.loads(str(tool_msg["content"]))
-        if len(recorded_flags) == 2:
-            assert "source" not in payload
-            seen_candidates.extend(payload["candidates"])
-            # First try an invented word to verify self-correction
+        if call_num == 2:
+            cand_payload = json.loads(str(messages[-2]["content"]))
+            assert "source" not in cand_payload
+            seen_candidates.extend(cand_payload["candidates"])
             return LlmResponse(
                 content="",
                 finish_reason="tool_calls",
@@ -185,19 +263,41 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
                     ),
                 ),
             )
-        assert "error" in payload
-        chosen = seen_candidates[0]
+        if call_num == 3:
+            err_payload = json.loads(str(messages[-1]["content"]))
+            assert "error" in err_payload
+            chosen = seen_candidates[0]
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="call_3",
+                        name="submit_digest",
+                        arguments={
+                            "base_word": chosen,
+                            "display_word": f"{chosen}!",
+                            "html_text": f"<b>Доброе утро, {chosen}!</b> Черновик [15].",
+                        },
+                        raw_arguments="{}",
+                    ),
+                ),
+            )
+        # Call 4 is Pass 2 Editor (`finalize_digest`)
+        assert tools is not None
+        assert tools[0]["function"]["name"] == "finalize_digest"
         return LlmResponse(
             content="",
             finish_reason="tool_calls",
             tool_calls=(
                 LlmToolCall(
-                    call_id="call_3",
-                    name="submit_digest",
+                    call_id="call_edit",
+                    name="finalize_digest",
                     arguments={
-                        "base_word": chosen,
-                        "display_word": f"{chosen}!",
-                        "html_text": f"<b>Morning, {chosen}!</b> Fresh glacier news [15].",
+                        "html_text": (
+                            f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\n"
+                            "На Воробьёвых горах -5°C, зато в Кирове -12°C [7]."
+                        ),
                     },
                     raw_arguments="{}",
                 ),
@@ -215,6 +315,7 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
         session_factory=db_manager.session_factory,
         weather_client=mock_weather,
         llm_client=mock_llm,
+        prompt_loader=PromptLoader(_PROMPTS_DIR),
         screen_manager=mock_screen,
         settings=test_settings,
         nickname_space=space,
@@ -224,10 +325,15 @@ async def test_digest_service_agentic_loop_and_web_search_gating(
     assert not result.used_fallback
     assert result.base_word == seen_candidates[0]
     assert result.display_word == f"{seen_candidates[0]}!"
-    assert "[15]" not in result.html_text
+    assert "Воробьёвых горах" in result.html_text
+    assert "[7]" not in result.html_text
+    # Empty notes section MUST be omitted from the prompt
+    assert "Активные заметки" not in first_user_prompt[0]
+    assert "Текущее местонахождение" in first_user_prompt[0]
     assert recorded_flags[0] == (test_settings.llm.enable_web_search, False)
     assert recorded_flags[1] == (False, False)
     assert recorded_flags[2] == (False, False)
+    assert recorded_flags[3] == (False, False)
     mock_screen.push_screen.assert_awaited_once()
 
     async with db_manager.session_factory() as session:
@@ -265,8 +371,9 @@ async def test_digest_service_falls_back_on_llm_error(
         await session.commit()
 
     mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("MSU", -3))
-    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Kirov", -9))
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("Воробьёвы горы", -3))
+    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -9))
+    mock_weather.get_air_quality = AsyncMock(return_value=None)
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
     mock_llm.complete = AsyncMock(side_effect=LlmClientError("gateway down"))
@@ -279,6 +386,7 @@ async def test_digest_service_falls_back_on_llm_error(
         session_factory=db_manager.session_factory,
         weather_client=mock_weather,
         llm_client=mock_llm,
+        prompt_loader=PromptLoader(_PROMPTS_DIR),
         screen_manager=mock_screen,
         settings=test_settings,
         nickname_space=space,
@@ -287,7 +395,7 @@ async def test_digest_service_falls_back_on_llm_error(
 
     assert result.used_fallback is True
     assert result.word_source == "fallback"
-    assert "MSU" in result.html_text
+    assert "Воробьёвы горы" in result.html_text
     mock_screen.push_screen.assert_awaited_once()
 
 
@@ -307,7 +415,7 @@ async def test_note_service_parses_date_and_falls_back_cleanly(
                     call_id="c1",
                     name="save_note",
                     arguments={
-                        "summary": "Thesis pre-defense",
+                        "summary": "Предзащита курсовой",
                         "event_date": "2026-12-17",
                         "event_time": "14:30",
                     },
@@ -316,15 +424,19 @@ async def test_note_service_parses_date_and_falls_back_cleanly(
             ),
         )
     )
-    service = NoteService(llm_client=mock_llm, settings=test_settings)
+    service = NoteService(
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(_PROMPTS_DIR),
+        settings=test_settings,
+    )
 
     async with db_manager.session_factory() as session:
         note = await service.create_note_from_text(
             session=session,
             author_telegram_id=100,
-            raw_text="tomorrow 14:30 thesis pre-defense",
+            raw_text="завтра 14:30 предзащита курсовой",
         )
-        assert note.summary == "Thesis pre-defense"
+        assert note.summary == "Предзащита курсовой"
         assert note.event_date == date(2026, 12, 17)
         assert note.event_time == time(14, 30)
         assert note.expires_at is not None
@@ -333,9 +445,9 @@ async def test_note_service_parses_date_and_falls_back_cleanly(
         fallback_note = await service.create_note_from_text(
             session=session,
             author_telegram_id=100,
-            raw_text="buy tea",
+            raw_text="купить чай",
         )
-        assert fallback_note.summary == "buy tea"
+        assert fallback_note.summary == "купить чай"
         assert fallback_note.event_date is None
 
 

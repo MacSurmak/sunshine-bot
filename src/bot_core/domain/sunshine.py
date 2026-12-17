@@ -1,16 +1,17 @@
-"""Sunshine-bot domain ORM models for digests, shortlist cooldowns, and context notes.
+"""Sunshine-bot domain ORM models for digests, shortlist cooldowns, notes, and saved places.
 
 Responsibility:
     Defines the relational 3NF entities powering the morning/evening digest engine,
-    reaction-calibrated nickname history, 3-day shortlist deduplication, and
-    LLM-parsed admin context notes.
+    reaction-calibrated nickname history, 3-day shortlist deduplication,
+    LLM-parsed admin context notes, and DB-backed saved weather/digest locations.
 
 Invariants:
     - Strictly uses SQLAlchemy 2.x `Mapped[...]` / `mapped_column(...)`.
     - All timestamps are stored strictly in timezone-aware UTC (`DateTime(timezone=True)`).
     - `DailyDigest` stores both `base_word` (exact OpenCorpora lemma from `.npz`
       for sampler learning) and `display_word` (adapted form used in the message).
-    - `DailyDigest.digest_type` supports both `morning` and future `evening` digests.
+    - `SavedPlace` stores user-managed locations (coordinates or city query) with
+      a single active `is_current=True` focus location for morning digests.
 
 Dependencies:
     datetime, enum, sqlalchemy, bot_core.domain.base.
@@ -114,3 +115,17 @@ class ContextNote(TimestampMixin, Base):
     event_time: Mapped[time | None] = mapped_column(Time, nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_done: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+
+
+class SavedPlace(TimestampMixin, Base):
+    """DB-backed weather and digest location with a switchable `is_current` active focus."""
+
+    __tablename__ = "saved_places"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    query_city: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    is_current: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

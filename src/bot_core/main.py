@@ -52,6 +52,7 @@ from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
+from bot_core.infrastructure.clients.geo import GeoTelemetryClient
 from bot_core.infrastructure.clients.llm import OpenWebUiClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.crypto.fernet import FernetVault
@@ -62,6 +63,7 @@ from bot_core.infrastructure.nicknames.sampler import (
     SamplerError,
     load_nickname_space,
 )
+from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.infrastructure.redis.client import RedisManager
 from bot_core.infrastructure.scheduler.runner import SchedulerManager
 from bot_core.lexicon.loader import LexiconRegistry, load_lexicon
@@ -163,6 +165,14 @@ def _resolve_locales_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "locales"
 
 
+def _resolve_prompts_dir() -> Path:
+    """Resolves the prompts directory cleanly regardless of current working directory."""
+    cwd_prompts = Path("prompts")
+    if cwd_prompts.is_dir():
+        return cwd_prompts
+    return Path(__file__).resolve().parents[2] / "prompts"
+
+
 def _load_optional_nickname_space(space_path_str: str) -> NicknameSpace | None:
     """Loads the precomputed `.npz` nickname space if present, warning gracefully if missing."""
     space_path = Path(space_path_str)
@@ -203,19 +213,27 @@ def _build_sunshine_bundle(
         timeout_sec=float(settings.llm.timeout_sec),
         knowledge_collection_id=settings.llm.knowledge_collection_id,
     )
+    prompt_loader = PromptLoader(_resolve_prompts_dir())
+    geo_client = GeoTelemetryClient(http_client=http_client)
     nickname_space = _load_optional_nickname_space(settings.digest.space_path)
     digest_service = DigestService(
         session_factory=session_factory,
         weather_client=openweather_client,
         llm_client=llm_client,
+        prompt_loader=prompt_loader,
         screen_manager=screen_manager,
         settings=settings,
         nickname_space=nickname_space,
+        geo_client=geo_client,
     )
     return _SunshineBundle(
         openweather_client=openweather_client,
         digest_service=digest_service,
-        note_service=NoteService(llm_client=llm_client, settings=settings),
+        note_service=NoteService(
+            llm_client=llm_client,
+            prompt_loader=prompt_loader,
+            settings=settings,
+        ),
     )
 
 

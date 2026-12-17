@@ -1,9 +1,10 @@
-"""Core Finite State Machine (FSM) state groups.
+"""Core and sunshine-bot Finite State Machine (FSM) state groups.
 
 Responsibility:
-    Defines strict `StatesGroup` definitions for multi-step core template flows:
+    Defines strict `StatesGroup` definitions for multi-step interactive flows:
     - `AdminBroadcastState`: media/text broadcast composition and confirmation.
     - `AdminUserSearchState`: searching users by Telegram ID, `@username`, or name.
+    - `PlaceAddState`: adding a new DB-backed saved weather/digest location.
 
 Invariants:
     - Every FSM flow must be cleanly escapable via `/cancel` or the Cancel button.
@@ -31,3 +32,9 @@ class AdminUserSearchState(StatesGroup):
     """Single-step FSM for searching a user in the admin panel."""
 
     waiting_query = State()
+
+
+class PlaceAddState(StatesGroup):
+    """Single-step FSM for adding a saved place (city name or `Name | lat, lon`)."""
+
+    waiting_input = State()

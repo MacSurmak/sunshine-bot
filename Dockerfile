@@ -26,6 +26,7 @@ RUN groupadd --gid 10001 botgroup && \
 COPY --from=builder /app/.venv /app/.venv
 COPY --chown=botuser:botgroup src ./src
 COPY --chown=botuser:botgroup locales ./locales
+COPY --chown=botuser:botgroup prompts ./prompts
 COPY --chown=botuser:botgroup migrations ./migrations
 COPY --chown=botuser:botgroup alembic.ini ./alembic.ini
 

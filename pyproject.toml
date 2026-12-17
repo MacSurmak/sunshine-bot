@@ -65,6 +65,7 @@ select = [
 ignore = [
     "E501",    # handled by formatter / long docstrings
     "PLR0913", # aiogram handlers receive injected middleware kwargs
+    "RUF001",  # Russian Cyrillic strings are intentional in sunshine-bot
 ]
 
 [tool.ruff.lint.per-file-ignores]

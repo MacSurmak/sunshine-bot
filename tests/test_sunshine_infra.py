@@ -141,7 +141,7 @@ async def test_openweather_client_coords_city_404_and_wind_tiers() -> None:
         assert msu.feels_like_c == -11
         assert msu.wind_speed_ms == 7
         assert msu.wind_advice_key == "breezy"
-        assert msu.daylight_hm == "7h 00m"
+        assert msu.daylight_hm == "7 ч 00 мин"
         assert "ГЗ МГУ: -6°C" in msu.to_prompt_line()
 
         with pytest.raises(WeatherNotFoundError):

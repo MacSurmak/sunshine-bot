@@ -70,6 +70,7 @@ services:
       - .env
     volumes:
       - ./config.yaml:/app/config.yaml:ro
+      - ./prompts:/app/prompts:ro
       - ./data:/app/data
       - tg_bot_api_data:/var/lib/telegram-bot-api
     depends_on:

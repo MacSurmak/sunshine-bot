@@ -1,20 +1,19 @@
-"""Sunshine-bot inline keyboard builders (weather, digest reactions, collection, notes).
+"""Sunshine-bot inline keyboard builders (weather, places, digest reactions, collection, notes).
 
 Responsibility:
     Constructs all sunshine-bot feature keyboards strictly from `LexiconSchema`,
-    `Settings.weather`, and typed `CallbackData` factories.
+    DB-backed `SavedPlace` records, and typed `CallbackData` factories.
 
 Invariants:
     - Zero raw `callback_data` strings.
     - Pagination reuses `build_pagination_row` with `COLLECTION_PAGE_SCOPE`.
 
 Dependencies:
-    typing, aiogram.types, bot_core.config.settings, bot_core.domain.sunshine,
-    bot_core.lexicon.schema, bot_core.presentation.callbacks,
-    bot_core.presentation.keyboards.paginator.
+    typing, aiogram.types, bot_core.domain.sunshine, bot_core.lexicon.schema,
+    bot_core.presentation.callbacks, bot_core.presentation.keyboards.paginator.
 
 Extension Point:
-    Add Phase 2 saved-places / map / photo-memory keyboards here.
+    Add Phase 2 map / photo-memory keyboards here.
 """
 
 from __future__ import annotations
@@ -23,8 +22,7 @@ from typing import Final
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot_core.config.settings import WeatherSettings
-from bot_core.domain.sunshine import ContextNote, DigestReaction
+from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
 from bot_core.lexicon.schema import LexiconSchema
 from bot_core.presentation.callbacks import DigestReactCb, MenuCb, SunshineCb
 from bot_core.presentation.keyboards.paginator import build_pagination_row
@@ -36,30 +34,38 @@ _NOTE_BUTTONS_PER_ROW: Final[int] = 3
 
 def weather_menu_kb(
     l10n: LexiconSchema,
-    weather_cfg: WeatherSettings,
+    places: list[SavedPlace],
+    *,
+    is_admin: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Builds quick-select weather buttons for Home coords + configured extra cities."""
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=f"📍 {weather_cfg.home.label}",
-                callback_data=SunshineCb(action="weather_home").pack(),
-            )
-        ]
-    ]
+    """Builds quick-select weather buttons dynamically from DB `saved_places`."""
+    rows: list[list[InlineKeyboardButton]] = []
     city_row: list[InlineKeyboardButton] = []
-    for idx, city in enumerate(weather_cfg.extra_cities):
-        city_row.append(
-            InlineKeyboardButton(
-                text=f"🌆 {city.label}",
-                callback_data=SunshineCb(action="weather_city", item_id=idx).pack(),
-            )
+    for place in places:
+        prefix = "📍" if place.is_current else "🌆"
+        btn = InlineKeyboardButton(
+            text=f"{prefix} {place.name}",
+            callback_data=SunshineCb(action="weather_place", item_id=place.id).pack(),
         )
+        if place.is_current and not rows:
+            rows.append([btn])
+            continue
+        city_row.append(btn)
         if len(city_row) == _CITY_BUTTONS_PER_ROW:
             rows.append(city_row)
             city_row = []
     if city_row:
         rows.append(city_row)
+
+    if is_admin:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=l10n.sunshine.btn_manage_places,
+                    callback_data=SunshineCb(action="places_manage").pack(),
+                )
+            ]
+        )
 
     rows.append(
         [
@@ -67,6 +73,53 @@ def weather_menu_kb(
                 text=l10n.common.btn_back_main,
                 callback_data=MenuCb(action="main").pack(),
             )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def places_manage_kb(
+    l10n: LexiconSchema,
+    places: list[SavedPlace],
+) -> InlineKeyboardMarkup:
+    """Admin keyboard for switching active current location, adding, or deleting places."""
+    rows: list[list[InlineKeyboardButton]] = []
+    can_delete = len(places) > 1
+    for place in places:
+        marker = "📍" if place.is_current else "⚪"
+        row = [
+            InlineKeyboardButton(
+                text=f"{marker} {place.name}",
+                callback_data=SunshineCb(action="place_set_current", item_id=place.id).pack(),
+            )
+        ]
+        if can_delete:
+            row.append(
+                InlineKeyboardButton(
+                    text="🗑",
+                    callback_data=SunshineCb(action="place_delete", item_id=place.id).pack(),
+                )
+            )
+        rows.append(row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_place_add,
+                callback_data=SunshineCb(action="place_add").pack(),
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_back_weather,
+                callback_data=SunshineCb(action="weather").pack(),
+            ),
+            InlineKeyboardButton(
+                text=l10n.common.btn_back_main,
+                callback_data=MenuCb(action="main").pack(),
+            ),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -215,3 +268,17 @@ def notes_kb(l10n: LexiconSchema, notes: list[ContextNote]) -> InlineKeyboardMar
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def place_cancel_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
+    """Cancel button keyboard for the saved-place addition FSM."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=l10n.common.btn_cancel,
+                    callback_data=MenuCb(action="cancel").pack(),
+                )
+            ]
+        ]
+    )
