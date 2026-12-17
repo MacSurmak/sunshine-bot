@@ -1,4 +1,4 @@
-"""Sunshine-bot presentation handlers: weather, digest reactions, collection, support, notes.
+"""Sunshine-bot presentation handlers: weather, digest reactions, collection, notes, test digest.
 
 Responsibility:
     Handles all sunshine-bot MVP user and admin interactions:
@@ -7,8 +7,8 @@ Responsibility:
     - Morning digest reaction buttons (`heart`, `laugh`, `dislike`) updating DB
       weights for the blind nickname sampler while keeping the digest readable.
     - Favorite digests collection (`/collection` + paginated `PageCb`).
-    - Daytime support button (`SupportService` with localized fallback).
-    - Admin `/note <text>`, `/notes`, one-tap note completion, and `/test_digest`.
+    - Admin `/note <text>`, `/notes`, one-tap note completion, and `/test_digest`
+      plus 1-click `🧪 Тест дайджеста` / `🧪 Ещё дайджест` callback buttons.
 
 Invariants:
     - Zero hardcoded UI strings (strictly `responder.l10n`).
@@ -18,19 +18,18 @@ Invariants:
     - Every admin command/callback verifies `user.is_admin` explicitly.
 
 Dependencies:
-    html, math, datetime, typing, aiogram, loguru, sqlalchemy,
+    html, math, typing, aiogram, loguru, sqlalchemy,
     bot_core.application.*, bot_core.config.settings, bot_core.domain.*,
     bot_core.infrastructure.*, bot_core.lexicon.schema, bot_core.presentation.*.
 
 Extension Point:
-    Add Phase 2 map/photo-memory handlers to this router or a sibling router.
+    Add Phase 2 saved-places / map / photo-memory handlers to this router or a sibling router.
 """
 
 from __future__ import annotations
 
 import html
 import math
-from datetime import datetime
 from typing import Final
 
 from aiogram import F, Router
@@ -41,11 +40,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
-from bot_core.application.support_service import SupportService
 from bot_core.config.settings import Settings
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import ContextNote, DigestReaction
-from bot_core.infrastructure.clients.llm import LlmClientError
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
     WeatherClientError,
@@ -65,7 +62,7 @@ from bot_core.presentation.keyboards.sunshine_kb import (
     COLLECTION_PAGE_SCOPE,
     collection_kb,
     notes_kb,
-    support_kb,
+    post_reaction_kb,
     weather_card_kb,
     weather_menu_kb,
 )
@@ -222,6 +219,39 @@ async def _render_notes_list(
     )
 
 
+async def _run_admin_test_digest(
+    *,
+    user: User,
+    digest_service: DigestService,
+    responder: Responder,
+    force_new: bool = False,
+) -> None:
+    """Generates and sends a test digest to the admin with immediate progress feedback."""
+    await responder.show_screen(
+        responder.l10n.sunshine.test_digest_generating,
+        force_new=force_new,
+    )
+    try:
+        result = await digest_service.generate_and_send_digest(user.telegram_id)
+    except Exception as exc:
+        logger.exception("Manual test digest failed")
+        await responder.show_screen(
+            responder.l10n.sunshine.test_digest_failed.format(error=html.escape(str(exc))),
+            reply_markup=back_to_main_kb(responder.l10n),
+            force_new=True,
+        )
+        return
+
+    await responder.send_to(
+        chat_id=user.telegram_id,
+        text=responder.l10n.sunshine.test_digest_sent.format(
+            base_word=html.escape(result.base_word),
+            display_word=html.escape(result.display_word),
+            source=html.escape(result.word_source),
+        ),
+    )
+
+
 @router.message(Command("weather"))
 async def cmd_weather(
     message: Message,
@@ -323,32 +353,6 @@ async def cb_weather_city(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "support"))
-async def cb_support(
-    callback: CallbackQuery,
-    *,
-    session: AsyncSession,
-    settings: Settings,
-    support_service: SupportService,
-    responder: Responder,
-) -> None:
-    """Generates a warm daytime support message via OpenWebUI with static fallback."""
-    _ = callback
-    repo = SunshineRepository(session)
-    local_today = datetime.now(tz=settings.tz).date()
-    notes = await repo.list_relevant_notes(ref_date=local_today, horizon_days=2)
-    try:
-        text = await support_service.generate_support_message(active_notes=notes)
-    except LlmClientError as exc:
-        logger.warning("Support LLM call failed, using localized fallback: {}", exc)
-        text = responder.l10n.sunshine.support_fallback
-
-    await responder.show_screen(
-        text,
-        reply_markup=support_kb(responder.l10n),
-    )
-
-
 @router.message(Command("collection"))
 async def cmd_collection(
     message: Message,
@@ -417,6 +421,7 @@ async def cb_digest_reaction(
     callback_data: DigestReactCb,
     *,
     session: AsyncSession,
+    user: User,
     responder: Responder,
 ) -> None:
     """Persists a digest reaction (`heart`/`laugh`/`dislike`) and keeps digest readable."""
@@ -461,7 +466,7 @@ async def cb_digest_reaction(
     )
     await responder.show_screen(
         f"{digest.html_text}\n\n<i>{confirmation}</i>",
-        reply_markup=back_to_main_kb(responder.l10n),
+        reply_markup=post_reaction_kb(responder.l10n, is_admin=user.is_admin),
     )
 
 
@@ -578,24 +583,36 @@ async def cmd_test_digest(
         )
         return
 
-    try:
-        result = await digest_service.generate_and_send_digest(user.telegram_id)
-    except Exception as exc:
-        logger.exception("Manual /test_digest failed")
+    await _run_admin_test_digest(
+        user=user,
+        digest_service=digest_service,
+        responder=responder,
+        force_new=True,
+    )
+
+
+@router.callback_query(SunshineCb.filter(F.action == "test_digest"))
+async def cb_test_digest(
+    callback: CallbackQuery,
+    *,
+    user: User,
+    digest_service: DigestService,
+    responder: Responder,
+) -> None:
+    """Admin 1-click callback generating and sending a consecutive test digest."""
+    _ = callback
+    if not user.is_admin:
         await responder.show_screen(
-            responder.l10n.sunshine.test_digest_failed.format(error=html.escape(str(exc))),
+            responder.l10n.errors.admin_only,
             reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
         )
         return
 
-    await responder.send_to(
-        chat_id=user.telegram_id,
-        text=responder.l10n.sunshine.test_digest_sent.format(
-            base_word=html.escape(result.base_word),
-            display_word=html.escape(result.display_word),
-            source=html.escape(result.word_source),
-        ),
+    await _run_admin_test_digest(
+        user=user,
+        digest_service=digest_service,
+        responder=responder,
+        force_new=False,
     )
 
 

@@ -120,14 +120,14 @@ class SunshineLexicon(_LexiconSection):
     cmd_test_digest_desc: str = Field(min_length=1)
 
     btn_weather: str = Field(min_length=1)
-    btn_support: str = Field(min_length=1)
-    btn_support_more: str = Field(min_length=1)
     btn_collection: str = Field(min_length=1)
     btn_back_weather: str = Field(min_length=1)
     btn_react_heart: str = Field(min_length=1)
     btn_react_laugh: str = Field(min_length=1)
     btn_react_dislike: str = Field(min_length=1)
     btn_note_done: str = Field(min_length=1)
+    btn_test_digest: str = Field(min_length=1)
+    btn_test_digest_next: str = Field(min_length=1)
 
     weather_menu_title: str = Field(min_length=1)
     weather_card: str = Field(min_length=1)
@@ -152,8 +152,6 @@ class SunshineLexicon(_LexiconSection):
     collection_empty: str = Field(min_length=1)
     collection_item: str = Field(min_length=1)
 
-    support_fallback: str = Field(min_length=1)
-
     note_usage: str = Field(min_length=1)
     note_saved: str = Field(min_length=1)
     note_when_none: str = Field(min_length=1)
@@ -163,6 +161,7 @@ class SunshineLexicon(_LexiconSection):
     note_marked_done: str = Field(min_length=1)
     note_not_found: str = Field(min_length=1)
 
+    test_digest_generating: str = Field(min_length=1)
     test_digest_sent: str = Field(min_length=1)
     test_digest_failed: str = Field(min_length=1)
 

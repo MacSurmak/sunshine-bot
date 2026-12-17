@@ -5,14 +5,14 @@ cmd_notes_desc: "List active notes and reminders (admin)"
 cmd_test_digest_desc: "Generate and send morning digest now (admin)"
 
 btn_weather: "🌤 Weather"
-btn_support: "🫂 Cheer me up"
-btn_support_more: "🫂 One more warm note"
 btn_collection: "⭐ Collection"
 btn_back_weather: "🌤 Cities"
 btn_react_heart: "❤️ Top"
 btn_react_laugh: "😂 Hilarious"
 btn_react_dislike: "🤨 Miss"
 btn_note_done: "✅ #{id}"
+btn_test_digest: "🧪 Test digest"
+btn_test_digest_next: "🧪 Next digest"
 
 weather_menu_title: "🌤 <b>Weather</b>\n\nPick a location below or simply type any city name into the chat."
 weather_card: "🌤 <b>{label}</b>\n\nTemperature: <b>{temp}°C</b> (feels like {feels_like}°C)\nConditions: {description}\nWind: <b>{wind} m/s</b> — {wind_advice}\nHumidity: {humidity}%{daylight_line}"
@@ -37,8 +37,6 @@ collection_title: "⭐ <b>Favorite Digests</b> ({total_count}) — page {page}/{
 collection_empty: "⭐ <b>Your collection is empty</b>\n\nTap ❤️ or 😂 on any morning digest to save it here."
 collection_item: "{reaction} <b>{date}</b> · <i>{word}</i>\n{preview}"
 
-support_fallback: "💛 You are doing better than it feels right now. Take a slow breath, drink some water, and give yourself grace today."
-
 note_usage: "📝 Usage: <code>/note tomorrow at 14:30 thesis pre-defense</code>"
 note_saved: "📝 <b>Note saved</b>\n\nEvent: {summary}\nWhen: {when}"
 note_when_none: "no specific date (active until marked done)"
@@ -48,5 +46,6 @@ notes_item: "<b>#{id}</b> · {when}\n{summary}"
 note_marked_done: "✅ Note #{id} marked done."
 note_not_found: "ℹ️ Note not found."
 
+test_digest_generating: "⏳ Generating test digest..."
 test_digest_sent: "✅ Test digest sent.\nWord: <code>{base_word}</code> → <b>{display_word}</b> (source: <code>{source}</code>)"
 test_digest_failed: "⚠️ Failed to generate test digest: {error}"

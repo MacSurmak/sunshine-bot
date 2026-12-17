@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from aiogram.types import CallbackQuery
 
 from bot_core.application.digest_service import (
     DigestService,
@@ -31,7 +32,6 @@ from bot_core.application.digest_service import (
     strip_rag_citations,
 )
 from bot_core.application.note_service import NoteService
-from bot_core.application.support_service import SupportService
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
 from bot_core.domain.sunshine import DigestReaction, DigestType
@@ -53,6 +53,7 @@ from bot_core.infrastructure.nicknames.sampler import (
 )
 from bot_core.lexicon.loader import LexiconRegistry
 from bot_core.presentation.messaging.screen_manager import ScreenManager
+from bot_core.presentation.middlewares.callback_ack import InstantCallbackAckMiddleware
 
 
 def _build_synthetic_space(tmp_path: Path, count: int = 120) -> NicknameSpace:
@@ -339,19 +340,25 @@ async def test_note_service_parses_date_and_falls_back_cleanly(
 
 
 @pytest.mark.asyncio
-async def test_support_service_strips_citations_and_returns_html() -> None:
-    """SupportService returns cleaned text from OpenWebUI."""
-    mock_llm = MagicMock(spec=OpenWebUiClient)
-    mock_llm.complete = AsyncMock(
-        return_value=LlmResponse(
-            content="You got this [1]. Breathe.",
-            finish_reason="stop",
-            tool_calls=(),
-        )
-    )
-    service = SupportService(llm_client=mock_llm)
-    text = await service.generate_support_message(active_notes=[])
-    assert text == "You got this. Breathe."
+async def test_instant_callback_ack_middleware_answers_before_handler() -> None:
+    """InstantCallbackAckMiddleware calls event.answer() BEFORE running the handler."""
+    order: list[str] = []
+
+    async def fake_answer() -> None:
+        order.append("ack")
+
+    async def fake_handler(event: object, data: dict[str, object]) -> str:
+        _ = (event, data)
+        order.append("handler")
+        return "ok"
+
+    cb = MagicMock(spec=CallbackQuery)
+    cb.answer = AsyncMock(side_effect=fake_answer)
+
+    mw = InstantCallbackAckMiddleware()
+    result = await mw(fake_handler, cb, {})
+    assert result == "ok"
+    assert order == ["ack", "handler"]
 
 
 @pytest.mark.asyncio

@@ -1,8 +1,9 @@
 """Core user navigation inline keyboard builders.
 
 Responsibility:
-    Builds the main menu (including sunshine-bot feature buttons), language selector,
-    and back-to-main inline keyboards strictly from `LexiconSchema` and typed `CallbackData`.
+    Builds the main menu (including sunshine-bot feature buttons and 1-click admin
+    test digest button), language selector, and back-to-main inline keyboards
+    strictly from `LexiconSchema` and typed `CallbackData`.
 
 Invariants:
     - Zero raw strings; every label is sourced from `LexiconSchema`.
@@ -11,7 +12,8 @@ Dependencies:
     aiogram.types, bot_core.lexicon.schema, bot_core.presentation.callbacks.
 
 Extension Point:
-    Add Phase 2 top-level feature buttons (e.g. map/photo memory) to `main_menu_kb`.
+    Add Phase 2 top-level feature buttons (e.g. saved places, map, photo memory)
+    to `main_menu_kb`.
 """
 
 from __future__ import annotations
@@ -23,19 +25,13 @@ from bot_core.presentation.callbacks import AdminCb, LangCb, MenuCb, SunshineCb
 
 
 def main_menu_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup:
-    """Builds the main menu inline keyboard, optionally showing the admin button."""
+    """Builds the main menu inline keyboard, optionally showing admin tools."""
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
                 text=l10n.sunshine.btn_weather,
                 callback_data=SunshineCb(action="weather").pack(),
             ),
-            InlineKeyboardButton(
-                text=l10n.sunshine.btn_support,
-                callback_data=SunshineCb(action="support").pack(),
-            ),
-        ],
-        [
             InlineKeyboardButton(
                 text=l10n.sunshine.btn_collection,
                 callback_data=SunshineCb(action="collection").pack(),
@@ -55,6 +51,10 @@ def main_menu_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup
     if is_admin:
         rows.append(
             [
+                InlineKeyboardButton(
+                    text=l10n.sunshine.btn_test_digest,
+                    callback_data=SunshineCb(action="test_digest").pack(),
+                ),
                 InlineKeyboardButton(
                     text=l10n.common.btn_admin,
                     callback_data=AdminCb(action="panel").pack(),

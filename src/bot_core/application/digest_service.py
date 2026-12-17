@@ -630,7 +630,7 @@ class DigestService:
         reply_markup = (
             main_menu_kb(l10n, is_admin=is_admin)
             if used_fallback
-            else digest_reaction_kb(l10n, digest_id=digest_id)
+            else digest_reaction_kb(l10n, digest_id=digest_id, is_admin=is_admin)
         )
         await self._screen_manager.push_screen(
             chat_id=telegram_id,

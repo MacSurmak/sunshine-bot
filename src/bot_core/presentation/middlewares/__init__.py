@@ -1,15 +1,15 @@
-"""Outer middleware pipeline exports.
+"""Middleware pipeline exports.
 
 Responsibility:
-    Exposes the ordered middleware stack registered on `dp.update`:
-    1. `DbSessionMiddleware`
-    2. `UserContextMiddleware`
-    3. `AuthMiddleware`
-    4. `ThrottlingMiddleware`
+    Exposes the ordered outer middleware stack registered on `dp.update`
+    (`DbSessionMiddleware`, `UserContextMiddleware`, `AuthMiddleware`,
+    `ThrottlingMiddleware`) and `InstantCallbackAckMiddleware` registered on
+    `dp.callback_query`.
 
 Invariants:
-    - All four middlewares are registered as `outer_middleware` so filters and
-      handlers always receive `session`, `user`, `lang`, and `responder`.
+    - All outer middlewares run before filters and handlers.
+    - `InstantCallbackAckMiddleware` answers every authorized callback immediately
+      before executing slow async handlers.
 
 Dependencies:
     bot_core.presentation.middlewares.*.
@@ -19,6 +19,7 @@ Extension Point:
 """
 
 from bot_core.presentation.middlewares.auth import AuthMiddleware
+from bot_core.presentation.middlewares.callback_ack import InstantCallbackAckMiddleware
 from bot_core.presentation.middlewares.db import DbSessionMiddleware
 from bot_core.presentation.middlewares.throttling import ThrottlingMiddleware
 from bot_core.presentation.middlewares.user_context import UserContextMiddleware
@@ -26,6 +27,7 @@ from bot_core.presentation.middlewares.user_context import UserContextMiddleware
 __all__ = [
     "AuthMiddleware",
     "DbSessionMiddleware",
+    "InstantCallbackAckMiddleware",
     "ThrottlingMiddleware",
     "UserContextMiddleware",
 ]

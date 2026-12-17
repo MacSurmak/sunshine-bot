@@ -1,4 +1,4 @@
-"""Sunshine-bot inline keyboard builders (weather, digest reactions, collection, support, notes).
+"""Sunshine-bot inline keyboard builders (weather, digest reactions, collection, notes).
 
 Responsibility:
     Constructs all sunshine-bot feature keyboards strictly from `LexiconSchema`,
@@ -14,7 +14,7 @@ Dependencies:
     bot_core.presentation.keyboards.paginator.
 
 Extension Point:
-    Add Phase 2 map/photo-memory keyboards here.
+    Add Phase 2 saved-places / map / photo-memory keyboards here.
 """
 
 from __future__ import annotations
@@ -90,45 +90,77 @@ def weather_card_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
     )
 
 
-def digest_reaction_kb(l10n: LexiconSchema, *, digest_id: int) -> InlineKeyboardMarkup:
-    """Reaction buttons (`heart`, `laugh`, `dislike`) plus quick weather/menu navigation."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def digest_reaction_kb(
+    l10n: LexiconSchema,
+    *,
+    digest_id: int,
+    is_admin: bool = False,
+) -> InlineKeyboardMarkup:
+    """Reaction buttons (`heart`, `laugh`, `dislike`) plus quick nav and admin next-test button."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_react_heart,
+                callback_data=DigestReactCb(
+                    digest_id=digest_id,
+                    reaction=DigestReaction.HEART.value,
+                ).pack(),
+            ),
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_react_laugh,
+                callback_data=DigestReactCb(
+                    digest_id=digest_id,
+                    reaction=DigestReaction.LAUGH.value,
+                ).pack(),
+            ),
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_react_dislike,
+                callback_data=DigestReactCb(
+                    digest_id=digest_id,
+                    reaction=DigestReaction.DISLIKE.value,
+                ).pack(),
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_weather,
+                callback_data=SunshineCb(action="weather").pack(),
+            ),
+            InlineKeyboardButton(
+                text=l10n.common.btn_back_main,
+                callback_data=MenuCb(action="main").pack(),
+            ),
+        ],
+    ]
+    if is_admin:
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text=l10n.sunshine.btn_react_heart,
-                    callback_data=DigestReactCb(
-                        digest_id=digest_id,
-                        reaction=DigestReaction.HEART.value,
-                    ).pack(),
-                ),
-                InlineKeyboardButton(
-                    text=l10n.sunshine.btn_react_laugh,
-                    callback_data=DigestReactCb(
-                        digest_id=digest_id,
-                        reaction=DigestReaction.LAUGH.value,
-                    ).pack(),
-                ),
-                InlineKeyboardButton(
-                    text=l10n.sunshine.btn_react_dislike,
-                    callback_data=DigestReactCb(
-                        digest_id=digest_id,
-                        reaction=DigestReaction.DISLIKE.value,
-                    ).pack(),
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=l10n.sunshine.btn_weather,
-                    callback_data=SunshineCb(action="weather").pack(),
-                ),
-                InlineKeyboardButton(
-                    text=l10n.common.btn_back_main,
-                    callback_data=MenuCb(action="main").pack(),
-                ),
-            ],
-        ]
+                    text=l10n.sunshine.btn_test_digest_next,
+                    callback_data=SunshineCb(action="test_digest").pack(),
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def post_reaction_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup:
+    """Navigation keyboard shown after reacting to a digest (with 1-click next test for admins)."""
+    row: list[InlineKeyboardButton] = []
+    if is_admin:
+        row.append(
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_test_digest_next,
+                callback_data=SunshineCb(action="test_digest").pack(),
+            )
+        )
+    row.append(
+        InlineKeyboardButton(
+            text=l10n.common.btn_back_main,
+            callback_data=MenuCb(action="main").pack(),
+        )
     )
+    return InlineKeyboardMarkup(inline_keyboard=[row])
 
 
 def collection_kb(
@@ -155,26 +187,6 @@ def collection_kb(
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def support_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
-    """Keyboard below an on-demand support message."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=l10n.sunshine.btn_support_more,
-                    callback_data=SunshineCb(action="support").pack(),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=l10n.common.btn_back_main,
-                    callback_data=MenuCb(action="main").pack(),
-                )
-            ],
-        ]
-    )
 
 
 def notes_kb(l10n: LexiconSchema, notes: list[ContextNote]) -> InlineKeyboardMarkup:

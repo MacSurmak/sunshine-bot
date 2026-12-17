@@ -9,7 +9,7 @@ Responsibility:
        FernetVault, managed `httpx.AsyncClient`, OpenWeatherClient, OpenWebUiClient,
        and optional precomputed `NicknameSpace` (`.npz`)
     5. Assemble Bot, Dispatcher, outer middleware pipeline, ScreenManager,
-       BroadcastService, DigestService, NoteService, SupportService
+       BroadcastService, DigestService, NoteService
     6. Start optional HealthServer and embedded APScheduler with daily morning digest cron
     7. Run either polling or aiohttp webhook server with clean SIGTERM graceful shutdown
 
@@ -41,7 +41,6 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
-from aiogram.utils.callback_answer import CallbackAnswerMiddleware
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from loguru import logger
@@ -51,7 +50,6 @@ from bot_core import __version__
 from bot_core.application.broadcast import BroadcastService
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
-from bot_core.application.support_service import SupportService
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
 from bot_core.infrastructure.clients.llm import OpenWebUiClient
@@ -75,6 +73,7 @@ from bot_core.presentation.messaging.screen_manager import ScreenManager
 from bot_core.presentation.middlewares import (
     AuthMiddleware,
     DbSessionMiddleware,
+    InstantCallbackAckMiddleware,
     ThrottlingMiddleware,
     UserContextMiddleware,
 )
@@ -87,7 +86,6 @@ class _SunshineBundle:
     openweather_client: OpenWeatherClient
     digest_service: DigestService
     note_service: NoteService
-    support_service: SupportService
 
 
 def _install_signal_handlers(stop_event: asyncio.Event) -> None:
@@ -218,7 +216,6 @@ def _build_sunshine_bundle(
         openweather_client=openweather_client,
         digest_service=digest_service,
         note_service=NoteService(llm_client=llm_client, settings=settings),
-        support_service=SupportService(llm_client=llm_client),
     )
 
 
@@ -246,7 +243,6 @@ def _build_dispatcher(
     dp["openweather_client"] = sunshine.openweather_client
     dp["digest_service"] = sunshine.digest_service
     dp["note_service"] = sunshine.note_service
-    dp["support_service"] = sunshine.support_service
 
     dp.update.outer_middleware(DbSessionMiddleware(db_manager.session_factory))
     dp.update.outer_middleware(
@@ -263,7 +259,7 @@ def _build_dispatcher(
             throttling_settings=settings.throttling,
         )
     )
-    dp.callback_query.middleware(CallbackAnswerMiddleware())
+    dp.callback_query.middleware(InstantCallbackAckMiddleware())
     dp.include_router(build_root_router(extra_routers=[sunshine_router]))
     return dp
 
