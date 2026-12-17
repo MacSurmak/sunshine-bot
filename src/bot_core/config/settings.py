@@ -156,6 +156,8 @@ class LlmSettings(_StrictModel):
     max_tool_steps: int = Field(ge=2, le=12)
     enable_web_search: bool
     knowledge_collection_id: str
+    writer_reasoning_effort: str = "off"
+    writer_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
 
 
 class DigestSettings(_StrictModel):
@@ -165,6 +167,7 @@ class DigestSettings(_StrictModel):
     morning_minute: int = Field(ge=0, le=59)
     target_telegram_id: int = Field(ge=0)
     space_path: str = Field(min_length=1)
+    world_cities_path: str = Field(default="data/world_cities.tsv.gz", min_length=1)
     taste_count: int = Field(ge=1, le=50)
     explore_count: int = Field(ge=1, le=50)
     history_context_days: int = Field(ge=1, le=30)

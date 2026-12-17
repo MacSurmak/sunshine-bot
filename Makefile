@@ -1,4 +1,4 @@
-.PHONY: lint typecheck test cov check test-docker gen-secrets migrate up-local up-local-api up-ext
+.PHONY: lint typecheck test cov check test-docker gen-secrets fetch-cities migrate up-local up-local-api up-ext
 
 lint:
 	ruff check src tests migrations
@@ -37,3 +37,6 @@ up-local-api:
 
 up-ext:
 	docker compose up -d --build
+
+fetch-cities:
+	python3 scripts/fetch_world_cities.py

@@ -43,10 +43,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
+from aiogram.exceptions import TelegramAPIError
 from loguru import logger
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot_core.config.settings import Settings
+from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.sunshine import (
     ContextNote,
     DailyDigest,
@@ -56,9 +59,9 @@ from bot_core.domain.sunshine import (
 )
 from bot_core.infrastructure.clients.geo import (
     GeoTelemetryClient,
+    WorldCityCatalog,
     compute_daylight_delta_minutes,
     describe_kp_index,
-    pick_random_world_spot,
 )
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
@@ -99,8 +102,8 @@ _SECONDS_PER_DAY: Final[float] = 86400.0
 _KP_MENTION_THRESHOLD: Final[float] = 4.0
 _RAG_CITATION_RE: Final[re.Pattern[str]] = re.compile(r"\s*\[\d+\]")
 _FALLBACK_WORD: Final[str] = "fallback"
-_AUTHOR_PROMPT_NAME: Final[str] = "digest_author"
-_EDITOR_PROMPT_NAME: Final[str] = "digest_editor"
+_PLANNER_PROMPT_NAME: Final[str] = "digest_planner"
+_WRITER_PROMPT_NAME: Final[str] = "digest_writer"
 
 _WEEKDAYS_RU: Final[tuple[str, ...]] = (
     "понедельник",
@@ -112,7 +115,7 @@ _WEEKDAYS_RU: Final[tuple[str, ...]] = (
     "воскресенье",
 )
 
-_DIGEST_TOOLS: Final[list[ToolSchema]] = [
+_PLANNER_TOOLS: Final[tuple[ToolSchema, ...]] = (
     {
         "type": "function",
         "function": {
@@ -131,10 +134,10 @@ _DIGEST_TOOLS: Final[list[ToolSchema]] = [
     {
         "type": "function",
         "function": {
-            "name": "get_world_spot_weather",
+            "name": "get_random_world_city_weather",
             "description": (
-                "Возвращает случайную географически интересную точку мира, её координаты, "
-                "географическую особенность и реальную погоду там прямо сейчас."
+                "Выбирает случайный населённый пункт Земли из полной базы GeoNames (237k+ точек "
+                "в 246 странах), возвращает его координаты, высоту, население и живую погоду сейчас."
             ),
             "parameters": {
                 "type": "object",
@@ -146,8 +149,11 @@ _DIGEST_TOOLS: Final[list[ToolSchema]] = [
     {
         "type": "function",
         "function": {
-            "name": "submit_digest",
-            "description": "Отправляет готовый черновик утреннего дайджеста в Telegram HTML.",
+            "name": "submit_plan",
+            "description": (
+                "Фиксирует выбранное прозвище и короткий структурированный план (3-4 тезиса) "
+                "для финального писателя дайджеста."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -160,42 +166,23 @@ _DIGEST_TOOLS: Final[list[ToolSchema]] = [
                     "display_word": {
                         "type": "string",
                         "description": (
-                            "Форма прозвища, использованная в тексте "
-                            "(может быть естественно адаптирована по роду/падежу)."
+                            "Форма прозвища для обращения (естественно адаптированная по-русски)."
                         ),
                     },
-                    "html_text": {
+                    "talking_points": {
                         "type": "string",
-                        "description": "Текст утреннего сообщения в Telegram HTML на русском.",
+                        "description": (
+                            "Короткий структурированный план на русском (3-4 тезиса: погода/одежда, "
+                            "контраст, сюжет дня, интонация) без готового художественного текста."
+                        ),
                     },
                 },
-                "required": ["base_word", "display_word", "html_text"],
+                "required": ["base_word", "display_word", "talking_points"],
                 "additionalProperties": False,
             },
         },
     },
-]
-
-_EDITOR_TOOLS: Final[list[ToolSchema]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "finalize_digest",
-            "description": "Возвращает отредактированный чистовой Telegram HTML дайджеста.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "html_text": {
-                        "type": "string",
-                        "description": "Финальный чистый Telegram HTML на естественном русском.",
-                    },
-                },
-                "required": ["html_text"],
-                "additionalProperties": False,
-            },
-        },
-    },
-]
+)
 
 
 @dataclass(frozen=True)
@@ -211,8 +198,18 @@ class DigestDeliveryResult:
 
 
 @dataclass(frozen=True)
+class _DigestPlan:
+    """Validated plan returned by Step 1 (Planner, thinking ON) via `submit_plan`."""
+
+    base_word: str
+    display_word: str
+    word_source: str
+    talking_points: str
+
+
+@dataclass(frozen=True)
 class _SubmittedDigest:
-    """Validated payload returned by the model via `submit_digest`."""
+    """Final digest produced by Step 2 (Writer, thinking OFF)."""
 
     base_word: str
     display_word: str
@@ -295,21 +292,9 @@ def _format_daylight_delta_ru(delta_min: int) -> str:
     return "без изменений к вчерашнему дню (около солнцестояния)"
 
 
-def _format_user_prompt(
-    *,
-    local_now: datetime,
-    weather_ctx: _WeatherContext,
-    notes: list[ContextNote],
-    recent_digests: list[DailyDigest],
-    web_search_enabled: bool,
-) -> str:
-    """Assembles the 100% Russian dynamic context block for the author pass."""
-    weekday = _WEEKDAYS_RU[local_now.weekday()]
-    lines: list[str] = [
-        f"Текущая дата и время (МСК): {local_now.strftime('%d.%m.%Y %H:%M')} ({weekday})",
-        "",
-    ]
-
+def _format_weather_lines(weather_ctx: _WeatherContext) -> list[str]:
+    """Formats current location weather, contrast cities, and geomagnetic telemetry."""
+    lines: list[str] = []
     if weather_ctx.current_snapshot is not None:
         current_line = weather_ctx.current_snapshot.to_prompt_line()
         extras: list[str] = []
@@ -327,48 +312,111 @@ def _format_user_prompt(
     if weather_ctx.contrast_snapshots:
         lines.append("")
         lines.append("Другие сохранённые города (используй для живого контраста):")
-        for snap in weather_ctx.contrast_snapshots:
-            lines.append(f"- {snap.to_prompt_line()}")
+        lines.extend(f"- {snap.to_prompt_line()}" for snap in weather_ctx.contrast_snapshots)
 
     if weather_ctx.kp_index is not None and weather_ctx.kp_index >= _KP_MENTION_THRESHOLD:
         lines.append("")
         lines.append(f"Геомагнитная обстановка: {describe_kp_index(weather_ctx.kp_index)}")
+    return lines
 
-    if notes:
-        lines.append("")
-        lines.append("Активные заметки и напоминания (обязательно органично вплети):")
-        for note in notes:
-            when_parts: list[str] = []
-            if note.event_date is not None:
-                when_parts.append(note.event_date.strftime("%d.%m.%Y"))
-            if note.event_time is not None:
-                when_parts.append(note.event_time.strftime("%H:%M"))
-            when_str = " ".join(when_parts) if when_parts else "актуально сейчас"
-            lines.append(f"- [{when_str}] {note.summary}")
 
-    if recent_digests:
-        lines.append("")
-        lines.append("Недавние дайджесты и реакции (не повторяй заходы и формулировки):")
-        for item in recent_digests:
-            snippet = " ".join(item.html_text.split())[:140]
-            lines.append(
-                f"- слово={item.display_word} ({item.base_word}), "
-                f"реакция={item.reaction}: {snippet}"
-            )
+def _format_notes_lines(notes: list[ContextNote]) -> list[str]:
+    """Formats active context notes; returns empty list when there are no notes."""
+    if not notes:
+        return []
+    lines: list[str] = ["", "Активные заметки и напоминания (обязательно органично вплети):"]
+    for note in notes:
+        when_parts: list[str] = []
+        if note.event_date is not None:
+            when_parts.append(note.event_date.strftime("%d.%m.%Y"))
+        if note.event_time is not None:
+            when_parts.append(note.event_time.strftime("%H:%M"))
+        when_str = " ".join(when_parts) if when_parts else "актуально сейчас"
+        lines.append(f"- [{when_str}] {note.summary}")
+    return lines
+
+
+def _format_recent_digests_lines(recent_digests: list[DailyDigest]) -> list[str]:
+    """Formats recent digests and reactions so the planner avoids repetition."""
+    if not recent_digests:
+        return []
+    lines: list[str] = ["", "Недавние дайджесты и реакции (не повторяй заходы и формулировки):"]
+    for item in recent_digests:
+        snippet = " ".join(item.html_text.split())[:140]
+        lines.append(
+            f"- слово={item.display_word} ({item.base_word}), "
+            f"реакция={item.reaction}: {snippet}"
+        )
+    return lines
+
+
+def _format_user_prompt(
+    *,
+    local_now: datetime,
+    weather_ctx: _WeatherContext,
+    notes: list[ContextNote],
+    recent_digests: list[DailyDigest],
+    web_search_enabled: bool,
+) -> str:
+    """Assembles the 100% Russian dynamic context block for Step 1 (Planner)."""
+    weekday = _WEEKDAYS_RU[local_now.weekday()]
+    lines: list[str] = [
+        f"Текущая дата и время (МСК): {local_now.strftime('%d.%m.%Y %H:%M')} ({weekday})",
+        "",
+    ]
+    lines.extend(_format_weather_lines(weather_ctx))
+    lines.extend(_format_notes_lines(notes))
+    lines.extend(_format_recent_digests_lines(recent_digests))
 
     if web_search_enabled:
         lines.append("")
         lines.append(
             "Опционально: если поиск принёс действительно свежую новость из географии, "
-            "картографии, гляциологии или космоса, можешь аккуратно упомянуть её без ссылок и `[1]`."
+            "картографии, гляциологии или космоса, добавь её тезисом без ссылок и `[1]`."
         )
 
     lines.append("")
     lines.append(
-        "Вызови `get_nickname_candidates`, при желании `get_world_spot_weather`, "
-        "и затем отправь черновик через `submit_digest`."
+        "Вызови `get_nickname_candidates`, при отсутствии срочных заметок — "
+        "`get_random_world_city_weather`, и зафиксируй план через `submit_plan`."
     )
     return "\n".join(lines)
+
+
+def _validate_submitted_plan(
+    arguments: dict[str, JsonValue],
+    offered_sources: dict[str, str],
+) -> tuple[_DigestPlan | None, str | None]:
+    """Validates `submit_plan` tool arguments against the blind shortlist."""
+    raw_base = arguments.get("base_word")
+    raw_display = arguments.get("display_word")
+    raw_points = arguments.get("talking_points")
+    if (
+        not isinstance(raw_base, str)
+        or not isinstance(raw_display, str)
+        or not isinstance(raw_points, str)
+        or not raw_points.strip()
+    ):
+        return None, "base_word, display_word и talking_points должны быть непустыми строками"
+
+    base_word = raw_base.strip()
+    stripped_display = raw_display.strip()
+    display_word = stripped_display if stripped_display else base_word
+    if base_word not in offered_sources:
+        return (
+            None,
+            f"Слово '{base_word}' отсутствует в списке get_nickname_candidates. "
+            "Возьми точное слово из списка.",
+        )
+    return (
+        _DigestPlan(
+            base_word=base_word,
+            display_word=display_word,
+            word_source=offered_sources[base_word],
+            talking_points=strip_rag_citations(raw_points),
+        ),
+        None,
+    )
 
 
 def _build_fallback_digest(
@@ -412,6 +460,7 @@ class DigestService:
         settings: Settings,
         nickname_space: NicknameSpace | None,
         geo_client: GeoTelemetryClient | None = None,
+        world_cities: WorldCityCatalog | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._weather = weather_client
@@ -421,6 +470,7 @@ class DigestService:
         self._settings = settings
         self._space = nickname_space
         self._geo = geo_client
+        self._world_cities = world_cities
 
     async def _fetch_place_weather(self, place: SavedPlace) -> WeatherSnapshot:
         """Fetches weather for a DB-backed `SavedPlace` by coordinates or city query."""
@@ -430,7 +480,7 @@ class DigestService:
                 lon=place.lon,
                 label=place.name,
             )
-        query = place.query_city or place.name
+        query = place.query_city if place.query_city else place.name
         return await self._weather.get_by_city(query, label=place.name)
 
     async def _collect_weather_context(
@@ -489,95 +539,106 @@ class DigestService:
             kp_index=kp_index,
         )
 
-    async def _fetch_random_world_spot_payload(self) -> dict[str, JsonValue]:
-        """Picks a random curated world spot and fetches its live OpenWeather snapshot."""
-        spot = pick_random_world_spot()
+    async def _fetch_random_world_city_payload(self) -> tuple[dict[str, JsonValue], str | None]:
+        """Picks a country-stratified random GeoNames settlement and fetches live weather."""
+        if self._world_cities is None:
+            return {
+                "error": (
+                    "База городов GeoNames не загружена (выполните `make fetch-cities`). "
+                    "Пропусти случайный город и переходи к submit_plan."
+                )
+            }, None
+
+        city = self._world_cities.pick_random_city()
         try:
             snap = await self._weather.get_by_coords(
-                lat=spot.lat,
-                lon=spot.lon,
-                label=spot.name,
+                lat=city.lat,
+                lon=city.lon,
+                label=city.name,
             )
+            weather_line = snap.to_prompt_line()
         except WeatherClientError as exc:
-            logger.debug("World spot weather unavailable for '{}': {}", spot.name, exc)
-            return {
-                "name": spot.name,
-                "region": spot.region,
-                "geo_hint": spot.geo_hint,
-                "weather": "данные временно недоступны",
-            }
-        return {
-            "name": spot.name,
-            "region": spot.region,
-            "lat": round(spot.lat, 2),
-            "lon": round(spot.lon, 2),
-            "geo_hint": spot.geo_hint,
-            "weather": snap.to_prompt_line(),
-        }
+            logger.debug("World city weather unavailable for '{}' ({}): {}", city.name, city.country_code, exc)
+            weather_line = "данные погоды временно недоступны"
 
-    async def _run_editor_pass(
+        payload: dict[str, JsonValue] = {
+            "name": city.name,
+            "country_code": city.country_code,
+            "lat": round(city.lat, 2),
+            "lon": round(city.lon, 2),
+            "population": city.population,
+            "weather": weather_line,
+        }
+        elev_part = ""
+        if city.elevation_m is not None:
+            payload["elevation_m"] = city.elevation_m
+            elev_part = f", высота {city.elevation_m} м"
+        fact_line = (
+            f"{city.name} ({city.country_code}, {round(city.lat, 2)}°, {round(city.lon, 2)}°, "
+            f"население {city.population}{elev_part}): {weather_line}"
+        )
+        return payload, fact_line
+
+    async def _run_writer_pass(
         self,
         *,
-        draft: _SubmittedDigest,
+        plan: _DigestPlan,
         context_summary: str,
-        world_spot_fact: str | None,
-    ) -> str:
-        """Runs Pass 2 editorial critique & rewrite; falls back cleanly to Pass 1 draft."""
+        world_city_fact: str | None,
+    ) -> str | None:
+        """Runs Step 2 (Writer) with thinking disabled via `reasoning_effort` override."""
         try:
-            editor_prompt = await self._prompts.read(_EDITOR_PROMPT_NAME)
+            writer_prompt = await self._prompts.read(_WRITER_PROMPT_NAME)
         except PromptLoadError as exc:
-            logger.warning("Editor prompt unavailable, keeping Pass 1 draft: {}", exc)
-            return draft.html_text
+            logger.error("Writer prompt load failed: {}", exc)
+            return None
 
-        editor_user_parts: list[str] = [
-            f"Выбранное прозвище: {draft.display_word} (словарная форма: {draft.base_word})",
+        writer_parts: list[str] = [
+            f"Выбранное прозвище: {plan.display_word} (словарная форма: {plan.base_word})",
             "",
-            "Исходная фактическая сводка (для проверки цифр и географии):",
+            "Утверждённый план (тезисы):",
+            plan.talking_points,
+            "",
+            "Исходная фактическая сводка (опирайся только на эти цифры):",
             context_summary,
         ]
-        if world_spot_fact:
-            editor_user_parts.extend(["", f"Случайная точка мира: {world_spot_fact}"])
-        editor_user_parts.extend(
-            [
-                "",
-                "Черновик дайджеста для вычитки и переписывания начисто:",
-                draft.html_text,
-            ]
-        )
+        if world_city_fact is not None:
+            writer_parts.extend(["", f"Случайный населённый пункт мира (GeoNames): {world_city_fact}"])
 
         messages: list[ChatMessage] = [
-            {"role": "system", "content": editor_prompt},
-            {"role": "user", "content": "\n".join(editor_user_parts)},
+            {"role": "system", "content": writer_prompt},
+            {"role": "user", "content": "\n".join(writer_parts)},
         ]
+        effort_raw = self._settings.llm.writer_reasoning_effort.strip()
+        effort_arg = effort_raw if effort_raw else None
         try:
             response = await self._llm.complete(
                 messages,
-                tools=_EDITOR_TOOLS,
+                tools=None,
                 use_web_search=False,
                 use_knowledge=False,
+                reasoning_effort=effort_arg,
+                temperature=self._settings.llm.writer_temperature,
             )
         except LlmClientError as exc:
-            logger.warning("Digest editor pass failed, keeping Pass 1 draft: {}", exc)
-            return draft.html_text
+            logger.warning("Digest writer pass failed: {}", exc)
+            return None
 
-        for call in response.tool_calls:
-            if call.name == "finalize_digest":
-                raw_html = call.arguments.get("html_text")
-                if isinstance(raw_html, str) and raw_html.strip():
-                    return strip_rag_citations(raw_html)
+        cleaned = strip_rag_citations(response.content)
+        if not cleaned:
+            logger.warning("Digest writer returned empty text")
+            return None
+        return cleaned
 
-        logger.warning("Digest editor did not call finalize_digest, keeping Pass 1 draft")
-        return draft.html_text
-
-    async def _load_author_prompt(self) -> str | None:
-        """Loads the external author system prompt, logging cleanly on failure."""
+    async def _load_planner_prompt(self) -> str | None:
+        """Loads the external planner system prompt, logging cleanly on failure."""
         if self._space is None:
             logger.warning("NicknameSpace is not loaded; falling back to weather-only digest")
             return None
         try:
-            return await self._prompts.read(_AUTHOR_PROMPT_NAME)
+            return await self._prompts.read(_PLANNER_PROMPT_NAME)
         except PromptLoadError as exc:
-            logger.error("Author prompt load failed: {}", exc)
+            logger.error("Planner prompt load failed: {}", exc)
             return None
 
     async def _run_agent_loop(
@@ -589,9 +650,9 @@ class DigestService:
         recent_digests: list[DailyDigest],
         base_state: SamplerState,
     ) -> tuple[_SubmittedDigest | None, list[list[str]]]:
-        """Executes Pass 1 (Author) tool loop followed by Pass 2 (Editor) refinement."""
-        author_prompt = await self._load_author_prompt()
-        if self._space is None or author_prompt is None:
+        """Executes Step 1 (Planner, thinking ON) followed by Step 2 (Writer, thinking OFF)."""
+        planner_prompt = await self._load_planner_prompt()
+        if self._space is None or planner_prompt is None:
             return None, []
 
         user_prompt = _format_user_prompt(
@@ -607,7 +668,7 @@ class DigestService:
             explore_count=self._settings.digest.explore_count,
         )
         messages: list[ChatMessage] = [
-            {"role": "system", "content": author_prompt},
+            {"role": "system", "content": planner_prompt},
             {"role": "user", "content": user_prompt},
         ]
 
@@ -615,7 +676,7 @@ class DigestService:
         offered_sources: dict[str, str] = {}
         offered_batches: list[list[str]] = []
         candidate_calls = 0
-        world_spot_fact: str | None = None
+        world_city_fact: str | None = None
 
         for step in range(1, self._settings.llm.max_tool_steps + 1):
             use_web = step == 1 and self._settings.llm.enable_web_search
@@ -623,17 +684,17 @@ class DigestService:
             try:
                 response = await self._llm.complete(
                     messages,
-                    tools=_DIGEST_TOOLS,
+                    tools=_PLANNER_TOOLS,
                     use_web_search=use_web,
                     use_knowledge=use_kb,
                 )
             except LlmClientError as exc:
-                logger.warning("Digest LLM step {} failed: {}", step, exc)
+                logger.warning("Digest planner step {} failed: {}", step, exc)
                 return None, offered_batches
 
             messages.append(response.to_assistant_message())
             if not response.tool_calls:
-                logger.warning("Digest LLM stopped at step {} without calling submit_digest", step)
+                logger.warning("Digest planner stopped at step {} without calling submit_plan", step)
                 return None, offered_batches
 
             for call in response.tool_calls:
@@ -645,7 +706,7 @@ class DigestService:
                                 {
                                     "error": (
                                         "Достигнут лимит перегенераций списка. Выбери одно слово "
-                                        "из уже показанных кандидатов и вызови submit_digest."
+                                        "из уже показанных кандидатов и вызови submit_plan."
                                     )
                                 },
                             )
@@ -689,69 +750,36 @@ class DigestService:
                     )
                     continue
 
-                if call.name == "get_world_spot_weather":
-                    spot_payload = await self._fetch_random_world_spot_payload()
-                    world_spot_fact = (
-                        f"{spot_payload.get('name')} ({spot_payload.get('region')}): "
-                        f"{spot_payload.get('weather')} — {spot_payload.get('geo_hint')}"
-                    )
-                    messages.append(make_tool_result_message(call.call_id, spot_payload))
+                if call.name == "get_random_world_city_weather":
+                    city_payload, city_fact = await self._fetch_random_world_city_payload()
+                    if city_fact is not None:
+                        world_city_fact = city_fact
+                    messages.append(make_tool_result_message(call.call_id, city_payload))
                     continue
 
-                if call.name == "submit_digest":
-                    raw_base = call.arguments.get("base_word")
-                    raw_display = call.arguments.get("display_word")
-                    raw_html = call.arguments.get("html_text")
-                    if (
-                        not isinstance(raw_base, str)
-                        or not isinstance(raw_display, str)
-                        or not isinstance(raw_html, str)
-                        or not raw_html.strip()
-                    ):
+                if call.name == "submit_plan":
+                    plan, plan_err = _validate_submitted_plan(call.arguments, offered_sources)
+                    if plan is None:
                         messages.append(
-                            make_tool_result_message(
-                                call.call_id,
-                                {"error": "base_word, display_word и html_text должны быть строками"},
-                            )
+                            make_tool_result_message(call.call_id, {"error": plan_err if plan_err is not None else "Invalid plan"})
                         )
                         continue
-
-                    base_word = raw_base.strip()
-                    display_word = raw_display.strip() or base_word
-                    if base_word not in offered_sources:
-                        messages.append(
-                            make_tool_result_message(
-                                call.call_id,
-                                {
-                                    "error": (
-                                        f"Слово '{base_word}' отсутствует в списке "
-                                        "get_nickname_candidates. Возьми точное слово из списка."
-                                    )
-                                },
-                            )
-                        )
-                        continue
-
-                    draft = _SubmittedDigest(
-                        base_word=base_word,
-                        display_word=display_word,
-                        word_source=offered_sources[base_word],
-                        html_text=strip_rag_citations(raw_html),
-                    )
-                    refined_html = await self._run_editor_pass(
-                        draft=draft,
+                    final_html = await self._run_writer_pass(
+                        plan=plan,
                         context_summary=user_prompt,
-                        world_spot_fact=world_spot_fact,
+                        world_city_fact=world_city_fact,
                     )
-                    return (
+                    submitted = (
                         _SubmittedDigest(
-                            base_word=draft.base_word,
-                            display_word=draft.display_word,
-                            word_source=draft.word_source,
-                            html_text=refined_html,
-                        ),
-                        offered_batches,
+                            base_word=plan.base_word,
+                            display_word=plan.display_word,
+                            word_source=plan.word_source,
+                            html_text=final_html,
+                        )
+                        if final_html is not None
+                        else None
                     )
+                    return submitted, offered_batches
 
                 messages.append(
                     make_tool_result_message(
@@ -761,7 +789,7 @@ class DigestService:
                 )
 
         logger.warning(
-            "Digest LLM exceeded max_tool_steps={} without submit_digest",
+            "Digest planner exceeded max_tool_steps={} without submit_plan",
             self._settings.llm.max_tool_steps,
         )
         return None, offered_batches
@@ -907,5 +935,5 @@ class DigestService:
             return
         try:
             await self.generate_and_send_digest(target_id, digest_type=DigestType.MORNING)
-        except Exception:
+        except (BotCoreError, SQLAlchemyError, TelegramAPIError, ValueError, OSError):
             logger.exception("Scheduled morning digest failed for telegram_id={}", target_id)

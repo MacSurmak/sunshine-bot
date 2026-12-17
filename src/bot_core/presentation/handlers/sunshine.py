@@ -35,15 +35,18 @@ import math
 from typing import Final
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from loguru import logger
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings
+from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
 from bot_core.infrastructure.clients.openweather import (
@@ -292,7 +295,7 @@ async def _run_admin_test_digest(
     )
     try:
         result = await digest_service.generate_and_send_digest(user.telegram_id)
-    except Exception as exc:
+    except (BotCoreError, SQLAlchemyError, TelegramAPIError, ValueError, OSError) as exc:
         logger.exception("Manual test digest failed")
         await responder.show_screen(
             responder.l10n.sunshine.test_digest_failed.format(error=html.escape(str(exc))),

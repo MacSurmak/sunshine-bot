@@ -52,7 +52,11 @@ from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
-from bot_core.infrastructure.clients.geo import GeoTelemetryClient
+from bot_core.infrastructure.clients.geo import (
+    GeoTelemetryClient,
+    WorldCityCatalog,
+    load_world_city_catalog,
+)
 from bot_core.infrastructure.clients.llm import OpenWebUiClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.crypto.fernet import FernetVault
@@ -192,6 +196,30 @@ def _load_optional_nickname_space(space_path_str: str) -> NicknameSpace | None:
     return space
 
 
+def _load_optional_world_cities(cities_path_str: str) -> WorldCityCatalog | None:
+    """Loads the GeoNames `world_cities.tsv.gz` catalog if present, warning gracefully if missing."""
+    cities_path = Path(cities_path_str)
+    if not cities_path.is_file():
+        logger.warning(
+            "World cities catalog not found at '{}' — run `make fetch-cities` to enable "
+            "random GeoNames settlements in morning digests.",
+            cities_path,
+        )
+        return None
+    try:
+        catalog = load_world_city_catalog(cities_path)
+    except (OSError, ValueError) as exc:
+        logger.error("Failed to load world cities catalog '{}': {}", cities_path, exc)
+        return None
+    logger.info(
+        "Loaded WorldCityCatalog from '{}' ({} settlements across {} countries)",
+        cities_path,
+        catalog.total_cities,
+        catalog.country_count,
+    )
+    return catalog
+
+
 def _build_sunshine_bundle(
     *,
     settings: Settings,
@@ -216,6 +244,7 @@ def _build_sunshine_bundle(
     prompt_loader = PromptLoader(_resolve_prompts_dir())
     geo_client = GeoTelemetryClient(http_client=http_client)
     nickname_space = _load_optional_nickname_space(settings.digest.space_path)
+    world_cities = _load_optional_world_cities(settings.digest.world_cities_path)
     digest_service = DigestService(
         session_factory=session_factory,
         weather_client=openweather_client,
@@ -225,6 +254,7 @@ def _build_sunshine_bundle(
         settings=settings,
         nickname_space=nickname_space,
         geo_client=geo_client,
+        world_cities=world_cities,
     )
     return _SunshineBundle(
         openweather_client=openweather_client,

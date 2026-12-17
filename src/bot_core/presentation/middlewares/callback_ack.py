@@ -13,7 +13,7 @@ Invariants:
       without aborting handler execution.
 
 Dependencies:
-    collections.abc, aiogram, loguru.
+    collections.abc, aiogram, loguru, bot_core.presentation.middlewares.db.
 
 Extension Point:
     Zero per-handler boilerplate required; all feature routers inherit this globally.
@@ -28,8 +28,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, TelegramObject
 from loguru import logger
 
-type MiddlewareData = dict[str, object]
-type HandlerResult = object
+from bot_core.presentation.middlewares.db import HandlerResult, MiddlewareData
 
 
 class InstantCallbackAckMiddleware(BaseMiddleware):

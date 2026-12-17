@@ -231,18 +231,20 @@ class OpenWeatherClient:
 
         try:
             data = response.json()
-            items = data.get("list")
-            if isinstance(items, list) and items:
-                first = items[0]
-                if isinstance(first, dict):
-                    main_block = first.get("main")
-                    if isinstance(main_block, dict):
-                        aqi_val = int(main_block["aqi"])
-                        return _AQI_LABELS_RU.get(aqi_val)
-        except (ValueError, TypeError, KeyError) as exc:
-            logger.debug("OpenWeatherMap AQI parse skipped: {}", exc)
+        except ValueError as exc:
+            logger.debug("OpenWeatherMap AQI JSON parse skipped: {}", exc)
             return None
-        return None
+
+        aqi_label: str | None = None
+        if isinstance(data, dict):
+            items = data.get("list")
+            if isinstance(items, list) and items and isinstance(items[0], dict):
+                main_block = items[0].get("main")
+                if isinstance(main_block, dict):
+                    raw_aqi = main_block.get("aqi")
+                    if isinstance(raw_aqi, int) and not isinstance(raw_aqi, bool):
+                        aqi_label = _AQI_LABELS_RU.get(raw_aqi)
+        return aqi_label
 
     async def _fetch(
         self,
@@ -275,7 +277,7 @@ class OpenWeatherClient:
         lat = parsed.coord.lat if parsed.coord.lat is not None else (fallback_coords[0] if fallback_coords else None)
         lon = parsed.coord.lon if parsed.coord.lon is not None else (fallback_coords[1] if fallback_coords else None)
         return WeatherSnapshot(
-            label=label_override or parsed.name,
+            label=label_override if label_override else parsed.name,
             city_name=parsed.name,
             temp_c=round(parsed.main.temp),
             feels_like_c=round(parsed.main.feels_like),

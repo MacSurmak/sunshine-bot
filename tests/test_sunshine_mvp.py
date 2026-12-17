@@ -24,14 +24,17 @@ Extension Point:
 
 from __future__ import annotations
 
+import gzip
 import json
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, time
 from pathlib import Path
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
-from aiogram.types import CallbackQuery
+from aiogram.types import CallbackQuery, TelegramObject
 
 from bot_core.application.digest_service import (
     DigestService,
@@ -42,7 +45,12 @@ from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
 from bot_core.domain.sunshine import DigestReaction, DigestType
-from bot_core.infrastructure.clients.geo import compute_daylight_delta_minutes, describe_kp_index
+from bot_core.infrastructure.clients.geo import (
+    WorldCityCatalog,
+    compute_daylight_delta_minutes,
+    describe_kp_index,
+    load_world_city_catalog,
+)
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     LlmClientError,
@@ -63,8 +71,9 @@ from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 from bot_core.lexicon.loader import LexiconRegistry
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 from bot_core.presentation.middlewares.callback_ack import InstantCallbackAckMiddleware
+from bot_core.presentation.middlewares.db import HandlerResult, MiddlewareData
 
-_PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
+_PROMPTS_DIR: Final[Path] = Path(__file__).resolve().parents[1] / "prompts"
 
 
 def _build_synthetic_space(tmp_path: Path, count: int = 120) -> NicknameSpace:
@@ -129,24 +138,35 @@ def test_strip_rag_citations_removes_brackets_cleanly() -> None:
 async def test_prompt_loader_reads_repo_prompts_and_blocks_traversal() -> None:
     """PromptLoader reads all external Russian prompts and rejects path traversal."""
     loader = PromptLoader(_PROMPTS_DIR)
-    author = await loader.read("digest_author")
-    editor = await loader.read("digest_editor")
+    planner = await loader.read("digest_planner")
+    writer = await loader.read("digest_writer")
     note = await loader.read("note_parser")
-    assert "get_nickname_candidates" in author
-    assert "finalize_digest" in editor
+    assert "get_nickname_candidates" in planner
+    assert "submit_plan" in planner
+    assert "Telegram HTML" in writer
     assert "save_note" in note
 
     with pytest.raises(PromptLoadError):
         await loader.read("../secret")
 
 
-def test_geo_daylight_delta_and_kp_description() -> None:
-    """Daylight delta is negative before winter solstice and positive after Dec 21."""
+def test_geo_daylight_delta_kp_and_world_city_catalog(tmp_path: Path) -> None:
+    """Verifies daylight delta sign flip, Kp text, and GeoNames catalog loading/sampling."""
     before_solstice = compute_daylight_delta_minutes(55.7029, date(2026, 12, 10))
     after_solstice = compute_daylight_delta_minutes(55.7029, date(2027, 1, 10))
     assert before_solstice < 0
     assert after_solstice > 0
     assert "магнитная буря" in describe_kp_index(5.5)
+
+    tsv_gz = tmp_path / "world_cities.tsv.gz"
+    with gzip.open(tsv_gz, "wt", encoding="utf-8") as fh:
+        fh.write("2427123\tN'Djamena\tTD\t12.1067\t15.0444\t1092066\t298\n")
+        fh.write("3833367\tUshuaia\tAR\t-54.8019\t-68.3030\t58045\t23\n")
+    catalog = load_world_city_catalog(tsv_gz)
+    assert catalog.total_cities == 2
+    assert catalog.country_count == 2
+    picked = catalog.pick_random_city()
+    assert picked.country_code in {"TD", "AR"}
 
 
 @pytest.mark.asyncio
@@ -210,18 +230,26 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
     mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -12))
     mock_weather.get_air_quality = AsyncMock(return_value="хороший (AQI 2/5)")
 
-    recorded_flags: list[tuple[bool, bool]] = []
+    tsv_gz = tmp_path / "world_cities.tsv.gz"
+    with gzip.open(tsv_gz, "wt", encoding="utf-8") as fh:
+        fh.write("2427123\tAbeche\tTD\t13.8292\t20.8324\t76492\t542\n")
+    world_cities: WorldCityCatalog = load_world_city_catalog(tsv_gz)
+
+    recorded_flags: list[tuple[bool, bool, str | None]] = []
     seen_candidates: list[str] = []
     first_user_prompt: list[str] = []
 
     async def fake_complete(
         messages: list[ChatMessage],
         *,
-        tools: list[ToolSchema] | None = None,
+        tools: Sequence[ToolSchema] | None = None,
         use_web_search: bool = False,
         use_knowledge: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
     ) -> LlmResponse:
-        recorded_flags.append((use_web_search, use_knowledge))
+        _ = temperature
+        recorded_flags.append((use_web_search, use_knowledge, reasoning_effort))
         call_num = len(recorded_flags)
         if call_num == 1:
             first_user_prompt.append(str(messages[1]["content"]))
@@ -236,8 +264,8 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
                         raw_arguments="{}",
                     ),
                     LlmToolCall(
-                        call_id="call_spot",
-                        name="get_world_spot_weather",
+                        call_id="call_city",
+                        name="get_random_world_city_weather",
                         arguments={},
                         raw_arguments="{}",
                     ),
@@ -253,11 +281,11 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
                 tool_calls=(
                     LlmToolCall(
                         call_id="call_2",
-                        name="submit_digest",
+                        name="submit_plan",
                         arguments={
                             "base_word": "invented_word",
                             "display_word": "invented_word",
-                            "html_text": "<b>Oops</b>",
+                            "talking_points": "1. Погода",
                         },
                         raw_arguments="{}",
                     ),
@@ -273,35 +301,26 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
                 tool_calls=(
                     LlmToolCall(
                         call_id="call_3",
-                        name="submit_digest",
+                        name="submit_plan",
                         arguments={
                             "base_word": chosen,
                             "display_word": f"{chosen}!",
-                            "html_text": f"<b>Доброе утро, {chosen}!</b> Черновик [15].",
+                            "talking_points": "1. На Воробьёвых горах -5°C.\n2. В Кирове -12°C.\n3. В Абеше (Чад) жара.",
                         },
                         raw_arguments="{}",
                     ),
                 ),
             )
-        # Call 4 is Pass 2 Editor (`finalize_digest`)
-        assert tools is not None
-        assert tools[0]["function"]["name"] == "finalize_digest"
+        # Call 4 is Step 2 Writer (thinking OFF via reasoning_effort="off", tools=None)
+        assert tools is None
+        assert reasoning_effort == test_settings.llm.writer_reasoning_effort
         return LlmResponse(
-            content="",
-            finish_reason="tool_calls",
-            tool_calls=(
-                LlmToolCall(
-                    call_id="call_edit",
-                    name="finalize_digest",
-                    arguments={
-                        "html_text": (
-                            f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\n"
-                            "На Воробьёвых горах -5°C, зато в Кирове -12°C [7]."
-                        ),
-                    },
-                    raw_arguments="{}",
-                ),
+            content=(
+                f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\n"
+                "На Воробьёвых горах -5°C, зато в Кирове -12°C [7]."
             ),
+            finish_reason="stop",
+            tool_calls=(),
         )
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
@@ -319,6 +338,7 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
         screen_manager=mock_screen,
         settings=test_settings,
         nickname_space=space,
+        world_cities=world_cities,
     )
     result = await service.generate_and_send_digest(777, digest_type=DigestType.MORNING)
 
@@ -330,10 +350,10 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
     # Empty notes section MUST be omitted from the prompt
     assert "Активные заметки" not in first_user_prompt[0]
     assert "Текущее местонахождение" in first_user_prompt[0]
-    assert recorded_flags[0] == (test_settings.llm.enable_web_search, False)
-    assert recorded_flags[1] == (False, False)
-    assert recorded_flags[2] == (False, False)
-    assert recorded_flags[3] == (False, False)
+    assert recorded_flags[0] == (test_settings.llm.enable_web_search, False, None)
+    assert recorded_flags[1] == (False, False, None)
+    assert recorded_flags[2] == (False, False, None)
+    assert recorded_flags[3] == (False, False, test_settings.llm.writer_reasoning_effort)
     mock_screen.push_screen.assert_awaited_once()
 
     async with db_manager.session_factory() as session:
@@ -459,7 +479,7 @@ async def test_instant_callback_ack_middleware_answers_before_handler() -> None:
     async def fake_answer() -> None:
         order.append("ack")
 
-    async def fake_handler(event: object, data: dict[str, object]) -> str:
+    async def fake_handler(event: TelegramObject, data: MiddlewareData) -> HandlerResult:
         _ = (event, data)
         order.append("handler")
         return "ok"

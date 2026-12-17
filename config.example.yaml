@@ -54,6 +54,10 @@ llm:
   enable_web_search: true
   # Optional OpenWebUI Knowledge collection ID (empty = disabled)
   knowledge_collection_id: ""
+  # Reasoning effort override on Step 2 (Writer): "off" for Qwen4, "none" for Gemma 4, "" to disable
+  writer_reasoning_effort: "off"
+  # Optional temperature override on Step 2 (Writer); null keeps OpenWebUI default
+  writer_temperature: null
 
 digest:
   # Daily morning digest cron time in app.timezone (Europe/Moscow)
@@ -63,6 +67,8 @@ digest:
   target_telegram_id: 0
   # Precomputed OpenCorpora + Qwen3-Embedding-4B space (.npz, mounted via ./data:/app/data)
   space_path: "data/nicknames_space.npz"
+  # Full GeoNames cities500 settlement catalog (.tsv.gz, built via `make fetch-cities`)
+  world_cities_path: "data/world_cities.tsv.gz"
   # Blind shuffled shortlist split (15 taste + 15 explore = 30 candidates)
   taste_count: 15
   explore_count: 15

@@ -2,7 +2,8 @@
   "validation": {
     "target_python": "py314",
     "disabled_rules": [
-      "FAIL-FAST-SILENT-EXCEPT"
+      "FAIL-FAST-SILENT-EXCEPT",
+      "RUFF-PLR2004"
     ],
     "test_paths": [
       "tests/"

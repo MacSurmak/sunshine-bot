@@ -220,7 +220,7 @@ class SunshineRepository:
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def list_all_active_notes(self, limit: int = 20) -> list[ContextNote]:
+    async def list_all_active_notes(self, *, limit: int = 20) -> list[ContextNote]:
         """Returns all active (undone) notes for admin inspection."""
         stmt = (
             select(ContextNote)

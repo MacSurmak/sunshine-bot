@@ -32,6 +32,7 @@ from bot_core.config.settings import Settings
 from bot_core.domain.sunshine import ContextNote
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
+    JsonValue,
     LlmClientError,
     OpenWebUiClient,
     ToolSchema,
@@ -41,7 +42,7 @@ from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 
 _NOTE_PROMPT_NAME: Final[str] = "note_parser"
 
-_NOTE_TOOLS: Final[list[ToolSchema]] = [
+_NOTE_TOOLS: Final[tuple[ToolSchema, ...]] = (
     {
         "type": "function",
         "function": {
@@ -67,11 +68,11 @@ _NOTE_TOOLS: Final[list[ToolSchema]] = [
                 "additionalProperties": False,
             },
         },
-    }
-]
+    },
+)
 
 
-def _parse_optional_date(raw: object) -> date | None:
+def _parse_optional_date(raw: JsonValue) -> date | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     try:
@@ -80,7 +81,7 @@ def _parse_optional_date(raw: object) -> date | None:
         return None
 
 
-def _parse_optional_time(raw: object) -> time | None:
+def _parse_optional_time(raw: JsonValue) -> time | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     cleaned = raw.strip()

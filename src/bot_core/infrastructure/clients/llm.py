@@ -22,6 +22,7 @@ Extension Point:
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Final
@@ -163,9 +164,11 @@ class OpenWebUiClient:
         self,
         messages: list[ChatMessage],
         *,
-        tools: list[ToolSchema] | None = None,
+        tools: Sequence[ToolSchema] | None = None,
         use_web_search: bool = False,
         use_knowledge: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
     ) -> LlmResponse:
         """Executes a single Chat Completions turn against OpenWebUI."""
         payload: dict[str, JsonValue] = {
@@ -175,6 +178,10 @@ class OpenWebUiClient:
         if tools:
             payload["tools"] = list(tools)
             payload["tool_choice"] = "auto"
+        if reasoning_effort is not None and reasoning_effort.strip():
+            payload["reasoning_effort"] = reasoning_effort.strip()
+        if temperature is not None:
+            payload["temperature"] = temperature
 
         features: dict[str, JsonValue] = {}
         if use_web_search:
@@ -213,7 +220,7 @@ class OpenWebUiClient:
             raise LlmClientError(msg)
 
         choice = parsed.choices[0]
-        raw_calls = choice.message.tool_calls or ()
+        raw_calls = choice.message.tool_calls if choice.message.tool_calls is not None else ()
         tool_calls = tuple(
             LlmToolCall(
                 call_id=tc.id,
@@ -223,8 +230,10 @@ class OpenWebUiClient:
             )
             for tc in raw_calls
         )
+        raw_content = choice.message.content if choice.message.content is not None else ""
+        finish_reason = choice.finish_reason if choice.finish_reason is not None else "stop"
         return LlmResponse(
-            content=(choice.message.content or "").strip(),
-            finish_reason=choice.finish_reason or "stop",
+            content=raw_content.strip(),
+            finish_reason=finish_reason,
             tool_calls=tool_calls,
         )
