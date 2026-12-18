@@ -48,6 +48,7 @@ from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalySnapshot,
     EarthNewsClient,
     EarthNewsItem,
+    WikiSummaryClient,
     parse_earth_news_feed,
 )
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
@@ -233,3 +234,29 @@ async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat
     assert frozenset(bundle.selected_kinds) != parsed_history[0]
     prompt_lines = "\n".join(bundle.to_prompt_lines())
     assert "Предзагруженные тематические модификаторы" in prompt_lines
+
+
+@pytest.mark.asyncio
+async def test_wiki_summary_client_extracts_summary_and_skips_disambiguation() -> None:
+    """Returns clean geographic summary for real articles and None for disambiguation/404."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/Yellowknife"):
+            return httpx.Response(
+                200,
+                json={
+                    "type": "standard",
+                    "extract": "Yellowknife is the capital and largest city of the Northwest Territories in Canada, located on the northern shore of Great Slave Lake.",
+                },
+            )
+        if path.endswith("/Mercury"):
+            return httpx.Response(200, json={"type": "disambiguation", "extract": "May refer to..."})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = WikiSummaryClient(http_client=http_client)
+        summary = await client.get_summary("Yellowknife")
+        assert summary is not None
+        assert "Great Slave Lake" in summary
+        assert await client.get_summary("Mercury") is None
+        assert await client.get_summary("UnknownCityXYZ") is None
