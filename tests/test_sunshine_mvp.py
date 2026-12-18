@@ -35,7 +35,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
-from aiogram.types import CallbackQuery, TelegramObject
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Location, Message, TelegramObject
 
 from bot_core.application.digest_service import (
     DigestService,
@@ -72,9 +73,15 @@ from bot_core.infrastructure.nicknames.sampler import (
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 from bot_core.lexicon.loader import LexiconRegistry
-from bot_core.presentation.messaging.screen_manager import ScreenManager
+from bot_core.presentation.handlers.sunshine import (
+    cb_note_add,
+    msg_note_add_input,
+    msg_place_add_location,
+)
+from bot_core.presentation.messaging.screen_manager import Responder, ScreenManager
 from bot_core.presentation.middlewares.callback_ack import InstantCallbackAckMiddleware
 from bot_core.presentation.middlewares.db import HandlerResult, MiddlewareData
+from bot_core.presentation.states import NoteAddState
 
 _PROMPTS_DIR: Final[Path] = Path(__file__).resolve().parents[1] / "prompts"
 
@@ -175,8 +182,10 @@ async def test_prompt_loader_reads_repo_prompts_and_blocks_traversal() -> None:
     assert "get_nickname_candidates" in planner
     assert "submit_plan" in planner
     assert "на «ты»" in planner
+    assert "мужского рода" in planner
     assert "Telegram HTML" in writer
     assert "Строго на «ты»" in writer
+    assert "мужского рода" in writer
     assert "save_note" in note
 
     with pytest.raises(PromptLoadError):
@@ -205,17 +214,23 @@ def test_geo_daylight_delta_kp_and_world_city_catalog(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_saved_places_crud_and_atomic_current_switch(
     db_manager: DatabaseManager,
-    test_settings: Settings,
 ) -> None:
-    """Seeds default places, switches `is_current` atomically, and blocks deleting last place."""
+    """Adds DB places, auto-sets first as current, switches atomically, and blocks deleting last."""
     async with db_manager.session_factory() as session:
         repo = SunshineRepository(session)
-        places = await repo.ensure_default_places(test_settings.weather)
+        assert await repo.list_places() == []
+
+        first = await repo.add_place(name="Воробьёвы горы", lat=55.7029, lon=37.5308)
+        second = await repo.add_place(name="Киров", query_city="Kirov,RU")
+        await repo.add_place(name="Ноябрьск", query_city="Noyabrsk,RU")
+
+        places = await repo.list_places()
         assert len(places) == 3
+        assert places[0].id == first.id
         assert places[0].is_current is True
         assert sum(1 for p in places if p.is_current) == 1
 
-        kirov = places[1]
+        kirov = second
         switched = await repo.set_current_place(kirov.id)
         assert switched is not None
         assert switched.is_current is True
@@ -423,6 +438,11 @@ async def test_digest_service_falls_back_on_llm_error(
             role=UserRole.USER,
             lang="en",
             is_authorized=True,
+        )
+        await SunshineRepository(session).add_place(
+            name="Воробьёвы горы",
+            lat=55.7029,
+            lon=37.5308,
         )
         await session.commit()
 
@@ -832,3 +852,136 @@ async def test_digest_service_uses_native_searxng_tool_without_legacy_web_search
     result = await service.generate_and_send_digest(890)
     assert result.used_fallback is False
     mock_searxng.search.assert_awaited_once_with("earth observation satellite news")
+
+
+@pytest.mark.asyncio
+async def test_place_add_via_telegram_location_pin(
+    db_manager: DatabaseManager,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Verifies admin can add a saved place by sending a Telegram location pin."""
+    async with db_manager.session_factory() as session:
+        user_repo = UserRepository(session)
+        admin = await user_repo.create(
+            telegram_id=1001,
+            username="admin_loc",
+            full_name="Admin Loc",
+            role=UserRole.ADMIN,
+            lang="ru",
+            is_authorized=True,
+        )
+        await session.commit()
+
+        mock_weather = MagicMock(spec=OpenWeatherClient)
+        mock_weather.get_by_coords = AsyncMock(
+            return_value=WeatherSnapshot(
+                label="",
+                city_name="Москва",
+                temp_c=1,
+                feels_like_c=-2,
+                description="небольшой снег",
+                wind_speed_ms=3,
+                wind_advice_key="calm",
+                humidity_pct=82,
+                pressure_hpa=1013,
+                sunrise_utc=None,
+                sunset_utc=None,
+                daylight_hm="7 ч 02 мин",
+                lat=55.7029,
+                lon=37.5308,
+            )
+        )
+        mock_state = MagicMock(spec=FSMContext)
+        mock_state.clear = AsyncMock()
+        mock_responder = MagicMock(spec=Responder)
+        mock_responder.lang = "ru"
+        mock_responder.l10n = test_lexicon.get("ru")
+        mock_responder.show_screen = AsyncMock()
+
+        mock_message = MagicMock(spec=Message)
+        mock_message.location = Location(latitude=55.7029, longitude=37.5308)
+
+        await msg_place_add_location(
+            mock_message,
+            mock_state,
+            session=session,
+            user=admin,
+            openweather_client=mock_weather,
+            responder=mock_responder,
+        )
+
+        mock_weather.get_by_coords.assert_awaited_once_with(
+            lat=55.7029,
+            lon=37.5308,
+            label="",
+            lang="ru",
+        )
+        mock_state.clear.assert_awaited_once()
+        places = await SunshineRepository(session).list_places()
+        assert len(places) == 1
+        assert places[0].name == "Москва"
+        assert places[0].lat == pytest.approx(55.7029)
+        assert places[0].lon == pytest.approx(37.5308)
+        assert places[0].is_current is True
+
+
+@pytest.mark.asyncio
+async def test_button_driven_note_add_flow(
+    db_manager: DatabaseManager,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Verifies admin can add a context note via inline button + NoteAddState without /note."""
+    async with db_manager.session_factory() as session:
+        user_repo = UserRepository(session)
+        admin = await user_repo.create(
+            telegram_id=1002,
+            username="admin_note",
+            full_name="Admin Note",
+            role=UserRole.ADMIN,
+            lang="ru",
+            is_authorized=True,
+        )
+        await session.commit()
+
+        mock_state = MagicMock(spec=FSMContext)
+        mock_state.set_state = AsyncMock()
+        mock_state.clear = AsyncMock()
+        mock_responder = MagicMock(spec=Responder)
+        mock_responder.lang = "ru"
+        mock_responder.l10n = test_lexicon.get("ru")
+        mock_responder.show_screen = AsyncMock()
+
+        await cb_note_add(
+            MagicMock(spec=CallbackQuery),
+            mock_state,
+            user=admin,
+            responder=mock_responder,
+        )
+        mock_state.set_state.assert_awaited_once_with(NoteAddState.waiting_text)
+
+        mock_note_service = MagicMock(spec=NoteService)
+        created_note = await SunshineRepository(session).create_note(
+            author_telegram_id=admin.telegram_id,
+            raw_text="завтра в 14:30 предзащита",
+            summary="Предзащита курсовой",
+            event_date=date(2026, 12, 19),
+            event_time=None,
+            expires_at=None,
+        )
+        mock_note_service.create_note_from_text = AsyncMock(return_value=created_note)
+
+        mock_message = MagicMock(spec=Message)
+        mock_message.text = "завтра в 14:30 предзащита"
+        await msg_note_add_input(
+            mock_message,
+            mock_state,
+            session=session,
+            user=admin,
+            note_service=mock_note_service,
+            responder=mock_responder,
+        )
+        mock_note_service.create_note_from_text.assert_awaited_once()
+        mock_state.clear.assert_awaited_once()
+        active_notes = await SunshineRepository(session).list_all_active_notes(limit=10)
+        assert len(active_notes) == 1
+        assert active_notes[0].summary == "Предзащита курсовой"

@@ -129,7 +129,10 @@ class SunshineLexicon(_LexiconSection):
     btn_test_digest: str = Field(min_length=1)
     btn_test_digest_next: str = Field(min_length=1)
     btn_manage_places: str = Field(min_length=1)
+    btn_places: str = Field(min_length=1)
     btn_place_add: str = Field(min_length=1)
+    btn_notes: str = Field(min_length=1)
+    btn_note_add: str = Field(min_length=1)
 
     weather_menu_title: str = Field(min_length=1)
     weather_card: str = Field(min_length=1)
@@ -164,6 +167,7 @@ class SunshineLexicon(_LexiconSection):
     collection_item: str = Field(min_length=1)
 
     note_usage: str = Field(min_length=1)
+    note_add_prompt: str = Field(min_length=1)
     note_saved: str = Field(min_length=1)
     note_when_none: str = Field(min_length=1)
     notes_title: str = Field(min_length=1)

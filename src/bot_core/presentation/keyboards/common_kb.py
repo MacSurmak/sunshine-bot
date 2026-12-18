@@ -52,6 +52,18 @@ def main_menu_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup
         rows.append(
             [
                 InlineKeyboardButton(
+                    text=l10n.sunshine.btn_places,
+                    callback_data=SunshineCb(action="places_manage").pack(),
+                ),
+                InlineKeyboardButton(
+                    text=l10n.sunshine.btn_notes,
+                    callback_data=SunshineCb(action="notes").pack(),
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
                     text=l10n.sunshine.btn_test_digest,
                     callback_data=SunshineCb(action="test_digest").pack(),
                 ),

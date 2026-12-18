@@ -124,26 +124,9 @@ class TelegramSettings(_StrictModel):
         return self
 
 
-class WeatherHomeSettings(_StrictModel):
-    """Hyperlocal coordinate anchor for home weather (e.g. MSU Main Building)."""
-
-    label: str = Field(min_length=1)
-    lat: float = Field(ge=-90.0, le=90.0)
-    lon: float = Field(ge=-180.0, le=180.0)
-
-
-class WeatherCitySettings(_StrictModel):
-    """Additional named city for weather comparisons and quick lookup."""
-
-    label: str = Field(min_length=1)
-    query: str = Field(min_length=1)
-
-
 class WeatherSettings(_StrictModel):
-    """OpenWeatherMap locations and request timeout settings."""
+    """OpenWeatherMap request timeout settings (saved places live strictly in PostgreSQL)."""
 
-    home: WeatherHomeSettings
-    extra_cities: tuple[WeatherCitySettings, ...]
     timeout_sec: int = Field(ge=3, le=60)
 
 

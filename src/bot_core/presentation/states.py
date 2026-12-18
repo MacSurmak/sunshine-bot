@@ -5,6 +5,7 @@ Responsibility:
     - `AdminBroadcastState`: media/text broadcast composition and confirmation.
     - `AdminUserSearchState`: searching users by Telegram ID, `@username`, or name.
     - `PlaceAddState`: adding a new DB-backed saved weather/digest location.
+    - `NoteAddState`: adding a new admin context note via plain text message.
 
 Invariants:
     - Every FSM flow must be cleanly escapable via `/cancel` or the Cancel button.
@@ -35,6 +36,12 @@ class AdminUserSearchState(StatesGroup):
 
 
 class PlaceAddState(StatesGroup):
-    """Single-step FSM for adding a saved place (city name or `Name | lat, lon`)."""
+    """Single-step FSM for adding a saved place (Telegram location, city, or `Name | lat, lon`)."""
 
     waiting_input = State()
+
+
+class NoteAddState(StatesGroup):
+    """Single-step FSM for adding an admin context note via inline button."""
+
+    waiting_text = State()

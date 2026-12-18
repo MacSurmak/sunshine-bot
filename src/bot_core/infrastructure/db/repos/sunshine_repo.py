@@ -10,7 +10,7 @@ Invariants:
     - `set_current_place` atomically guarantees strictly ONE `SavedPlace.is_current=True`.
 
 Dependencies:
-    datetime, json, sqlalchemy, bot_core.config.settings, bot_core.domain.sunshine.
+    datetime, json, sqlalchemy, bot_core.domain.sunshine.
 
 Extension Point:
     Add Phase 2/3 queries (e.g. Immich photo memory history) as new methods here.
@@ -25,7 +25,6 @@ from typing import Final
 from sqlalchemy import desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot_core.config.settings import WeatherSettings
 from bot_core.domain.sunshine import (
     ContextNote,
     DailyDigest,
@@ -249,42 +248,6 @@ class SunshineRepository:
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
-
-    async def ensure_default_places(self, weather_cfg: WeatherSettings) -> list[SavedPlace]:
-        """Seeds initial saved places from config once if the DB table is empty."""
-        existing = await self.list_places()
-        if existing:
-            return existing
-
-        home_name = (
-            "Воробьёвы горы"
-            if weather_cfg.home.label.strip().lower() in {"гз мгу", "мгу"}
-            else weather_cfg.home.label
-        )
-        seeded: list[SavedPlace] = [
-            SavedPlace(
-                name=home_name,
-                query_city=None,
-                lat=weather_cfg.home.lat,
-                lon=weather_cfg.home.lon,
-                is_current=True,
-                sort_order=0,
-            )
-        ]
-        for idx, city in enumerate(weather_cfg.extra_cities, start=1):
-            seeded.append(
-                SavedPlace(
-                    name=city.label,
-                    query_city=city.query,
-                    lat=None,
-                    lon=None,
-                    is_current=False,
-                    sort_order=idx,
-                )
-            )
-        self._session.add_all(seeded)
-        await self._session.flush()
-        return await self.list_places()
 
     async def get_place_by_id(self, place_id: int) -> SavedPlace | None:
         """Fetches a saved place by primary key."""

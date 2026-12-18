@@ -70,6 +70,14 @@ def weather_menu_kb(
     rows.append(
         [
             InlineKeyboardButton(
+                text=l10n.sunshine.btn_note_add,
+                callback_data=SunshineCb(action="note_add").pack(),
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
                 text=l10n.common.btn_back_main,
                 callback_data=MenuCb(action="main").pack(),
             )

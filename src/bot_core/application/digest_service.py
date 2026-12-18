@@ -1083,7 +1083,7 @@ class DigestService:
                 msg = f"Target user telegram_id={telegram_id} is not registered in DB"
                 raise ValueError(msg)
 
-            places = await sunshine_repo.ensure_default_places(self._settings.weather)
+            places = await sunshine_repo.list_places()
             notes = await sunshine_repo.list_relevant_notes(ref_date=local_today, horizon_days=2)
             recent_digests = await sunshine_repo.list_recent_digests(
                 user.id,

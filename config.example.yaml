@@ -31,17 +31,7 @@ telegram:
   use_local_api: false
 
 weather:
-  # Initial seed location (seeded once into DB `saved_places`, then managed in bot UI)
-  home:
-    label: "Воробьёвы горы"
-    lat: 55.7029
-    lon: 37.5308
-  # Additional initial seed cities for comparison and quick weather menu
-  extra_cities:
-    - label: "Киров"
-      query: "Kirov,RU"
-    - label: "Ноябрьск"
-      query: "Noyabrsk,RU"
+  # Saved places live strictly in PostgreSQL (`saved_places`) and are managed via bot buttons / Telegram location pin
   timeout_sec: 15
 
 llm:

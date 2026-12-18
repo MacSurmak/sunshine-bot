@@ -75,7 +75,7 @@ from bot_core.presentation.keyboards.sunshine_kb import (
     weather_menu_kb,
 )
 from bot_core.presentation.messaging.screen_manager import Responder
-from bot_core.presentation.states import PlaceAddState
+from bot_core.presentation.states import NoteAddState, PlaceAddState
 
 router: Final[Router] = Router(name="sunshine")
 _COLLECTION_PAGE_SIZE: Final[int] = 4
@@ -156,24 +156,21 @@ def _parse_place_input(raw: str) -> tuple[str, str | None, float | None, float |
     return name, None, lat, lon
 
 
-async def _load_saved_places(session: AsyncSession, settings: Settings) -> list[SavedPlace]:
-    """Ensures DB `saved_places` is seeded and returns places ordered with current first."""
+async def _load_saved_places(session: AsyncSession) -> list[SavedPlace]:
+    """Returns DB-backed `saved_places` ordered with the current location first."""
     repo = SunshineRepository(session)
-    places = await repo.ensure_default_places(settings.weather)
-    await session.commit()
-    return places
+    return await repo.list_places()
 
 
 async def _render_places_manage(
     *,
     session: AsyncSession,
-    settings: Settings,
     responder: Responder,
     force_new: bool = False,
     banner: str | None = None,
 ) -> None:
     """Renders the admin saved-places management screen."""
-    places = await _load_saved_places(session, settings)
+    places = await _load_saved_places(session)
     title = responder.l10n.sunshine.places_title.format(count=len(places))
     text = f"{banner}\n\n{title}" if banner else title
     await responder.show_screen(
@@ -259,7 +256,7 @@ async def _render_notes_list(
         text = f"{banner}\n\n{body}" if banner else body
         await responder.show_screen(
             text,
-            reply_markup=back_to_main_kb(responder.l10n),
+            reply_markup=notes_kb(responder.l10n, []),
             force_new=force_new,
         )
         return
@@ -320,12 +317,11 @@ async def cmd_weather(
     *,
     session: AsyncSession,
     user: User,
-    settings: Settings,
     responder: Responder,
 ) -> None:
     """Opens the quick weather menu screen backed by DB `saved_places`."""
     _ = message
-    places = await _load_saved_places(session, settings)
+    places = await _load_saved_places(session)
     await responder.show_screen(
         responder.l10n.sunshine.weather_menu_title,
         reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
@@ -339,12 +335,11 @@ async def cb_weather_menu(
     *,
     session: AsyncSession,
     user: User,
-    settings: Settings,
     responder: Responder,
 ) -> None:
     """Renders the weather menu in place."""
     _ = callback
-    places = await _load_saved_places(session, settings)
+    places = await _load_saved_places(session)
     await responder.show_screen(
         responder.l10n.sunshine.weather_menu_title,
         reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
@@ -358,7 +353,6 @@ async def cb_weather_place(
     *,
     session: AsyncSession,
     user: User,
-    settings: Settings,
     openweather_client: OpenWeatherClient,
     responder: Responder,
 ) -> None:
@@ -367,7 +361,7 @@ async def cb_weather_place(
     repo = SunshineRepository(session)
     place = await repo.get_place_by_id(callback_data.item_id)
     if place is None:
-        places = await _load_saved_places(session, settings)
+        places = await _load_saved_places(session)
         await responder.show_screen(
             responder.l10n.sunshine.place_not_found,
             reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
@@ -390,7 +384,7 @@ async def cb_weather_place(
             )
     except WeatherClientError as exc:
         logger.warning("SavedPlace weather lookup failed for '{}': {}", place.name, exc)
-        places = await _load_saved_places(session, settings)
+        places = await _load_saved_places(session)
         await responder.show_screen(
             responder.l10n.sunshine.weather_error,
             reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
@@ -409,7 +403,6 @@ async def cmd_places(
     *,
     session: AsyncSession,
     user: User,
-    settings: Settings,
     responder: Responder,
 ) -> None:
     """Admin command opening the saved-places management screen."""
@@ -423,7 +416,6 @@ async def cmd_places(
         return
     await _render_places_manage(
         session=session,
-        settings=settings,
         responder=responder,
         force_new=True,
     )
@@ -435,7 +427,6 @@ async def cb_places_manage(
     *,
     session: AsyncSession,
     user: User,
-    settings: Settings,
     responder: Responder,
 ) -> None:
     """Admin callback opening the saved-places management screen in place."""
@@ -446,7 +437,7 @@ async def cb_places_manage(
             reply_markup=back_to_main_kb(responder.l10n),
         )
         return
-    await _render_places_manage(session=session, settings=settings, responder=responder)
+    await _render_places_manage(session=session, responder=responder)
 
 
 @router.callback_query(SunshineCb.filter(F.action == "place_set_current"))
@@ -456,7 +447,6 @@ async def cb_place_set_current(
     *,
     session: AsyncSession,
     user: User,
-    settings: Settings,
     responder: Responder,
 ) -> None:
     """Admin 1-click switch of the active `is_current=True` focus location."""
@@ -479,7 +469,6 @@ async def cb_place_set_current(
         )
     await _render_places_manage(
         session=session,
-        settings=settings,
         responder=responder,
         banner=banner,
     )
@@ -492,7 +481,6 @@ async def cb_place_delete(
     *,
     session: AsyncSession,
     user: User,
-    settings: Settings,
     responder: Responder,
 ) -> None:
     """Admin callback removing a saved place (refuses to delete the last one)."""
@@ -513,7 +501,6 @@ async def cb_place_delete(
         banner = responder.l10n.sunshine.place_delete_last_denied
     await _render_places_manage(
         session=session,
-        settings=settings,
         responder=responder,
         banner=banner,
     )
@@ -543,6 +530,55 @@ async def cb_place_add(
     )
 
 
+@router.message(PlaceAddState.waiting_input, F.location)
+async def msg_place_add_location(
+    message: Message,
+    state: FSMContext,
+    *,
+    session: AsyncSession,
+    user: User,
+    openweather_client: OpenWeatherClient,
+    responder: Responder,
+) -> None:
+    """Validates and persists a new saved place sent as a Telegram location pin."""
+    if not user.is_admin:
+        await state.clear()
+        return
+
+    location = message.location
+    if location is None:
+        return
+
+    lat = location.latitude
+    lon = location.longitude
+    try:
+        snap = await openweather_client.get_by_coords(
+            lat=lat,
+            lon=lon,
+            label="",
+            lang=responder.lang,
+        )
+    except WeatherClientError:
+        await responder.show_screen(
+            responder.l10n.sunshine.weather_error,
+            reply_markup=place_cancel_kb(responder.l10n),
+            force_new=True,
+        )
+        return
+
+    place_name = snap.city_name.strip() if snap.city_name.strip() else f"{lat:.4f}, {lon:.4f}"
+    repo = SunshineRepository(session)
+    place = await repo.add_place(name=place_name, query_city=None, lat=lat, lon=lon)
+    await session.commit()
+    await state.clear()
+    await _render_places_manage(
+        session=session,
+        responder=responder,
+        force_new=True,
+        banner=responder.l10n.sunshine.place_added.format(name=html.escape(place.name)),
+    )
+
+
 @router.message(PlaceAddState.waiting_input, F.text)
 async def msg_place_add_input(
     message: Message,
@@ -550,7 +586,6 @@ async def msg_place_add_input(
     *,
     session: AsyncSession,
     user: User,
-    settings: Settings,
     openweather_client: OpenWeatherClient,
     responder: Responder,
 ) -> None:
@@ -596,7 +631,6 @@ async def msg_place_add_input(
     await state.clear()
     await _render_places_manage(
         session=session,
-        settings=settings,
         responder=responder,
         force_new=True,
         banner=responder.l10n.sunshine.place_added.format(name=html.escape(place.name)),
@@ -788,6 +822,93 @@ async def cmd_notes(
     await _render_notes_list(session=session, responder=responder, force_new=True)
 
 
+@router.callback_query(SunshineCb.filter(F.action == "notes"))
+async def cb_notes_open(
+    callback: CallbackQuery,
+    *,
+    session: AsyncSession,
+    user: User,
+    responder: Responder,
+) -> None:
+    """Admin callback opening the active context notes screen in place."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+
+    await _render_notes_list(session=session, responder=responder)
+
+
+@router.callback_query(SunshineCb.filter(F.action == "note_add"))
+async def cb_note_add(
+    callback: CallbackQuery,
+    state: FSMContext,
+    *,
+    user: User,
+    responder: Responder,
+) -> None:
+    """Admin callback starting the button-driven FSM to add a context note."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+
+    await state.set_state(NoteAddState.waiting_text)
+    await responder.show_screen(
+        responder.l10n.sunshine.note_add_prompt,
+        reply_markup=place_cancel_kb(responder.l10n),
+    )
+
+
+@router.message(NoteAddState.waiting_text, F.text)
+async def msg_note_add_input(
+    message: Message,
+    state: FSMContext,
+    *,
+    session: AsyncSession,
+    user: User,
+    note_service: NoteService,
+    responder: Responder,
+) -> None:
+    """Parses and persists a plain-text admin context note from `NoteAddState`."""
+    if not user.is_admin:
+        await state.clear()
+        return
+
+    raw_text = (message.text or "").strip()
+    if not raw_text:
+        await responder.show_screen(
+            responder.l10n.sunshine.note_add_prompt,
+            reply_markup=place_cancel_kb(responder.l10n),
+            force_new=True,
+        )
+        return
+
+    note = await note_service.create_note_from_text(
+        session=session,
+        author_telegram_id=user.telegram_id,
+        raw_text=raw_text,
+    )
+    await session.commit()
+    await state.clear()
+    banner = responder.l10n.sunshine.note_saved.format(
+        summary=html.escape(note.summary),
+        when=html.escape(_format_note_when(responder.l10n, note)),
+    )
+    await _render_notes_list(
+        session=session,
+        responder=responder,
+        force_new=True,
+        banner=banner,
+    )
+
+
 @router.callback_query(SunshineCb.filter(F.action == "note_done"))
 async def cb_note_done(
     callback: CallbackQuery,
@@ -874,7 +995,6 @@ async def msg_free_text_city_weather(
     *,
     session: AsyncSession,
     user: User,
-    settings: Settings,
     openweather_client: OpenWeatherClient,
     responder: Responder,
 ) -> None:
@@ -886,7 +1006,7 @@ async def msg_free_text_city_weather(
     try:
         snap = await openweather_client.get_by_city(city_query, lang=responder.lang)
     except WeatherNotFoundError:
-        places = await _load_saved_places(session, settings)
+        places = await _load_saved_places(session)
         await responder.show_screen(
             responder.l10n.sunshine.weather_not_found.format(city=html.escape(city_query)),
             reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
@@ -895,7 +1015,7 @@ async def msg_free_text_city_weather(
         return
     except WeatherClientError as exc:
         logger.warning("Free-text weather lookup failed for '{}': {}", city_query, exc)
-        places = await _load_saved_places(session, settings)
+        places = await _load_saved_places(session)
         await responder.show_screen(
             responder.l10n.sunshine.weather_error,
             reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
