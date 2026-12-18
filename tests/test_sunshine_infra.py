@@ -305,7 +305,7 @@ def test_world_city_catalog_stratifies_climate_zones_and_excludes_recent() -> No
     ushuaia = WorldCity(6, "Ushuaia", "AR", -54.8, -68.3, 58000, 20)
 
     assert classify_climate_zone(la_paz) == ClimateZone.HIGHLAND
-    assert classify_climate_zone(tromso) == ClimateZone.ARCTIC_SUBARCTIC
+    assert classify_climate_zone(tromso) == ClimateZone.NORDIC_MARITIME
     assert classify_climate_zone(kyoto) == ClimateZone.NORTH_TEMPERATE
     assert classify_climate_zone(cairo) == ClimateZone.SUBTROPICAL
     assert classify_climate_zone(zwedru) == ClimateZone.TROPICAL

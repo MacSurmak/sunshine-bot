@@ -1,0 +1,340 @@
+"""External data clients for algorithmic digest modifiers (Open-Meteo 30-year climate normal & Earth-science RSS).
+
+Responsibility:
+    Provides fail-safe async pre-fetch clients for Phase 1 digest modifiers:
+    1. `ClimateAnomalyClient`: computes today's temperature anomaly relative to the
+       30-year WMO climatological normal (1991-2020) via Open-Meteo Archive API
+       (free, no API key), with per-instance bounded memoization.
+    2. `EarthNewsClient`: fetches and parses real scientific RSS/Atom feeds
+       (NASA Earth Observatory, ESA Earth Observation, NOAA News, Phys.org Earth)
+       using stdlib `xml.etree.ElementTree`, returning strictly source-grounded
+       items without LLM hallucination.
+
+Invariants:
+    - Zero synchronous HTTP calls; strictly reuses the injected `httpx.AsyncClient`.
+    - Zero module-level mutable state (`NO-GLOBAL-MUTABLE-STATE`).
+    - All external network or parse failures are isolated and return `None` / `()`
+      so a single upstream outage never blocks digest generation.
+
+Dependencies:
+    asyncio, dataclasses, datetime, html, http, re, secrets, statistics, typing,
+    xml.etree.ElementTree, httpx, loguru.
+
+Extension Point:
+    Add Phase 2 Immich + OSM Overpass + historical-weather pre-fetch clients in
+    a dedicated sibling module.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import re
+import secrets
+import statistics
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import date, timedelta
+from http import HTTPStatus
+from typing import Final
+
+import httpx
+from loguru import logger
+
+_OPEN_METEO_ARCHIVE_URL: Final[str] = "https://archive-api.open-meteo.com/v1/archive"
+_CLIMATE_START_YEAR: Final[int] = 1991
+_CLIMATE_END_YEAR: Final[int] = 2020
+_CLIMATE_WINDOW_DAYS: Final[int] = 3
+_CLIMATE_MIN_SAMPLES: Final[int] = 10
+_CLIMATE_CACHE_MAX_ENTRIES: Final[int] = 64
+_FEB_MONTH: Final[int] = 2
+_LEAP_DAY: Final[int] = 29
+_NON_LEAP_FEB_DAY: Final[int] = 28
+
+_HTML_TAG_RE: Final[re.Pattern[str]] = re.compile(r"<[^>]+>")
+_WHITESPACE_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
+_MAX_SUMMARY_CHARS: Final[int] = 260
+_ATOM_NS: Final[str] = "{http://www.w3.org/2005/Atom}"
+
+DEFAULT_EARTH_NEWS_FEEDS: Final[tuple[tuple[str, str], ...]] = (
+    ("NASA Earth Observatory", "https://earthobservatory.nasa.gov/feeds/earth-observatory.rss"),
+    ("ESA Earth Observation", "https://www.esa.int/rssfeed/Our_Activities/Observing_the_Earth"),
+    ("NOAA News", "https://www.noaa.gov/rss/news.xml"),
+    ("Phys.org Earth", "https://phys.org/rss-feed/earth-news/"),
+)
+
+
+@dataclass(frozen=True)
+class ClimateAnomalySnapshot:
+    """Comparison of current temperature against the 30-year WMO climatological normal."""
+
+    normal_temp_c: float
+    current_temp_c: float
+    delta_c: float
+    sample_days: int
+    period_label: str
+
+    def to_fact_line(self, location_label: str) -> str:
+        """Formats a concise Russian factual line for the LLM context."""
+        sign = "+" if self.delta_c >= 0 else ""
+        direction = "теплее" if self.delta_c >= 0 else "холоднее"
+        return (
+            f"Климатическая норма для «{location_label}» ({self.period_label}): "
+            f"среднесуточная норма {self.normal_temp_c:+.1f}°C; сейчас {self.current_temp_c:+.0f}°C "
+            f"({sign}{self.delta_c:.1f}°C, {direction} 30-летней нормы)"
+        )
+
+
+@dataclass(frozen=True)
+class EarthNewsItem:
+    """Single verified scientific news item parsed from an authoritative RSS/Atom feed."""
+
+    source: str
+    title: str
+    summary: str
+    link: str
+
+    def to_fact_line(self) -> str:
+        """Formats a source-grounded factual summary line without raw URLs."""
+        if self.summary:
+            return f"[{self.source}] {self.title} — {self.summary}"
+        return f"[{self.source}] {self.title}"
+
+
+def _clean_feed_text(raw: str, *, max_len: int = _MAX_SUMMARY_CHARS) -> str:
+    """Strips HTML tags, unescapes entities, and normalizes whitespace."""
+    unescaped = html.unescape(raw)
+    no_tags = _HTML_TAG_RE.sub(" ", unescaped)
+    normalized = _WHITESPACE_RE.sub(" ", no_tags).strip()
+    if len(normalized) <= max_len:
+        return normalized
+    return normalized[: max_len - 1].rstrip() + "…"
+
+
+def _date_within_calendar_window(
+    iso_date: str,
+    target_date: date,
+    *,
+    window_days: int = _CLIMATE_WINDOW_DAYS,
+) -> bool:
+    """Checks whether `YYYY-MM-DD` falls within `+-window_days` of `target_date`'s month/day."""
+    try:
+        parsed = date.fromisoformat(iso_date)
+    except ValueError:
+        return False
+    # Map both dates onto a fixed non-leap reference year (2001) handling Feb 29 cleanly.
+    ref_day = _NON_LEAP_FEB_DAY if (parsed.month == _FEB_MONTH and parsed.day == _LEAP_DAY) else parsed.day
+    target_day = (
+        _NON_LEAP_FEB_DAY
+        if (target_date.month == _FEB_MONTH and target_date.day == _LEAP_DAY)
+        else target_date.day
+    )
+    ref_parsed = date(2001, parsed.month, ref_day)
+    ref_target = date(2001, target_date.month, target_day)
+    diff = abs((ref_parsed - ref_target).days)
+    wrap_diff = min(diff, 365 - diff)
+    return wrap_diff <= window_days
+
+
+def parse_earth_news_feed(xml_text: str, *, source: str) -> list[EarthNewsItem]:
+    """Parses RSS 2.0 or Atom XML text into normalized `EarthNewsItem` records."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    items: list[EarthNewsItem] = []
+    # RSS 2.0 `<channel><item>`
+    for node in root.findall(".//item"):
+        raw_title = node.findtext("title")
+        raw_desc = node.findtext("description")
+        raw_link = node.findtext("link")
+        title = _clean_feed_text(raw_title if raw_title is not None else "", max_len=180)
+        summary = _clean_feed_text(raw_desc if raw_desc is not None else "")
+        link = raw_link.strip() if raw_link is not None else ""
+        if title:
+            items.append(EarthNewsItem(source=source, title=title, summary=summary, link=link))
+
+    if items:
+        return items
+
+    # Atom `<entry>`
+    for entry in root.findall(f".//{_ATOM_NS}entry"):
+        raw_title = entry.findtext(f"{_ATOM_NS}title")
+        raw_summary = entry.findtext(f"{_ATOM_NS}summary")
+        if raw_summary is None:
+            raw_summary = entry.findtext(f"{_ATOM_NS}content")
+        title = _clean_feed_text(raw_title if raw_title is not None else "", max_len=180)
+        summary = _clean_feed_text(raw_summary if raw_summary is not None else "")
+        link_el = entry.find(f"{_ATOM_NS}link")
+        link = link_el.attrib.get("href", "").strip() if link_el is not None else ""
+        if title:
+            items.append(EarthNewsItem(source=source, title=title, summary=summary, link=link))
+
+    return items
+
+
+class ClimateAnomalyClient:
+    """Async Open-Meteo Archive client computing 30-year climatological temperature normals."""
+
+    def __init__(
+        self,
+        http_client: httpx.AsyncClient,
+        *,
+        timeout_sec: float = 10.0,
+    ) -> None:
+        self._http = http_client
+        self._timeout_sec = timeout_sec
+        self._cache: dict[tuple[float, float, int, int], tuple[float, int]] = {}
+
+    async def get_temperature_anomaly(
+        self,
+        *,
+        lat: float,
+        lon: float,
+        target_date: date,
+        current_temp_c: float,
+    ) -> ClimateAnomalySnapshot | None:
+        """Returns 30-year normal comparison for `(lat, lon, target_date)` or `None` on failure."""
+        cache_key = (round(lat, 2), round(lon, 2), target_date.month, target_date.day)
+        cached = self._cache.get(cache_key)
+        if cached is None:
+            computed = await self._fetch_normal_mean(lat=lat, lon=lon, target_date=target_date)
+            if computed is None:
+                return None
+            if len(self._cache) >= _CLIMATE_CACHE_MAX_ENTRIES:
+                self._cache.clear()
+            self._cache[cache_key] = computed
+            cached = computed
+
+        normal_mean, sample_days = cached
+        delta_c = round(current_temp_c - normal_mean, 1)
+        return ClimateAnomalySnapshot(
+            normal_temp_c=round(normal_mean, 1),
+            current_temp_c=current_temp_c,
+            delta_c=delta_c,
+            sample_days=sample_days,
+            period_label=f"{_CLIMATE_START_YEAR}–{_CLIMATE_END_YEAR}",
+        )
+
+    async def _fetch_normal_mean(
+        self,
+        *,
+        lat: float,
+        lon: float,
+        target_date: date,
+    ) -> tuple[float, int] | None:
+        """Fetches 1991-2020 daily means from Open-Meteo Archive and averages the date window."""
+        params: dict[str, str | float] = {
+            "latitude": round(lat, 4),
+            "longitude": round(lon, 4),
+            "start_date": f"{_CLIMATE_START_YEAR}-01-01",
+            "end_date": f"{_CLIMATE_END_YEAR}-12-31",
+            "daily": "temperature_2m_mean",
+            "timezone": "UTC",
+        }
+        try:
+            response = await self._http.get(
+                _OPEN_METEO_ARCHIVE_URL,
+                params=params,
+                timeout=self._timeout_sec,
+            )
+        except httpx.HTTPError as exc:
+            logger.debug("Open-Meteo climate archive fetch skipped: {}", exc)
+            return None
+
+        if response.status_code != HTTPStatus.OK:
+            logger.debug("Open-Meteo climate archive returned HTTP {}", response.status_code)
+            return None
+
+        matching = _extract_matching_temps(response, target_date)
+        if len(matching) < _CLIMATE_MIN_SAMPLES:
+            return None
+        return statistics.fmean(matching), len(matching)
+
+
+class EarthNewsClient:
+    """Async RSS/Atom client for curated scientific Earth-observation and cartography news."""
+
+    def __init__(
+        self,
+        http_client: httpx.AsyncClient,
+        *,
+        feeds: tuple[tuple[str, str], ...] = DEFAULT_EARTH_NEWS_FEEDS,
+        timeout_sec: float = 8.0,
+    ) -> None:
+        self._http = http_client
+        self._feeds = feeds
+        self._timeout_sec = timeout_sec
+
+    async def _fetch_single_feed(self, source: str, url: str) -> list[EarthNewsItem]:
+        try:
+            response = await self._http.get(url, timeout=self._timeout_sec, follow_redirects=True)
+        except httpx.HTTPError as exc:
+            logger.debug("EarthNews feed '{}' fetch skipped: {}", source, exc)
+            return []
+        if response.status_code != HTTPStatus.OK:
+            logger.debug("EarthNews feed '{}' returned HTTP {}", source, response.status_code)
+            return []
+        return parse_earth_news_feed(response.text, source=source)
+
+    async def pick_recent_item(
+        self,
+        *,
+        exclude_titles: frozenset[str] = frozenset(),
+    ) -> EarthNewsItem | None:
+        """Fetches curated scientific feeds concurrently and picks one fresh article."""
+        if not self._feeds:
+            return None
+        tasks = [self._fetch_single_feed(source, url) for source, url in self._feeds]
+        raw_batches = await asyncio.gather(*tasks, return_exceptions=True)
+
+        candidates: list[EarthNewsItem] = []
+        seen_titles: set[str] = set()
+        for batch in raw_batches:
+            if not isinstance(batch, list):
+                continue
+            for item in batch[:5]:
+                norm_title = item.title.strip().lower()
+                if norm_title in seen_titles:
+                    continue
+                seen_titles.add(norm_title)
+                candidates.append(item)
+
+        if not candidates:
+            return None
+        fresh = [item for item in candidates if item.title not in exclude_titles]
+        pool = fresh if fresh else candidates
+        return secrets.choice(pool)
+
+
+def compute_calendar_window_dates(target_date: date, *, window_days: int = _CLIMATE_WINDOW_DAYS) -> tuple[date, date]:
+    """Helper returning `(start, end)` around `target_date` for diagnostics and tests."""
+    return target_date - timedelta(days=window_days), target_date + timedelta(days=window_days)
+
+
+def _extract_matching_temps(response: httpx.Response, target_date: date) -> list[float]:
+    """Parses Open-Meteo Archive JSON and extracts temperatures within the calendar window."""
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        logger.debug("Open-Meteo climate archive JSON parse skipped: {}", exc)
+        return []
+    if not isinstance(payload, dict):
+        return []
+    daily = payload.get("daily")
+    if not isinstance(daily, dict):
+        return []
+    dates_raw = daily.get("time")
+    temps_raw = daily.get("temperature_2m_mean")
+    if not isinstance(dates_raw, list) or not isinstance(temps_raw, list):
+        return []
+    return [
+        float(temp_val)
+        for iso_day, temp_val in zip(dates_raw, temps_raw, strict=False)
+        if (
+            isinstance(iso_day, str)
+            and isinstance(temp_val, (int, float))
+            and _date_within_calendar_window(iso_day, target_date)
+        )
+    ]

@@ -47,8 +47,8 @@ llm:
   searxng_url: ""
   # Optional OpenWebUI Knowledge collection ID (empty = disabled)
   knowledge_collection_id: ""
-  # Canonical reasoning_effort override on Step 2 (Writer): "none" disables thinking across Gemma 4 / Qwen 3.8 / Qwen 4
-  writer_reasoning_effort: "none"
+  # Optional reasoning_effort override on Step 2 (Writer): empty keeps Gemma 4 thinking ON; set "none" to disable
+  writer_reasoning_effort: ""
   # Optional temperature override on Step 2 (Writer); null keeps OpenWebUI preset defaults (e.g. Gemma 4 temp=1.0, top_p=0.95, top_k=64)
   writer_temperature: null
 

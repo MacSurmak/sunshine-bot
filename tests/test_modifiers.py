@@ -1,0 +1,235 @@
+"""Offline combat-grade tests for algorithmic digest modifiers and Phase 1 pre-fetch clients.
+
+Responsibility:
+    Verifies:
+    1. 7-zone `classify_climate_zone` separating `POLAR_COLD` (Siberia/Alaska/Antarctica)
+       from `NORDIC_MARITIME` (Gulf Stream coasts) and `include_polar_stations=True`.
+    2. `ClimateAnomalyClient` 30-year Open-Meteo normal math, calendar year-wrap window,
+       and per-instance memoization.
+    3. `EarthNewsClient` RSS 2.0 / Atom XML parsing, HTML stripping, and title anti-repeat.
+    4. `ModifierOrchestrator` 2-3 modifier selection, DB-backed anti-repeat via
+       `weather_json`, concurrent pre-fetching, and fail-safe degradation.
+
+Invariants:
+    - 100% offline: uses `httpx.MockTransport` and mock clients with zero network access.
+
+Dependencies:
+    gzip, json, datetime, pathlib, unittest.mock, httpx, pytest, bot_core.*.
+
+Extension Point:
+    Add Phase 2 `immich_memory` and `science_map` modifier tests here.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+from datetime import date
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+from bot_core.application.modifier_orchestrator import (
+    ModifierKind,
+    ModifierOrchestrator,
+    extract_recent_modifier_sets,
+)
+from bot_core.infrastructure.clients.geo import (
+    ClimateZone,
+    WorldCity,
+    WorldCityCatalog,
+    classify_climate_zone,
+    load_world_city_catalog,
+)
+from bot_core.infrastructure.clients.modifiers import (
+    ClimateAnomalyClient,
+    ClimateAnomalySnapshot,
+    EarthNewsClient,
+    EarthNewsItem,
+    parse_earth_news_feed,
+)
+from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
+
+
+def test_climate_zone_v2_separates_polar_cold_from_nordic_and_injects_antarctica(
+    tmp_path: Path,
+) -> None:
+    """Verifies Siberia/Alaska/AQ land in POLAR_COLD while Norway lands in NORDIC_MARITIME."""
+    oymyakon = WorldCity(1, "Oymyakon", "RU", 63.46, 142.78, 500, 741)
+    fairbanks = WorldCity(2, "Fairbanks", "US", 64.84, -147.72, 32000, 136)
+    tromso = WorldCity(3, "Tromso", "NO", 69.65, 18.96, 77000, 10)
+    vostok = WorldCity(4, "Vostok Station", "AQ", -78.46, 106.84, 15, 3488)
+
+    assert classify_climate_zone(oymyakon) is ClimateZone.POLAR_COLD
+    assert classify_climate_zone(fairbanks) is ClimateZone.POLAR_COLD
+    assert classify_climate_zone(vostok) is ClimateZone.POLAR_COLD
+    assert classify_climate_zone(tromso) is ClimateZone.NORDIC_MARITIME
+
+    tsv_gz = tmp_path / "cities.tsv.gz"
+    with gzip.open(tsv_gz, "wt", encoding="utf-8") as fh:
+        fh.write("1\tOymyakon\tRU\t63.46\t142.78\t500\t741\n")
+        fh.write("3\tTromso\tNO\t69.65\t18.96\t77000\t10\n")
+
+    catalog = load_world_city_catalog(tsv_gz, include_polar_stations=True)
+    assert catalog.country_count == 3
+    assert catalog.total_cities > 2
+
+
+def test_parse_earth_news_feed_handles_rss_atom_and_invalid_xml() -> None:
+    """Parses both RSS 2.0 and Atom feeds, stripping HTML tags cleanly."""
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Sentinel-2C &amp; Arctic Sea Ice</title>
+        <description>&lt;p&gt;New &lt;b&gt;optical&lt;/b&gt; imagery from Svalbard.&lt;/p&gt;</description>
+        <link>https://example.org/rss1</link>
+      </item>
+    </channel></rss>"""
+    rss_items = parse_earth_news_feed(rss_xml, source="ESA")
+    assert len(rss_items) == 1
+    assert rss_items[0].title == "Sentinel-2C & Arctic Sea Ice"
+    assert rss_items[0].summary == "New optical imagery from Svalbard."
+
+    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <title>Antarctic Ozone Recovery</title>
+        <summary>Measured over Halley Bay.</summary>
+        <link href="https://example.org/atom1" />
+      </entry>
+    </feed>"""
+    atom_items = parse_earth_news_feed(atom_xml, source="NASA")
+    assert len(atom_items) == 1
+    assert atom_items[0].title == "Antarctic Ozone Recovery"
+    assert atom_items[0].link == "https://example.org/atom1"
+
+    assert parse_earth_news_feed("<broken><xml", source="Bad") == []
+
+
+@pytest.mark.asyncio
+async def test_climate_anomaly_client_computes_normal_and_caches_per_instance() -> None:
+    """Computes mean over +-3 calendar day window across years and caches repeated calls."""
+    call_counter: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        call_counter.append(1)
+        dates: list[str] = []
+        temps: list[float] = []
+        for year in range(2010, 2021):
+            dates.extend([f"{year}-12-17", f"{year}-12-18", f"{year}-12-19", f"{year}-07-15"])
+            temps.extend([-6.0, -5.0, -4.0, 22.0])
+        return httpx.Response(200, json={"daily": {"time": dates, "temperature_2m_mean": temps}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = ClimateAnomalyClient(http_client=http_client)
+        snap = await client.get_temperature_anomaly(
+            lat=55.7029,
+            lon=37.5308,
+            target_date=date(2026, 12, 18),
+            current_temp_c=1.0,
+        )
+        assert snap is not None
+        assert snap.normal_temp_c == pytest.approx(-5.0)
+        assert snap.delta_c == pytest.approx(6.0)
+        assert "теплее" in snap.to_fact_line("Воробьёвы горы")
+        assert len(call_counter) == 1
+
+        # Second call for same location/day hits per-instance cache (zero HTTP calls).
+        snap_cached = await client.get_temperature_anomaly(
+            lat=55.7029,
+            lon=37.5308,
+            target_date=date(2026, 12, 18),
+            current_temp_c=-2.0,
+        )
+        assert snap_cached is not None
+        assert snap_cached.delta_c == pytest.approx(3.0)
+        assert len(call_counter) == 1
+
+
+@pytest.mark.asyncio
+async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat() -> None:
+    """Pre-fetches 2-3 modifiers concurrently, formats prompt lines, and parses history."""
+    catalog = WorldCityCatalog(
+        {
+            "AQ": (WorldCity(9000001, "Vostok Station", "AQ", -78.46, 106.84, 15, 3488),),
+        }
+    )
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock(
+        return_value=WeatherSnapshot(
+            label="Vostok Station",
+            city_name="Vostok Station",
+            temp_c=-38,
+            feels_like_c=-46,
+            description="ясно",
+            wind_speed_ms=5,
+            wind_advice_key="breezy",
+            humidity_pct=60,
+            pressure_hpa=625,
+            sunrise_utc=None,
+            sunset_utc=None,
+            daylight_hm="24 ч 00 мин",
+            lat=-78.46,
+            lon=106.84,
+        )
+    )
+    mock_climate = MagicMock(spec=ClimateAnomalyClient)
+    mock_climate.get_temperature_anomaly = AsyncMock(
+        return_value=ClimateAnomalySnapshot(
+            normal_temp_c=-5.0,
+            current_temp_c=1.0,
+            delta_c=6.0,
+            sample_days=210,
+            period_label="1991–2020",
+        )
+    )
+    mock_news = MagicMock(spec=EarthNewsClient)
+    mock_news.pick_recent_item = AsyncMock(
+        return_value=EarthNewsItem(
+            source="NASA Earth Observatory",
+            title="Glacier Retreat Mapped in High Resolution",
+            summary="New interferometric radar data.",
+            link="https://earthobservatory.nasa.gov/example",
+        )
+    )
+
+    orchestrator = ModifierOrchestrator(
+        weather_client=mock_weather,
+        world_cities=catalog,
+        climate_client=mock_climate,
+        earth_news_client=mock_news,
+    )
+    current_snap = WeatherSnapshot(
+        label="Воробьёвы горы",
+        city_name="Москва",
+        temp_c=1,
+        feels_like_c=-2,
+        description="небольшой снег",
+        wind_speed_ms=3,
+        wind_advice_key="calm",
+        humidity_pct=82,
+        pressure_hpa=1012,
+        sunrise_utc=None,
+        sunset_utc=None,
+        daylight_hm="7 ч 01 мин",
+        lat=55.7029,
+        lon=37.5308,
+    )
+
+    prev_blob = json.dumps({"snapshots": [], "modifiers": ["world_city", "climate_anomaly"]})
+    parsed_history = extract_recent_modifier_sets([prev_blob])
+    assert parsed_history == [frozenset({ModifierKind.WORLD_CITY, ModifierKind.CLIMATE_ANOMALY})]
+
+    bundle = await orchestrator.prefetch_bundle(
+        current_snap=current_snap,
+        target_date=date(2026, 12, 18),
+        recent_weather_json=[prev_blob],
+    )
+    assert 2 <= len(bundle.selected_kinds) <= 3
+    assert len(bundle.payloads) == len(bundle.selected_kinds)
+    assert frozenset(bundle.selected_kinds) != parsed_history[0]
+    prompt_lines = "\n".join(bundle.to_prompt_lines())
+    assert "Предзагруженные тематические модификаторы" in prompt_lines

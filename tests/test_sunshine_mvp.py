@@ -168,7 +168,7 @@ def test_sanitize_telegram_html_handles_fences_markdown_and_broken_tags() -> Non
 def test_default_llm_settings_use_gemma4_and_none_effort(test_settings: Settings) -> None:
     """Default example config targets gemma4-thinking with canonical reasoning_effort='none'."""
     assert test_settings.llm.model == "gemma4"
-    assert test_settings.llm.writer_reasoning_effort == "none"
+    assert test_settings.llm.writer_reasoning_effort == ""
     assert test_settings.llm.writer_temperature is None
 
 
@@ -361,7 +361,7 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
             )
         # Call 4 is Step 2 Writer (thinking OFF via reasoning_effort="none", tools=None)
         writer_user_msg = str(messages[1]["content"])
-        assert tools is None and reasoning_effort == "none"
+        assert tools is None and reasoning_effort is None
         assert "get_nickname_candidates" not in writer_user_msg and "Abeche" in writer_user_msg
         return LlmResponse(
             content=(
@@ -402,7 +402,7 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
     assert recorded_flags[0] == (test_settings.llm.enable_web_search, False, None)
     assert recorded_flags[1] == (False, False, None)
     assert recorded_flags[2] == (False, False, None)
-    assert recorded_flags[3] == (False, False, test_settings.llm.writer_reasoning_effort)
+    assert recorded_flags[3] == (False, False, None)
     mock_screen.push_screen.assert_awaited_once()
 
     async with db_manager.session_factory() as session:

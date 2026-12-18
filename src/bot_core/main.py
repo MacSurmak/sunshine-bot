@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from bot_core import __version__
 from bot_core.application.broadcast import BroadcastService
 from bot_core.application.digest_service import DigestService
+from bot_core.application.modifier_orchestrator import ModifierOrchestrator
 from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
@@ -58,6 +59,7 @@ from bot_core.infrastructure.clients.geo import (
     load_world_city_catalog,
 )
 from bot_core.infrastructure.clients.llm import OpenWebUiClient
+from bot_core.infrastructure.clients.modifiers import ClimateAnomalyClient, EarthNewsClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.clients.searxng import SearxngClient
 from bot_core.infrastructure.crypto.fernet import FernetVault
@@ -208,7 +210,7 @@ def _load_optional_world_cities(cities_path_str: str) -> WorldCityCatalog | None
         )
         return None
     try:
-        catalog = load_world_city_catalog(cities_path)
+        catalog = load_world_city_catalog(cities_path, include_polar_stations=True)
     except (OSError, ValueError) as exc:
         logger.error("Failed to load world cities catalog '{}': {}", cities_path, exc)
         return None
@@ -252,6 +254,14 @@ def _build_sunshine_bundle(
         if searxng_url
         else None
     )
+    climate_client = ClimateAnomalyClient(http_client=http_client)
+    earth_news_client = EarthNewsClient(http_client=http_client)
+    modifier_orchestrator = ModifierOrchestrator(
+        weather_client=openweather_client,
+        world_cities=world_cities,
+        climate_client=climate_client,
+        earth_news_client=earth_news_client,
+    )
     digest_service = DigestService(
         session_factory=session_factory,
         weather_client=openweather_client,
@@ -263,6 +273,7 @@ def _build_sunshine_bundle(
         geo_client=geo_client,
         world_cities=world_cities,
         searxng_client=searxng_client,
+        modifier_orchestrator=modifier_orchestrator,
     )
     return _SunshineBundle(
         openweather_client=openweather_client,

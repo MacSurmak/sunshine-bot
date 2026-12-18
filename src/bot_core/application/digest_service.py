@@ -52,6 +52,7 @@ from loguru import logger
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from bot_core.application.modifier_orchestrator import ModifierBundle, ModifierOrchestrator
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.sunshine import (
@@ -116,7 +117,6 @@ _MISSING_TOOL_NUDGE: Final[str] = (
 _SAMPLER_HISTORY_DAYS: Final[int] = 180
 _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _SECONDS_PER_DAY: Final[float] = 86400.0
-_KP_MENTION_THRESHOLD: Final[float] = 4.0
 _NOTABLE_ELEVATION_M: Final[int] = 1500
 _RECENT_ZONES_WINDOW: Final[int] = 2
 _RECENT_COUNTRIES_WINDOW: Final[int] = 5
@@ -431,7 +431,7 @@ def _format_weather_lines(weather_ctx: _WeatherContext) -> list[str]:
         lines.append("Другие сохранённые города (используй для живого контраста):")
         lines.extend(f"- {snap.to_prompt_line()}" for snap in weather_ctx.contrast_snapshots)
 
-    if weather_ctx.kp_index is not None and weather_ctx.kp_index >= _KP_MENTION_THRESHOLD:
+    if weather_ctx.kp_index is not None:
         lines.append("")
         lines.append(f"Геомагнитная обстановка: {describe_kp_index(weather_ctx.kp_index)}")
     return lines
@@ -473,6 +473,7 @@ def _format_factual_context(
     weather_ctx: _WeatherContext,
     notes: list[ContextNote],
     recent_digests: list[DailyDigest],
+    modifier_bundle: ModifierBundle | None = None,
 ) -> str:
     """Assembles the clean Russian factual context shared by Planner and Writer."""
     weekday = _WEEKDAYS_RU[local_now.weekday()]
@@ -481,6 +482,8 @@ def _format_factual_context(
         "",
     ]
     lines.extend(_format_weather_lines(weather_ctx))
+    if modifier_bundle is not None:
+        lines.extend(modifier_bundle.to_prompt_lines())
     lines.extend(_format_notes_lines(notes))
     lines.extend(_format_recent_digests_lines(recent_digests))
     return "\n".join(lines)
@@ -620,6 +623,7 @@ class DigestService:
         geo_client: GeoTelemetryClient | None = None,
         world_cities: WorldCityCatalog | None = None,
         searxng_client: SearxngClient | None = None,
+        modifier_orchestrator: ModifierOrchestrator | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._weather = weather_client
@@ -631,6 +635,7 @@ class DigestService:
         self._geo = geo_client
         self._world_cities = world_cities
         self._searxng = searxng_client
+        self._modifiers = modifier_orchestrator
         self._recent_world_zones: deque[ClimateZone] = deque(maxlen=_RECENT_ZONES_WINDOW)
         self._recent_world_countries: deque[str] = deque(maxlen=_RECENT_COUNTRIES_WINDOW)
 
@@ -931,8 +936,9 @@ class DigestService:
         notes: list[ContextNote],
         recent_digests: list[DailyDigest],
         base_state: SamplerState,
+        modifier_bundle: ModifierBundle | None = None,
     ) -> tuple[_SubmittedDigest | None, list[list[str]], dict[str, str]]:
-        """Executes Step 1 (Planner, thinking ON) followed by Step 2 (Writer, thinking OFF)."""
+        """Executes Step 1 (Planner) followed by Step 2 (Writer) over pre-fetched context."""
         planner_prompt = await self._load_planner_prompt()
         if self._space is None or planner_prompt is None:
             return None, [], {}
@@ -942,6 +948,7 @@ class DigestService:
             weather_ctx=weather_ctx,
             notes=notes,
             recent_digests=recent_digests,
+            modifier_bundle=modifier_bundle,
         )
         user_prompt = _format_planner_prompt(
             factual_context=factual_context,
@@ -1102,6 +1109,13 @@ class DigestService:
             is_admin = user.is_admin
 
         weather_ctx = await self._collect_weather_context(places=places, local_date=local_now)
+        modifier_bundle: ModifierBundle | None = None
+        if self._modifiers is not None:
+            modifier_bundle = await self._modifiers.prefetch_bundle(
+                current_snap=weather_ctx.current_snapshot,
+                target_date=local_today,
+                recent_weather_json=[item.weather_json for item in recent_digests],
+            )
 
         base_state = (
             build_sampler_state(
@@ -1130,6 +1144,7 @@ class DigestService:
                 notes=notes,
                 recent_digests=recent_digests,
                 base_state=base_state,
+                modifier_bundle=modifier_bundle,
             )
             offered_batches.extend(run_batches)
             offered_sources.update(run_sources)
@@ -1169,7 +1184,12 @@ class DigestService:
             )
 
         weather_json = json.dumps(
-            [snap.model_dump(mode="json") for snap in weather_ctx.all_snapshots],
+            {
+                "snapshots": [snap.model_dump(mode="json") for snap in weather_ctx.all_snapshots],
+                "modifiers": (
+                    list(modifier_bundle.active_kind_values) if modifier_bundle is not None else []
+                ),
+            },
             ensure_ascii=False,
         )
 

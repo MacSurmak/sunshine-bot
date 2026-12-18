@@ -48,11 +48,13 @@ _HIGHLAND_ELEVATION_M: Final[int] = 1800
 _ARCTIC_LAT_DEG: Final[float] = 60.0
 _NORTH_TEMPERATE_LAT_DEG: Final[float] = 35.0
 _TROPICAL_LAT_DEG: Final[float] = 20.0
+_GULF_STREAM_MIN_LON: Final[float] = -25.0
+_GULF_STREAM_MAX_LON: Final[float] = 32.0
 
 
 @dataclass(frozen=True)
 class WorldCity:
-    """Single GeoNames settlement loaded from `world_cities.tsv.gz`."""
+    """Single GeoNames settlement or polar station loaded into `WorldCityCatalog`."""
 
     geoname_id: int
     name: str
@@ -63,11 +65,23 @@ class WorldCity:
     elevation_m: int | None
 
 
-class ClimateZone(StrEnum):
-    """Broad geographic/climatic stratification buckets for balanced world-city draws."""
+ANTARCTIC_POLAR_STATIONS: Final[tuple[WorldCity, ...]] = (
+    WorldCity(9000001, "Vostok Station", "AQ", -78.4645, 106.8373, 15, 3488),
+    WorldCity(9000002, "McMurdo Station", "AQ", -77.8419, 166.6863, 250, 10),
+    WorldCity(9000003, "Amundsen-Scott South Pole", "AQ", -89.99, 0.0, 45, 2835),
+    WorldCity(9000004, "Mirny Station", "AQ", -66.5528, 93.0094, 40, 35),
+    WorldCity(9000005, "Bellingshausen Station", "AQ", -62.1981, -58.9606, 25, 16),
+    WorldCity(9000006, "Troll Station", "AQ", -72.0114, 2.535, 12, 1270),
+    WorldCity(9000007, "Rothera Research Station", "AQ", -67.5681, -68.125, 30, 4),
+)
 
+
+class ClimateZone(StrEnum):
+    """7 balanced geographic/climatic stratification buckets separating cold poles from Nordic coasts."""
+
+    POLAR_COLD = "polar_cold"
+    NORDIC_MARITIME = "nordic_maritime"
     HIGHLAND = "highland"
-    ARCTIC_SUBARCTIC = "arctic_subarctic"
     NORTH_TEMPERATE = "north_temperate"
     SUBTROPICAL = "subtropical"
     TROPICAL = "tropical"
@@ -75,18 +89,26 @@ class ClimateZone(StrEnum):
 
 
 def classify_climate_zone(city: WorldCity) -> ClimateZone:
-    """Assigns a settlement to one of 6 balanced geographic/climatic buckets."""
-    if city.elevation_m is not None and city.elevation_m >= _HIGHLAND_ELEVATION_M:
-        return ClimateZone.HIGHLAND
-    if abs(city.lat) >= _ARCTIC_LAT_DEG:
-        return ClimateZone.ARCTIC_SUBARCTIC
-    if city.lat >= _NORTH_TEMPERATE_LAT_DEG:
-        return ClimateZone.NORTH_TEMPERATE
-    if city.lat >= _TROPICAL_LAT_DEG:
-        return ClimateZone.SUBTROPICAL
-    if city.lat <= -_TROPICAL_LAT_DEG:
-        return ClimateZone.SOUTHERN
-    return ClimateZone.TROPICAL
+    """Assigns a settlement to one of 7 balanced geographic/climatic buckets."""
+    if city.country_code == "AQ" or city.lat <= -_ARCTIC_LAT_DEG:
+        zone = ClimateZone.POLAR_COLD
+    elif city.lat >= _ARCTIC_LAT_DEG:
+        zone = (
+            ClimateZone.NORDIC_MARITIME
+            if _GULF_STREAM_MIN_LON <= city.lon <= _GULF_STREAM_MAX_LON
+            else ClimateZone.POLAR_COLD
+        )
+    elif city.elevation_m is not None and city.elevation_m >= _HIGHLAND_ELEVATION_M:
+        zone = ClimateZone.HIGHLAND
+    elif city.lat >= _NORTH_TEMPERATE_LAT_DEG:
+        zone = ClimateZone.NORTH_TEMPERATE
+    elif city.lat >= _TROPICAL_LAT_DEG:
+        zone = ClimateZone.SUBTROPICAL
+    elif city.lat <= -_TROPICAL_LAT_DEG:
+        zone = ClimateZone.SOUTHERN
+    else:
+        zone = ClimateZone.TROPICAL
+    return zone
 
 
 class WorldCityCatalog:
@@ -156,7 +178,11 @@ def _parse_optional_int(raw: str) -> int | None:
         return None
 
 
-def load_world_city_catalog(path: Path) -> WorldCityCatalog:
+def load_world_city_catalog(
+    path: Path,
+    *,
+    include_polar_stations: bool = False,
+) -> WorldCityCatalog:
     """Loads a gzipped TSV of GeoNames cities (`gid, name, cc, lat, lon, pop, elev`)."""
     grouped: dict[str, list[WorldCity]] = defaultdict(list)
     with gzip.open(path, "rt", encoding="utf-8") as fh:
@@ -179,6 +205,8 @@ def load_world_city_catalog(path: Path) -> WorldCityCatalog:
             if city.name and city.country_code:
                 grouped[city.country_code].append(city)
 
+    if include_polar_stations and "AQ" not in grouped:
+        grouped["AQ"].extend(ANTARCTIC_POLAR_STATIONS)
     if not grouped:
         msg = f"No valid settlements found in '{path}'"
         raise ValueError(msg)
