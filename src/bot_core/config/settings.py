@@ -157,6 +157,27 @@ class DigestSettings(_StrictModel):
     history_context_days: int = Field(ge=1, le=30)
 
 
+class ImmichSettings(_StrictModel):
+    """Optional Phase 2A Immich shared-album photo memory settings."""
+
+    enabled: bool = False
+    base_url: str = ""
+    album_id: str = ""
+    timeout_sec: int = Field(default=15, ge=3, le=60)
+
+    @model_validator(mode="after")
+    def _validate_enabled_fields(self) -> ImmichSettings:
+        if self.enabled:
+            url = self.base_url.strip()
+            if not url.startswith(("http://", "https://")):
+                msg = "immich.base_url must start with 'http://' or 'https://' when immich.enabled is true"
+                raise ValueError(msg)
+            if not self.album_id.strip():
+                msg = "immich.album_id must be set when immich.enabled is true"
+                raise ValueError(msg)
+        return self
+
+
 class ThrottlingSettings(_StrictModel):
     """Rate-limiting thresholds for callback double-clicks and message flooding."""
 
@@ -229,6 +250,7 @@ class SecretsSettings(_StrictModel):
     webhook_secret: SecretStr | None = None
     telegram_api_id: SecretStr | None = None
     telegram_api_hash: SecretStr | None = None
+    immich_api_key: SecretStr | None = None
 
 
 class _YamlRootSettings(_StrictModel):
@@ -239,6 +261,7 @@ class _YamlRootSettings(_StrictModel):
     weather: WeatherSettings
     llm: LlmSettings
     digest: DigestSettings
+    immich: ImmichSettings = Field(default_factory=ImmichSettings)
     throttling: ThrottlingSettings
     redis: RedisSettings
     database: DatabaseSettings
@@ -255,6 +278,7 @@ class Settings(_StrictModel):
     weather: WeatherSettings
     llm: LlmSettings
     digest: DigestSettings
+    immich: ImmichSettings = Field(default_factory=ImmichSettings)
     throttling: ThrottlingSettings
     redis: RedisSettings
     database: DatabaseSettings
@@ -358,11 +382,15 @@ def load_settings(
         db_dsn = db_dsn_override if db_dsn_override is not None else resolve_db_dsn(source_env)
         tg_api_id = _optional_env(source_env, "TELEGRAM_API_ID")
         tg_api_hash = _optional_env(source_env, "TELEGRAM_API_HASH")
+        immich_api_key = _optional_env(source_env, "IMMICH_API_KEY")
         if yaml_cfg.telegram.use_local_api and (tg_api_id is None or tg_api_hash is None):
             msg = (
                 "telegram.use_local_api is true, so TELEGRAM_API_ID and "
                 "TELEGRAM_API_HASH must be set in .env"
             )
+            raise StartupValidationError(msg)
+        if yaml_cfg.immich.enabled and immich_api_key is None:
+            msg = "immich.enabled is true, so IMMICH_API_KEY must be set in .env"
             raise StartupValidationError(msg)
 
         secrets = SecretsSettings(
@@ -375,6 +403,7 @@ def load_settings(
             webhook_secret=_optional_env(source_env, "WEBHOOK_SECRET"),
             telegram_api_id=tg_api_id,
             telegram_api_hash=tg_api_hash,
+            immich_api_key=immich_api_key,
         )
     except ValidationError as exc:
         msg = f"Configuration validation failed: {exc}"
@@ -386,6 +415,7 @@ def load_settings(
         weather=yaml_cfg.weather,
         llm=yaml_cfg.llm,
         digest=yaml_cfg.digest,
+        immich=yaml_cfg.immich,
         throttling=yaml_cfg.throttling,
         redis=yaml_cfg.redis,
         database=yaml_cfg.database,

@@ -58,6 +58,7 @@ from bot_core.infrastructure.clients.geo import (
     WorldCityCatalog,
     load_world_city_catalog,
 )
+from bot_core.infrastructure.clients.immich import ImmichClient
 from bot_core.infrastructure.clients.llm import OpenWebUiClient
 from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalyClient,
@@ -261,6 +262,17 @@ def _build_sunshine_bundle(
         if searxng_url
         else None
     )
+    reverse_geocoder = ReverseGeocoderClient(http_client=http_client)
+    immich_client = (
+        ImmichClient(
+            http_client=http_client,
+            base_url=settings.immich.base_url,
+            api_key=settings.secrets.immich_api_key,
+            timeout_sec=float(settings.immich.timeout_sec),
+        )
+        if settings.immich.enabled and settings.secrets.immich_api_key is not None
+        else None
+    )
     climate_client = ClimateAnomalyClient(http_client=http_client)
     earth_news_client = EarthNewsClient(http_client=http_client)
     wiki_client = WikiSummaryClient(http_client=http_client)
@@ -273,6 +285,9 @@ def _build_sunshine_bundle(
         wiki_client=wiki_client,
         on_this_day_client=on_this_day_client,
         searxng_client=searxng_client,
+        immich_client=immich_client,
+        immich_album_id=settings.immich.album_id,
+        reverse_geocoder=reverse_geocoder,
     )
     digest_service = DigestService(
         session_factory=session_factory,
@@ -289,7 +304,7 @@ def _build_sunshine_bundle(
     )
     return _SunshineBundle(
         openweather_client=openweather_client,
-        reverse_geocoder_client=ReverseGeocoderClient(http_client=http_client),
+        reverse_geocoder_client=reverse_geocoder,
         digest_service=digest_service,
         note_service=NoteService(
             llm_client=llm_client,

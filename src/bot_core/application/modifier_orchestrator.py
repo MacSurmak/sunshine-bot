@@ -25,9 +25,11 @@ Extension Point:
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import secrets
 from collections import deque
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
@@ -40,12 +42,15 @@ from bot_core.infrastructure.clients.geo import (
     WorldCityCatalog,
     classify_climate_zone,
 )
+from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient, ImmichClientError
 from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalyClient,
     EarthNewsClient,
+    HistoricalDayWeather,
     OnThisDayClient,
     WikiSummaryClient,
 )
+from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
     WeatherClientError,
@@ -60,9 +65,33 @@ _RECENT_ZONES_WINDOW: Final[int] = 2
 _RECENT_COUNTRIES_WINDOW: Final[int] = 5
 _RECENT_NEWS_TITLES_WINDOW: Final[int] = 12
 _RECENT_HISTORY_KEYS_WINDOW: Final[int] = 12
+_RECENT_IMMICH_IDS_WINDOW: Final[int] = 30
 _CITY_SEARCH_LIMIT: Final[int] = 3
 _CITY_FACT_SNIPPET_MAX_CHARS: Final[int] = 150
 _MAX_CITY_WEB_FACTS: Final[int] = 2
+WEEKDAYS_RU: Final[tuple[str, ...]] = (
+    "понедельник",
+    "вторник",
+    "среда",
+    "четверг",
+    "пятница",
+    "суббота",
+    "воскресенье",
+)
+MONTHS_GENITIVE_RU: Final[tuple[str, ...]] = (
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
 
 
 class ModifierKind(StrEnum):
@@ -72,6 +101,17 @@ class ModifierKind(StrEnum):
     CLIMATE_ANOMALY = "climate_anomaly"
     EARTH_NEWS = "earth_news"
     THIS_DAY_IN_HISTORY = "this_day_in_history"
+    IMMICH_MEMORY = "immich_memory"
+
+
+@dataclass(frozen=True)
+class DigestPhoto:
+    """Pre-fetched Telegram-ready photo attachment from a shared Immich album."""
+
+    asset_id: str
+    image_bytes: bytes
+    filename: str
+    caption: str
 
 
 @dataclass(frozen=True)
@@ -90,6 +130,7 @@ class ModifierBundle:
 
     selected_kinds: tuple[ModifierKind, ...]
     payloads: tuple[ModifierPayload, ...]
+    photo: DigestPhoto | None = None
 
     @property
     def active_kind_values(self) -> tuple[str, ...]:
@@ -163,6 +204,41 @@ def extract_recent_modifier_sets(weather_json_blobs: list[str]) -> list[frozense
     return history
 
 
+def extract_recent_immich_ids(weather_json_blobs: list[str]) -> frozenset[str]:
+    """Extracts recently shown Immich asset IDs from `DailyDigest.weather_json` blobs."""
+    asset_ids: set[str] = set()
+    for raw in weather_json_blobs:
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        raw_id = parsed.get("immich_asset_id")
+        if isinstance(raw_id, str) and raw_id.strip():
+            asset_ids.add(raw_id.strip())
+    return frozenset(asset_ids)
+
+
+def _format_immich_place(
+    *,
+    levels: list[PlaceLevel],
+    asset: ImmichAsset,
+) -> str:
+    """Builds a concise Russian place label from Nominatim hierarchy or EXIF fallback."""
+    if levels:
+        return ", ".join(level.label for level in levels[:2])
+    exif_parts = [part for part in (asset.exif_city, asset.exif_country) if part]
+    return ", ".join(exif_parts)
+
+
+def format_russian_date(value: date) -> str:
+    """Formats a calendar date as `14 июля 2024 (воскресенье)`."""
+    weekday = WEEKDAYS_RU[value.weekday()]
+    month_name = MONTHS_GENITIVE_RU[value.month - 1]
+    return f"{value.day} {month_name} {value.year} ({weekday})"
+
+
 class ModifierOrchestrator:
     """Selects 2-3 modifiers per digest with anti-repeat and pre-fetches all raw data concurrently."""
 
@@ -176,6 +252,9 @@ class ModifierOrchestrator:
         wiki_client: WikiSummaryClient | None = None,
         on_this_day_client: OnThisDayClient | None = None,
         searxng_client: SearxngClient | None = None,
+        immich_client: ImmichClient | None = None,
+        immich_album_id: str = "",
+        reverse_geocoder: ReverseGeocoderClient | None = None,
         min_modifiers: int = _MIN_MODIFIERS_PER_DIGEST,
         max_modifiers: int = _MAX_MODIFIERS_PER_DIGEST,
     ) -> None:
@@ -186,12 +265,16 @@ class ModifierOrchestrator:
         self._wiki = wiki_client
         self._on_this_day = on_this_day_client
         self._searxng = searxng_client
+        self._immich = immich_client
+        self._immich_album_id = immich_album_id.strip()
+        self._reverse_geocoder = reverse_geocoder
         self._min_modifiers = max(1, min_modifiers)
         self._max_modifiers = max(self._min_modifiers, max_modifiers)
         self._recent_zones: deque[ClimateZone] = deque(maxlen=_RECENT_ZONES_WINDOW)
         self._recent_countries: deque[str] = deque(maxlen=_RECENT_COUNTRIES_WINDOW)
         self._recent_news_titles: deque[str] = deque(maxlen=_RECENT_NEWS_TITLES_WINDOW)
         self._recent_history_keys: deque[str] = deque(maxlen=_RECENT_HISTORY_KEYS_WINDOW)
+        self._recent_immich_ids: deque[str] = deque(maxlen=_RECENT_IMMICH_IDS_WINDOW)
 
     def available_modifiers(self, *, has_current_coords: bool) -> tuple[ModifierKind, ...]:
         """Returns all modifiers whose backing clients and preconditions are satisfied."""
@@ -204,6 +287,8 @@ class ModifierOrchestrator:
             available.append(ModifierKind.EARTH_NEWS)
         if self._on_this_day is not None:
             available.append(ModifierKind.THIS_DAY_IN_HISTORY)
+        if self._immich is not None and self._immich_album_id:
+            available.append(ModifierKind.IMMICH_MEMORY)
         return tuple(available)
 
     def select_modifiers(
@@ -372,6 +457,94 @@ class ModifierOrchestrator:
             summary_label=f"день в истории ({len(events)} кандидатов)",
         )
 
+    async def _fetch_immich_memory(
+        self,
+        *,
+        target_date: date,
+        recent_asset_ids: frozenset[str],
+    ) -> tuple[ModifierPayload, DigestPhoto] | None:
+        if self._immich is None or not self._immich_album_id:
+            return None
+        try:
+            assets = await self._immich.list_album_images(self._immich_album_id)
+        except ImmichClientError as exc:
+            logger.debug("Modifier immich_memory album fetch skipped: {}", exc)
+            return None
+        if not assets:
+            return None
+
+        excluded = recent_asset_ids | frozenset(self._recent_immich_ids)
+        pool = [item for item in assets if item.asset_id not in excluded]
+        if not pool:
+            pool = list(assets)
+        chosen = pool[secrets.randbelow(len(pool))]
+
+        preview_task = self._immich.download_preview(chosen.asset_id)
+        geo_task = (
+            self._reverse_geocoder.reverse_levels(lat=chosen.lat, lon=chosen.lon)
+            if self._reverse_geocoder is not None
+            and chosen.lat is not None
+            and chosen.lon is not None
+            else asyncio.sleep(0, result=[])
+        )
+        hist_task = (
+            self._climate.fetch_day_weather(
+                lat=chosen.lat,
+                lon=chosen.lon,
+                target_date=chosen.shot_date,
+                today=target_date,
+            )
+            if self._climate is not None
+            and chosen.lat is not None
+            and chosen.lon is not None
+            and chosen.shot_date is not None
+            else asyncio.sleep(0, result=None)
+        )
+        preview_res, geo_res, hist_res = await asyncio.gather(
+            preview_task,
+            geo_task,
+            hist_task,
+            return_exceptions=True,
+        )
+        if not isinstance(preview_res, bytes):
+            logger.debug("Modifier immich_memory preview skipped: {}", preview_res)
+            return None
+
+        levels: list[PlaceLevel] = geo_res if isinstance(geo_res, list) else []
+        place_label = _format_immich_place(levels=levels, asset=chosen)
+        self._recent_immich_ids.append(chosen.asset_id)
+
+        facts: list[str] = ["К этому дайджесту прикреплено общее фото из альбома Immich"]
+        caption_parts: list[str] = []
+        if chosen.shot_date is not None:
+            facts.append(f"дата съёмки: {format_russian_date(chosen.shot_date)}")
+            caption_parts.append(chosen.shot_date.strftime("%d.%m.%Y"))
+        if place_label:
+            facts.append(f"место: {place_label}")
+            caption_parts.append(place_label)
+        if chosen.lat is not None and chosen.lon is not None:
+            facts.append(f"координаты: {round(chosen.lat, 4)}°, {round(chosen.lon, 4)}°")
+        if isinstance(hist_res, HistoricalDayWeather):
+            facts.append(f"погода в день съёмки: {hist_res.to_russian_summary()}")
+        if chosen.description:
+            facts.append(f"подпись в альбоме: {chosen.description}")
+
+        caption = html.escape("📸 " + " · ".join(caption_parts)) if caption_parts else ""
+        summary_place = place_label if place_label else "альбом Immich"
+        payload = ModifierPayload(
+            kind=ModifierKind.IMMICH_MEMORY,
+            heading="Фотовоспоминание (общий снимок прикреплён к дайджесту)",
+            fact_line="; ".join(facts),
+            summary_label=f"фото Immich ({summary_place})",
+        )
+        photo = DigestPhoto(
+            asset_id=chosen.asset_id,
+            image_bytes=preview_res,
+            filename=f"memory_{chosen.asset_id[:8]}.jpg",
+            caption=caption,
+        )
+        return payload, photo
+
     async def prefetch_bundle(
         self,
         *,
@@ -387,11 +560,12 @@ class ModifierOrchestrator:
         )
         available = self.available_modifiers(has_current_coords=has_coords)
         recent_sets = extract_recent_modifier_sets(recent_weather_json)
+        recent_immich_ids = extract_recent_immich_ids(recent_weather_json)
         selected = self.select_modifiers(available=available, recent_sets=recent_sets)
         if not selected:
             return ModifierBundle(selected_kinds=(), payloads=())
 
-        tasks = []
+        tasks: list[Coroutine[None, None, ModifierPayload | tuple[ModifierPayload, DigestPhoto] | None]] = []
         for kind in selected:
             if kind is ModifierKind.WORLD_CITY:
                 tasks.append(self._fetch_world_city())
@@ -406,18 +580,31 @@ class ModifierOrchestrator:
                 tasks.append(self._fetch_earth_news())
             elif kind is ModifierKind.THIS_DAY_IN_HISTORY:
                 tasks.append(self._fetch_this_day_in_history(target_date=target_date))
+            elif kind is ModifierKind.IMMICH_MEMORY:
+                tasks.append(
+                    self._fetch_immich_memory(
+                        target_date=target_date,
+                        recent_asset_ids=recent_immich_ids,
+                    )
+                )
 
         raw_results = await asyncio.gather(*tasks, return_exceptions=True)
         payloads: list[ModifierPayload] = []
+        photo: DigestPhoto | None = None
         for kind, result in zip(selected, raw_results, strict=True):
             if isinstance(result, ModifierPayload):
                 payloads.append(result)
+            elif isinstance(result, tuple):
+                mod_payload, mod_photo = result
+                payloads.append(mod_payload)
+                photo = mod_photo
             elif isinstance(result, BaseException):
                 logger.warning("Modifier '{}' pre-fetch failed: {}", kind.value, result)
 
         logger.info(
-            "ModifierOrchestrator selected={} fetched={}",
+            "ModifierOrchestrator selected={} fetched={} photo={}",
             [k.value for k in selected],
             [p.kind.value for p in payloads],
+            photo.asset_id if photo is not None else None,
         )
-        return ModifierBundle(selected_kinds=selected, payloads=tuple(payloads))
+        return ModifierBundle(selected_kinds=selected, payloads=tuple(payloads), photo=photo)

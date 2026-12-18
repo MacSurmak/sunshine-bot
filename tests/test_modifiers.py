@@ -30,10 +30,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from bot_core.application.modifier_orchestrator import (
     ModifierKind,
     ModifierOrchestrator,
+    extract_recent_immich_ids,
     extract_recent_modifier_sets,
 )
 from bot_core.infrastructure.clients.geo import (
@@ -43,16 +45,19 @@ from bot_core.infrastructure.clients.geo import (
     classify_climate_zone,
     load_world_city_catalog,
 )
+from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient
 from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalyClient,
     ClimateAnomalySnapshot,
     EarthNewsClient,
     EarthNewsItem,
+    HistoricalDayWeather,
     OnThisDayClient,
     OnThisDayEvent,
     WikiSummaryClient,
     parse_earth_news_feed,
 )
+from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
 from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 
@@ -403,3 +408,184 @@ async def test_modifier_orchestrator_enriches_world_city_with_searxng_and_histor
     progress_desc = bundle.describe_for_progress()
     assert "Tromso" in progress_desc
     assert "день в истории" in progress_desc
+
+
+@pytest.mark.asyncio
+async def test_immich_client_filters_images_parses_exif_and_downloads_preview() -> None:
+    """Filters out VIDEO assets, parses EXIF GPS/date, and downloads JPEG preview."""
+    seen_headers: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers.get("x-api-key", ""))
+        if request.url.path == "/api/albums/alb-1":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "alb-1",
+                    "assets": [
+                        {"id": "vid-1", "type": "VIDEO"},
+                        {
+                            "id": "img-bad-gps",
+                            "type": "IMAGE",
+                            "exifInfo": {"latitude": 0.0, "longitude": 0.0},
+                        },
+                        {
+                            "id": "img-1",
+                            "type": "IMAGE",
+                            "localDateTime": "2024-07-14T15:30:00Z",
+                            "exifInfo": {
+                                "dateTimeOriginal": "2024-07-14T15:30:00+03:00",
+                                "latitude": 55.7298,
+                                "longitude": 37.6019,
+                                "city": "Москва",
+                                "country": "Россия",
+                                "description": "Прогулка по набережной",
+                            },
+                        },
+                    ],
+                },
+            )
+        if request.url.path == "/api/assets/img-1/thumbnail":
+            assert request.url.params.get("size") == "preview"
+            return httpx.Response(200, content=b"\xff\xd8\xffFAKEJPEG")
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = ImmichClient(
+            http_client=http_client,
+            base_url="http://192.168.40.192:2283",
+            api_key=SecretStr("secret-immich-key"),
+        )
+        images = await client.list_album_images("alb-1")
+        assert len(images) == 2
+        assert images[0].asset_id == "img-bad-gps"
+        assert images[0].lat is None
+        assert images[0].lon is None
+        assert images[1].asset_id == "img-1"
+        assert images[1].shot_date == date(2024, 7, 14)
+        assert images[1].lat == 55.7298
+        assert images[1].lon == 37.6019
+        assert images[1].exif_city == "Москва"
+        assert images[1].description == "Прогулка по набережной"
+
+        preview = await client.download_preview("img-1")
+        assert preview.startswith(b"\xff\xd8\xff")
+        assert seen_headers == ["secret-immich-key", "secret-immich-key"]
+
+
+@pytest.mark.asyncio
+async def test_climate_client_fetch_day_weather_and_skips_future() -> None:
+    """Fetches historical daily weather for past dates and skips today/future."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params.get("start_date") == "2024-07-14"
+        return httpx.Response(
+            200,
+            json={
+                "daily": {
+                    "temperature_2m_mean": [21.4],
+                    "temperature_2m_max": [26.2],
+                    "temperature_2m_min": [15.8],
+                    "precipitation_sum": [1.5],
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = ClimateAnomalyClient(http_client=http_client)
+        future_res = await client.fetch_day_weather(
+            lat=55.7,
+            lon=37.6,
+            target_date=date(2026, 12, 18),
+            today=date(2026, 12, 18),
+        )
+        assert future_res is None
+
+        past_res = await client.fetch_day_weather(
+            lat=55.7,
+            lon=37.6,
+            target_date=date(2024, 7, 14),
+            today=date(2026, 12, 18),
+        )
+        assert past_res is not None
+        assert past_res.temp_mean_c == 21.4
+        summary = past_res.to_russian_summary()
+        assert "+21.4°C" in summary
+        assert "1.5 мм" in summary
+
+
+@pytest.mark.asyncio
+async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() -> None:
+    """Selects unseen Immich photo, enriches via Nominatim + Open-Meteo, and attaches DigestPhoto."""
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_immich = MagicMock(spec=ImmichClient)
+    mock_immich.list_album_images = AsyncMock(
+        return_value=(
+            ImmichAsset(
+                asset_id="asset-old",
+                shot_date=date(2023, 5, 1),
+                lat=55.7,
+                lon=37.5,
+                exif_city="Москва",
+                exif_country="Россия",
+                description="",
+            ),
+            ImmichAsset(
+                asset_id="asset-fresh",
+                shot_date=date(2024, 7, 14),
+                lat=55.7298,
+                lon=37.6019,
+                exif_city="Москва",
+                exif_country="Россия",
+                description="Летний вечер",
+            ),
+        )
+    )
+    mock_immich.download_preview = AsyncMock(return_value=b"\xff\xd8\xffJPEGDATA")
+    mock_geo = MagicMock(spec=ReverseGeocoderClient)
+    mock_geo.reverse_levels = AsyncMock(
+        return_value=[
+            PlaceLevel(kind="spot", label="Парк Горького & Набережная"),
+            PlaceLevel(kind="district", label="Якиманка"),
+        ]
+    )
+    mock_climate = MagicMock(spec=ClimateAnomalyClient)
+    mock_climate.fetch_day_weather = AsyncMock(
+        return_value=HistoricalDayWeather(
+            target_date=date(2024, 7, 14),
+            temp_mean_c=21.4,
+            temp_max_c=26.0,
+            temp_min_c=16.0,
+            precipitation_mm=0.0,
+        )
+    )
+
+    recent_blobs = ['{"modifiers": ["immich_memory"], "immich_asset_id": "asset-old"}']
+    assert extract_recent_immich_ids(recent_blobs) == frozenset({"asset-old"})
+
+    orchestrator = ModifierOrchestrator(
+        weather_client=mock_weather,
+        climate_client=mock_climate,
+        immich_client=mock_immich,
+        immich_album_id="alb-1",
+        reverse_geocoder=mock_geo,
+        min_modifiers=1,
+        max_modifiers=1,
+    )
+    bundle = await orchestrator.prefetch_bundle(
+        current_snap=None,
+        target_date=date(2026, 12, 18),
+        recent_weather_json=recent_blobs,
+    )
+    assert bundle.active_kind_values == ("immich_memory",)
+    assert bundle.photo is not None
+    assert bundle.photo.asset_id == "asset-fresh"
+    assert bundle.photo.image_bytes == b"\xff\xd8\xffJPEGDATA"
+    assert "14.07.2024" in bundle.photo.caption
+    assert "Парк Горького &amp; Набережная" in bundle.photo.caption
+    prompt_text = "\n".join(bundle.to_prompt_lines())
+    assert "14 июля 2024" in prompt_text
+    assert "Парк Горького & Набережная, Якиманка" in prompt_text
+    assert "+21.4°C" in prompt_text
