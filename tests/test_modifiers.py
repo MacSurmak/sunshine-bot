@@ -475,6 +475,50 @@ async def test_immich_client_filters_images_parses_exif_and_downloads_preview() 
 
 
 @pytest.mark.asyncio
+async def test_immich_client_falls_back_to_search_metadata_on_v3() -> None:
+    """Falls back to POST /api/search/metadata when album metadata omits `assets`."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/albums/alb-v3":
+            return httpx.Response(200, json={"id": "alb-v3", "assetCount": 1})
+        if request.url.path == "/api/search/metadata":
+            return httpx.Response(
+                200,
+                json={
+                    "assets": {
+                        "items": [
+                            {
+                                "id": "img-v3-1",
+                                "type": "IMAGE",
+                                "exifInfo": {
+                                    "dateTimeOriginal": "2026-12-14T20:57:56+00:00",
+                                    "latitude": 55.7018,
+                                    "longitude": 37.5327,
+                                    "city": "Moscow",
+                                    "country": "Russia",
+                                    "description": "",
+                                },
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = ImmichClient(
+            http_client=http_client,
+            base_url="http://192.168.40.192:2283",
+            api_key=SecretStr("secret-immich-key"),
+        )
+        images = await client.list_album_images("alb-v3")
+        assert len(images) == 1
+        assert images[0].asset_id == "img-v3-1"
+        assert images[0].exif_city == "Moscow"
+
+
+@pytest.mark.asyncio
 async def test_climate_client_fetch_day_weather_and_skips_future() -> None:
     """Fetches historical daily weather for past dates and skips today/future."""
 

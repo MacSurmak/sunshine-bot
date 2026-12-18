@@ -154,6 +154,53 @@ class ImmichClient:
             "Accept": "application/json",
         }
 
+    async def _search_album_images(self, album_id: str) -> tuple[ImmichAsset, ...]:
+        """Fallback for Immich 2.x/3.x where GET /api/albums/{id} omits `assets`."""
+        url = f"{self._base_url}/api/search/metadata"
+        body = {
+            "albumIds": [album_id],
+            "type": _IMAGE_ASSET_TYPE,
+            "withExif": True,
+            "size": 1000,
+            "page": 1,
+        }
+        try:
+            response = await self._http.post(
+                url,
+                json=body,
+                headers=self._headers(),
+                timeout=self._timeout,
+            )
+        except httpx.HTTPError as exc:
+            msg = f"Immich album search failed: {exc}"
+            raise ImmichClientError(msg) from exc
+
+        if response.status_code != HTTPStatus.OK:
+            msg = f"Immich album search returned HTTP {response.status_code}"
+            raise ImmichClientError(msg)
+
+        try:
+            payload: _JsonValue = response.json()
+        except ValueError as exc:
+            msg = f"Immich album search response is not valid JSON: {exc}"
+            raise ImmichClientError(msg) from exc
+
+        if not isinstance(payload, dict):
+            return ()
+        assets_obj = payload.get("assets")
+        if not isinstance(assets_obj, dict):
+            return ()
+        raw_items = assets_obj.get("items")
+        if not isinstance(raw_items, list):
+            return ()
+
+        assets: list[ImmichAsset] = []
+        for item in raw_items:
+            parsed = _parse_asset(item)
+            if parsed is not None:
+                assets.append(parsed)
+        return tuple(assets)
+
     async def list_album_images(self, album_id: str) -> tuple[ImmichAsset, ...]:
         """Returns all image assets in `album_id`, skipping videos and malformed entries."""
         url = f"{self._base_url}/api/albums/{quote(album_id, safe='')}"
@@ -182,15 +229,18 @@ class ImmichClient:
             raise ImmichClientError(msg)
 
         raw_assets = payload.get("assets")
-        if not isinstance(raw_assets, list):
-            return ()
+        if isinstance(raw_assets, list) and raw_assets:
+            assets: list[ImmichAsset] = []
+            for item in raw_assets:
+                parsed = _parse_asset(item)
+                if parsed is not None:
+                    assets.append(parsed)
+            return tuple(assets)
 
-        assets: list[ImmichAsset] = []
-        for item in raw_assets:
-            parsed = _parse_asset(item)
-            if parsed is not None:
-                assets.append(parsed)
-        return tuple(assets)
+        raw_count = payload.get("assetCount")
+        if isinstance(raw_count, int) and raw_count > 0:
+            return await self._search_album_images(album_id)
+        return ()
 
     async def download_preview(self, asset_id: str) -> bytes:
         """Downloads a Telegram-compatible JPEG preview for `asset_id`."""
