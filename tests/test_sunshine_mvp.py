@@ -62,6 +62,7 @@ from bot_core.infrastructure.clients.llm import (
     OpenWebUiClient,
     ToolSchema,
 )
+from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
 from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 from bot_core.infrastructure.db.engine import DatabaseManager
@@ -73,8 +74,11 @@ from bot_core.infrastructure.nicknames.sampler import (
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 from bot_core.lexicon.loader import LexiconRegistry
+from bot_core.presentation.callbacks import PlaceLevelCb
 from bot_core.presentation.handlers.sunshine import (
     cb_note_add,
+    cb_place_confirm_alias,
+    cb_place_pick_level,
     msg_note_add_input,
     msg_place_add_location,
 )
@@ -893,7 +897,29 @@ async def test_place_add_via_telegram_location_pin(
                 lon=37.5308,
             )
         )
+        mock_geocoder = MagicMock(spec=ReverseGeocoderClient)
+        mock_geocoder.reverse_levels = AsyncMock(
+            return_value=[
+                PlaceLevel(kind="spot", label="Главное здание МГУ"),
+                PlaceLevel(kind="district", label="Раменки"),
+                PlaceLevel(kind="city", label="Москва"),
+            ]
+        )
+        fsm_store: dict[str, float | str | list[dict[str, str]]] = {}
+
+        async def _update_data(
+            **kwargs: float | str | list[dict[str, str]],
+        ) -> dict[str, float | str | list[dict[str, str]]]:
+            fsm_store.update(kwargs)
+            return dict(fsm_store)
+
+        async def _get_data() -> dict[str, float | str | list[dict[str, str]]]:
+            return dict(fsm_store)
+
         mock_state = MagicMock(spec=FSMContext)
+        mock_state.update_data = AsyncMock(side_effect=_update_data)
+        mock_state.get_data = AsyncMock(side_effect=_get_data)
+        mock_state.set_state = AsyncMock()
         mock_state.clear = AsyncMock()
         mock_responder = MagicMock(spec=Responder)
         mock_responder.lang = "ru"
@@ -906,9 +932,23 @@ async def test_place_add_via_telegram_location_pin(
         await msg_place_add_location(
             mock_message,
             mock_state,
-            session=session,
             user=admin,
             openweather_client=mock_weather,
+            reverse_geocoder_client=mock_geocoder,
+            responder=mock_responder,
+        )
+        await cb_place_pick_level(
+            MagicMock(),
+            PlaceLevelCb(idx=1),
+            mock_state,
+            user=admin,
+            responder=mock_responder,
+        )
+        await cb_place_confirm_alias(
+            MagicMock(),
+            mock_state,
+            session=session,
+            user=admin,
             responder=mock_responder,
         )
 
@@ -921,7 +961,7 @@ async def test_place_add_via_telegram_location_pin(
         mock_state.clear.assert_awaited_once()
         places = await SunshineRepository(session).list_places()
         assert len(places) == 1
-        assert places[0].name == "Москва"
+        assert places[0].name == "Раменки"
         assert places[0].lat == pytest.approx(55.7029)
         assert places[0].lon == pytest.approx(37.5308)
         assert places[0].is_current is True

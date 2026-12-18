@@ -49,11 +49,13 @@ from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
+from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
     WeatherClientError,
     WeatherNotFoundError,
     WeatherSnapshot,
+    resolve_city_candidates,
 )
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
@@ -62,18 +64,27 @@ from bot_core.infrastructure.nicknames.sampler import (
     LAUGH_WEIGHT,
 )
 from bot_core.lexicon.schema import LexiconSchema
-from bot_core.presentation.callbacks import DigestReactCb, PageCb, SunshineCb
+from bot_core.presentation.callbacks import (
+    DigestReactCb,
+    PageCb,
+    PlaceLevelCb,
+    SunshineCb,
+    WeatherPickCb,
+)
 from bot_core.presentation.keyboards.common_kb import back_to_main_kb
 from bot_core.presentation.keyboards.sunshine_kb import (
     COLLECTION_PAGE_SCOPE,
     collection_kb,
     note_saved_kb,
     notes_kb,
+    place_alias_kb,
     place_cancel_kb,
+    place_levels_kb,
     places_manage_kb,
     post_reaction_kb,
     weather_card_kb,
     weather_menu_kb,
+    weather_pick_kb,
 )
 from bot_core.presentation.messaging.screen_manager import Responder
 from bot_core.presentation.states import NoteAddState, PlaceAddState
@@ -81,9 +92,7 @@ from bot_core.presentation.states import NoteAddState, PlaceAddState
 router: Final[Router] = Router(name="sunshine")
 _COLLECTION_PAGE_SIZE: Final[int] = 4
 _PREVIEW_MAX_LEN: Final[int] = 160
-_MAX_LAT: Final[float] = 90.0
-_MAX_LON: Final[float] = 180.0
-_COORD_PARTS: Final[int] = 2
+_MAX_PLACE_NAME_LEN: Final[int] = 64
 
 
 def _resolve_wind_advice(l10n: LexiconSchema, wind_key: str) -> str:
@@ -132,29 +141,6 @@ def _reaction_emoji(reaction: str) -> str:
     if reaction == DigestReaction.LAUGH.value:
         return "😂"
     return "⭐"
-
-
-def _parse_place_input(raw: str) -> tuple[str, str | None, float | None, float | None] | None:
-    """Parses either `City` or `Label | lat, lon` into validated place components."""
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if "|" not in cleaned:
-        return cleaned, cleaned, None, None
-
-    name_part, coords_part = cleaned.split("|", maxsplit=1)
-    name = name_part.strip()
-    coords = [part.strip() for part in coords_part.replace(";", ",").split(",") if part.strip()]
-    if not name or len(coords) != _COORD_PARTS:
-        return None
-    try:
-        lat = float(coords[0])
-        lon = float(coords[1])
-    except ValueError:
-        return None
-    if not (-_MAX_LAT <= lat <= _MAX_LAT and -_MAX_LON <= lon <= _MAX_LON):
-        return None
-    return name, None, lat, lon
 
 
 async def _load_saved_places(session: AsyncSession) -> list[SavedPlace]:
@@ -517,7 +503,7 @@ async def cb_place_add(
     user: User,
     responder: Responder,
 ) -> None:
-    """Admin callback starting the FSM to add a new saved place."""
+    """Admin callback starting the unified pin-only FSM to add a new saved place."""
     _ = callback
     if not user.is_admin:
         await responder.show_screen(
@@ -526,24 +512,24 @@ async def cb_place_add(
         )
         return
 
-    await state.set_state(PlaceAddState.waiting_input)
+    await state.set_state(PlaceAddState.waiting_location)
     await responder.show_screen(
         responder.l10n.sunshine.places_add_prompt,
         reply_markup=place_cancel_kb(responder.l10n),
     )
 
 
-@router.message(PlaceAddState.waiting_input, F.location)
+@router.message(PlaceAddState.waiting_location, F.location)
 async def msg_place_add_location(
     message: Message,
     state: FSMContext,
     *,
-    session: AsyncSession,
     user: User,
     openweather_client: OpenWeatherClient,
+    reverse_geocoder_client: ReverseGeocoderClient,
     responder: Responder,
 ) -> None:
-    """Validates and persists a new saved place sent as a Telegram location pin."""
+    """Reverse-geocodes a Telegram location pin into spot-to-city scale choices."""
     if not user.is_admin:
         await state.clear()
         return
@@ -569,74 +555,176 @@ async def msg_place_add_location(
         )
         return
 
-    place_name = snap.city_name.strip() if snap.city_name.strip() else f"{lat:.4f}, {lon:.4f}"
+    levels = await reverse_geocoder_client.reverse_levels(
+        lat=lat,
+        lon=lon,
+        lang=responder.lang,
+    )
+    if not levels:
+        fallback_name = snap.city_name.strip() if snap.city_name.strip() else f"{lat:.4f}, {lon:.4f}"
+        levels = [PlaceLevel(kind="city", label=fallback_name)]
+
+    await state.update_data(
+        place_lat=lat,
+        place_lon=lon,
+        place_levels=[{"kind": lvl.kind, "label": lvl.label} for lvl in levels],
+    )
+    await state.set_state(PlaceAddState.choosing_level)
+    await responder.show_screen(
+        responder.l10n.sunshine.places_choose_level,
+        reply_markup=place_levels_kb(responder.l10n, levels),
+        force_new=True,
+    )
+
+
+@router.message(PlaceAddState.waiting_location)
+async def msg_place_add_non_location(
+    message: Message,
+    state: FSMContext,
+    *,
+    user: User,
+    responder: Responder,
+) -> None:
+    """Guides the admin to attach a Telegram location pin instead of plain text."""
+    _ = message
+    if not user.is_admin:
+        await state.clear()
+        return
+
+    await responder.show_screen(
+        responder.l10n.sunshine.places_need_location,
+        reply_markup=place_cancel_kb(responder.l10n),
+        force_new=True,
+    )
+
+
+@router.callback_query(PlaceAddState.choosing_level, PlaceLevelCb.filter())
+async def cb_place_pick_level(
+    callback: CallbackQuery,
+    callback_data: PlaceLevelCb,
+    state: FSMContext,
+    *,
+    user: User,
+    responder: Responder,
+) -> None:
+    """Records the chosen scale level and prompts for optional custom alias confirmation."""
+    _ = callback
+    if not user.is_admin:
+        await state.clear()
+        return
+
+    data = await state.get_data()
+    raw_levels = data.get("place_levels")
+    if not isinstance(raw_levels, list) or not (0 <= callback_data.idx < len(raw_levels)):
+        await state.clear()
+        await responder.show_screen(
+            responder.l10n.sunshine.place_not_found,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+
+    picked = raw_levels[callback_data.idx]
+    selected_name = str(picked.get("label", "")).strip() if isinstance(picked, dict) else ""
+    if not selected_name:
+        await state.clear()
+        return
+
+    await state.update_data(place_selected_name=selected_name)
+    await state.set_state(PlaceAddState.waiting_alias)
+    await responder.show_screen(
+        responder.l10n.sunshine.places_alias_prompt.format(name=html.escape(selected_name)),
+        reply_markup=place_alias_kb(responder.l10n, selected_name=selected_name),
+    )
+
+
+async def _persist_pin_place(
+    *,
+    state: FSMContext,
+    session: AsyncSession,
+    responder: Responder,
+    place_name: str,
+    force_new: bool,
+) -> None:
+    data = await state.get_data()
+    raw_lat = data.get("place_lat")
+    raw_lon = data.get("place_lon")
+    if not isinstance(raw_lat, (int, float)) or not isinstance(raw_lon, (int, float)):
+        await state.clear()
+        return
+
+    cleaned_name = " ".join(place_name.split()).strip()[:_MAX_PLACE_NAME_LEN]
+    if not cleaned_name:
+        return
+
     repo = SunshineRepository(session)
-    place = await repo.add_place(name=place_name, query_city=None, lat=lat, lon=lon)
+    place = await repo.add_place(
+        name=cleaned_name,
+        query_city=None,
+        lat=float(raw_lat),
+        lon=float(raw_lon),
+    )
     await session.commit()
     await state.clear()
     await _render_places_manage(
         session=session,
         responder=responder,
-        force_new=True,
+        force_new=force_new,
         banner=responder.l10n.sunshine.place_added.format(name=html.escape(place.name)),
     )
 
 
-@router.message(PlaceAddState.waiting_input, F.text)
-async def msg_place_add_input(
+@router.callback_query(PlaceAddState.waiting_alias, SunshineCb.filter(F.action == "place_confirm"))
+async def cb_place_confirm_alias(
+    callback: CallbackQuery,
+    state: FSMContext,
+    *,
+    session: AsyncSession,
+    user: User,
+    responder: Responder,
+) -> None:
+    """Persists the pinned place with the selected reverse-geocoded scale name."""
+    _ = callback
+    if not user.is_admin:
+        await state.clear()
+        return
+
+    data = await state.get_data()
+    raw_name = data.get("place_selected_name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        await state.clear()
+        return
+    await _persist_pin_place(
+        state=state,
+        session=session,
+        responder=responder,
+        place_name=raw_name,
+        force_new=False,
+    )
+
+
+@router.message(PlaceAddState.waiting_alias, F.text)
+async def msg_place_custom_alias(
     message: Message,
     state: FSMContext,
     *,
     session: AsyncSession,
     user: User,
-    openweather_client: OpenWeatherClient,
     responder: Responder,
 ) -> None:
-    """Validates and persists a new saved place entered as `City` or `Name | lat, lon`."""
+    """Persists the pinned place using the admin's custom alias text."""
     if not user.is_admin:
         await state.clear()
         return
 
-    parsed = _parse_place_input(message.text or "")
-    if parsed is None:
-        await responder.show_screen(
-            responder.l10n.sunshine.place_invalid_coords,
-            reply_markup=place_cancel_kb(responder.l10n),
-            force_new=True,
-        )
+    raw_text = message.text if message.text is not None else ""
+    if not raw_text.strip():
         return
-
-    name, query_city, lat, lon = parsed
-    try:
-        if lat is not None and lon is not None:
-            await openweather_client.get_by_coords(lat=lat, lon=lon, label=name, lang=responder.lang)
-        else:
-            snap = await openweather_client.get_by_city(query_city or name, lang=responder.lang)
-            name = snap.city_name or name
-    except WeatherNotFoundError:
-        await responder.show_screen(
-            responder.l10n.sunshine.weather_not_found.format(city=html.escape(name)),
-            reply_markup=place_cancel_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-    except WeatherClientError:
-        await responder.show_screen(
-            responder.l10n.sunshine.weather_error,
-            reply_markup=place_cancel_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-
-    repo = SunshineRepository(session)
-    place = await repo.add_place(name=name, query_city=query_city, lat=lat, lon=lon)
-    await session.commit()
-    await state.clear()
-    await _render_places_manage(
+    await _persist_pin_place(
+        state=state,
         session=session,
         responder=responder,
+        place_name=raw_text,
         force_new=True,
-        banner=responder.l10n.sunshine.place_added.format(name=html.escape(place.name)),
     )
 
 
@@ -992,6 +1080,39 @@ async def cb_test_digest(
     )
 
 
+@router.callback_query(WeatherPickCb.filter())
+async def cb_weather_pick(
+    callback: CallbackQuery,
+    callback_data: WeatherPickCb,
+    *,
+    openweather_client: OpenWeatherClient,
+    responder: Responder,
+) -> None:
+    """Renders live weather for a city chosen from the homonym disambiguation keyboard."""
+    _ = callback
+    try:
+        lat = float(callback_data.lat)
+        lon = float(callback_data.lon)
+        snap = await openweather_client.get_by_coords(
+            lat=lat,
+            lon=lon,
+            label="",
+            lang=responder.lang,
+        )
+    except (ValueError, WeatherClientError):
+        await responder.show_screen(
+            responder.l10n.sunshine.weather_error,
+            reply_markup=weather_card_kb(responder.l10n),
+        )
+        return
+
+    await responder.show_screen(
+        _format_weather_card(responder.l10n, snap),
+        reply_markup=weather_card_kb(responder.l10n),
+        preserve_content=True,
+    )
+
+
 @router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
 async def msg_free_text_city_weather(
     message: Message,
@@ -1001,13 +1122,31 @@ async def msg_free_text_city_weather(
     openweather_client: OpenWeatherClient,
     responder: Responder,
 ) -> None:
-    """Preserves botRW_weather.py UX: any plain-text message resolves live city weather."""
-    city_query = (message.text or "").strip()
+    """Resolves plain-text city weather with smart homonym disambiguation."""
+    city_query = (message.text if message.text is not None else "").strip()
     if not city_query:
         return
 
+    candidates = await openweather_client.geocode_city(city_query, lang=responder.lang)
+    winner, options = resolve_city_candidates(city_query, candidates)
+    if options:
+        await responder.show_screen(
+            responder.l10n.sunshine.weather_pick_city.format(city=html.escape(city_query)),
+            reply_markup=weather_pick_kb(responder.l10n, options),
+            force_new=True,
+        )
+        return
+
     try:
-        snap = await openweather_client.get_by_city(city_query, lang=responder.lang)
+        if winner is not None:
+            snap = await openweather_client.get_by_coords(
+                lat=winner.lat,
+                lon=winner.lon,
+                label=winner.name,
+                lang=responder.lang,
+            )
+        else:
+            snap = await openweather_client.get_by_city(city_query, lang=responder.lang)
     except WeatherNotFoundError:
         places = await _load_saved_places(session)
         await responder.show_screen(

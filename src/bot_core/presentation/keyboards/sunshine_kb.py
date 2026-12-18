@@ -23,8 +23,16 @@ from typing import Final
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
+from bot_core.infrastructure.clients.nominatim import PlaceLevel
+from bot_core.infrastructure.clients.openweather import GeoCandidate
 from bot_core.lexicon.schema import LexiconSchema
-from bot_core.presentation.callbacks import DigestReactCb, MenuCb, SunshineCb
+from bot_core.presentation.callbacks import (
+    DigestReactCb,
+    MenuCb,
+    PlaceLevelCb,
+    SunshineCb,
+    WeatherPickCb,
+)
 from bot_core.presentation.keyboards.paginator import build_pagination_row
 
 COLLECTION_PAGE_SCOPE: Final[str] = "collection"
@@ -314,3 +322,92 @@ def place_cancel_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
             ]
         ]
     )
+
+
+def _level_icon(kind: str) -> str:
+    if kind == "spot":
+        return "📍"
+    if kind == "district":
+        return "🏘"
+    return "🏙"
+
+
+def place_levels_kb(
+    l10n: LexiconSchema,
+    levels: list[PlaceLevel],
+) -> InlineKeyboardMarkup:
+    """Builds scale-level selection buttons (spot -> district -> city) for a location pin."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"{_level_icon(level.kind)} {level.label}",
+                callback_data=PlaceLevelCb(idx=idx).pack(),
+            )
+        ]
+        for idx, level in enumerate(levels)
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=l10n.common.btn_cancel,
+                callback_data=MenuCb(action="cancel").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def place_alias_kb(
+    l10n: LexiconSchema,
+    *,
+    selected_name: str,
+) -> InlineKeyboardMarkup:
+    """Confirm default name or cancel while waiting for an optional custom place alias."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=l10n.sunshine.btn_place_confirm.format(name=selected_name),
+                    callback_data=SunshineCb(action="place_confirm").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=l10n.common.btn_cancel,
+                    callback_data=MenuCb(action="cancel").pack(),
+                )
+            ],
+        ]
+    )
+
+
+def weather_pick_kb(
+    l10n: LexiconSchema,
+    candidates: list[GeoCandidate],
+) -> InlineKeyboardMarkup:
+    """Disambiguation buttons for homonymous cities in free-text weather search."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"📍 {cand.display_label()}",
+                callback_data=WeatherPickCb(
+                    lat=f"{cand.lat:.4f}",
+                    lon=f"{cand.lon:.4f}",
+                ).pack(),
+            )
+        ]
+        for cand in candidates
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_back_weather,
+                callback_data=SunshineCb(action="weather").pack(),
+            ),
+            InlineKeyboardButton(
+                text=l10n.common.btn_back_main,
+                callback_data=MenuCb(action="main").pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
