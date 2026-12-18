@@ -85,6 +85,7 @@ from bot_core.infrastructure.clients.llm import (
     OpenWebUiClient,
     ToolSchema,
     make_tool_result_message,
+    make_user_message,
 )
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
@@ -427,6 +428,21 @@ def build_sampler_state(
         dislikes=tuple(dislikes),
         session_excluded=frozenset(excluded),
     )
+
+
+def _extract_photo_bytes(modifier_bundle: ModifierBundle | None) -> bytes | None:
+    """Returns attached Immich preview bytes when a photo modifier is active."""
+    if modifier_bundle is None or modifier_bundle.photo is None:
+        return None
+    return modifier_bundle.photo.image_bytes
+
+
+def _format_search_query_preview(arguments: dict[str, JsonValue]) -> str:
+    """Formats a truncated search query preview for live progress messages."""
+    raw_q = arguments.get("query")
+    if isinstance(raw_q, str) and raw_q.strip():
+        return raw_q.strip()[:_SEARCH_QUERY_PREVIEW_CHARS]
+    return "…"
 
 
 def _format_daylight_delta_ru(delta_min: int) -> str:
@@ -852,6 +868,7 @@ class DigestService:
         context_summary: str,
         world_city_fact: str | None,
         l10n: LexiconSchema,
+        photo_bytes: bytes | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> str | None:
         """Runs Step 2 (Writer) with thinking disabled and retries empty/transient responses."""
@@ -875,7 +892,7 @@ class DigestService:
 
         messages: list[ChatMessage] = [
             {"role": "system", "content": writer_prompt},
-            {"role": "user", "content": "\n".join(writer_parts)},
+            make_user_message("\n".join(writer_parts), image_bytes=photo_bytes),
         ]
         effort_raw = self._settings.llm.writer_reasoning_effort.strip()
         effort_arg = effort_raw if effort_raw else None
@@ -1139,9 +1156,10 @@ class DigestService:
             taste_count=self._settings.digest.taste_count,
             explore_count=self._settings.digest.explore_count,
         )
+        photo_bytes = _extract_photo_bytes(modifier_bundle)
         messages: list[ChatMessage] = [
             {"role": "system", "content": planner_prompt},
-            {"role": "user", "content": user_prompt},
+            make_user_message(user_prompt, image_bytes=photo_bytes),
         ]
 
         use_native_search = self._searxng is not None and self._settings.llm.enable_web_search
@@ -1216,15 +1234,11 @@ class DigestService:
                     continue
 
                 if call.name == "search_web":
-                    raw_q = call.arguments.get("query")
-                    q_preview = (
-                        raw_q.strip()[:_SEARCH_QUERY_PREVIEW_CHARS]
-                        if isinstance(raw_q, str) and raw_q.strip()
-                        else "…"
-                    )
                     await _emit_progress(
                         on_progress,
-                        l10n.sunshine.progress_planner_search.format(query=q_preview),
+                        l10n.sunshine.progress_planner_search.format(
+                            query=_format_search_query_preview(call.arguments)
+                        ),
                     )
                     search_payload, counted = await self._execute_search_web(
                         call.arguments,
@@ -1252,6 +1266,7 @@ class DigestService:
                         context_summary=factual_context,
                         world_city_fact=world_city_fact,
                         l10n=l10n,
+                        photo_bytes=photo_bytes,
                         on_progress=on_progress,
                     )
                     submitted = (

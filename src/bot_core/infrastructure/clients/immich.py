@@ -1,21 +1,28 @@
 """Async Immich REST API client for Phase 2A shared-album photo memories.
 
 Responsibility:
-    Queries a configured Immich shared album for image assets (skipping videos),
-    extracts EXIF capture date, GPS coordinates, city/country, and description,
-    and downloads Telegram-ready JPEG previews (`thumbnail?size=preview`).
+    Queries a configured Immich shared album via paginated
+    `POST /api/search/metadata` (Immich 2.x/3.x canonical endpoint),
+    filters out non-image assets, extracts EXIF capture date, GPS coordinates,
+    city/country, and description, and downloads Telegram-ready JPEG previews
+    (`thumbnail?size=preview`).
 
 Invariants:
     - Zero synchronous HTTP calls; strictly reuses the injected `httpx.AsyncClient`.
     - API key is transmitted strictly via the `x-api-key` header and never logged.
+    - Pagination enforces both a `seen_pages` cycle guard and a bounded page cap
+      (`_MAX_SEARCH_PAGES`) so malformed or looping `nextPage` tokens never hang.
+    - Fail-fast on any HTTP error, invalid JSON, malformed `nextPage` token,
+      or malformed response schema.
     - Downloads enforce Telegram's 10 MB photo cap so oversized payloads never
       reach `sendPhoto`.
 
 Dependencies:
-    dataclasses, datetime, http, typing, httpx, pydantic, bot_core.domain.exceptions.
+    dataclasses, datetime, http, math, typing, urllib.parse, httpx, loguru,
+    pydantic, bot_core.domain.exceptions.
 
 Extension Point:
-    Add smart-search or album-listing helpers here if multiple albums are added.
+    Add smart-search or multi-album helpers here if multiple albums are added.
 """
 
 from __future__ import annotations
@@ -28,6 +35,7 @@ from typing import Final
 from urllib.parse import quote
 
 import httpx
+from loguru import logger
 from pydantic import SecretStr
 
 from bot_core.domain.exceptions import BotCoreError
@@ -37,6 +45,8 @@ type _JsonValue = _JsonScalar | list[_JsonValue] | dict[str, _JsonValue]
 
 _MAX_TELEGRAM_PHOTO_BYTES: Final[int] = 10 * 1024 * 1024
 _IMAGE_ASSET_TYPE: Final[str] = "IMAGE"
+_SEARCH_PAGE_SIZE: Final[int] = 1000
+_MAX_SEARCH_PAGES: Final[int] = 20
 _MAX_LAT: Final[float] = 90.0
 _MAX_LON: Final[float] = 180.0
 
@@ -84,6 +94,35 @@ def _parse_float(raw: _JsonValue) -> float | None:
     return None
 
 
+def _parse_next_page(raw: _JsonValue, *, page: int) -> int | None:
+    """Parses Immich's `assets.nextPage` token (`str | int | None`), failing fast on garbage."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        msg = f"Immich search response has invalid boolean 'assets.nextPage' on page {page}"
+        raise ImmichClientError(msg)
+    if isinstance(raw, int):
+        if raw <= 0:
+            msg = f"Immich search response has non-positive 'assets.nextPage' ({raw}) on page {page}"
+            raise ImmichClientError(msg)
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = int(cleaned)
+        except ValueError as exc:
+            msg = f"Immich search response has non-numeric 'assets.nextPage' ({cleaned!r}) on page {page}"
+            raise ImmichClientError(msg) from exc
+        if parsed <= 0:
+            msg = f"Immich search response has non-positive 'assets.nextPage' ({parsed}) on page {page}"
+            raise ImmichClientError(msg)
+        return parsed
+    msg = f"Immich search response has unsupported 'assets.nextPage' type on page {page}"
+    raise ImmichClientError(msg)
+
+
 def _clean_str(raw: _JsonValue) -> str:
     """Extracts a stripped non-empty string or returns empty string."""
     if not isinstance(raw, str):
@@ -92,7 +131,7 @@ def _clean_str(raw: _JsonValue) -> str:
 
 
 def _parse_asset(raw: _JsonValue) -> ImmichAsset | None:
-    """Converts a raw Immich album asset dict into `ImmichAsset`, skipping non-images."""
+    """Converts a raw Immich asset dict into `ImmichAsset`, skipping non-images."""
     if not isinstance(raw, dict):
         return None
     if raw.get("type") != _IMAGE_ASSET_TYPE:
@@ -154,15 +193,20 @@ class ImmichClient:
             "Accept": "application/json",
         }
 
-    async def _search_album_images(self, album_id: str) -> tuple[ImmichAsset, ...]:
-        """Fallback for Immich 2.x/3.x where GET /api/albums/{id} omits `assets`."""
+    async def _fetch_search_page(
+        self,
+        album_id: str,
+        *,
+        page: int,
+    ) -> tuple[list[_JsonValue], int | None]:
+        """Fetches one page of album image metadata via `POST /api/search/metadata`."""
         url = f"{self._base_url}/api/search/metadata"
-        body = {
+        body: dict[str, _JsonValue] = {
             "albumIds": [album_id],
             "type": _IMAGE_ASSET_TYPE,
             "withExif": True,
-            "size": 1000,
-            "page": 1,
+            "size": _SEARCH_PAGE_SIZE,
+            "page": page,
         }
         try:
             response = await self._http.post(
@@ -172,75 +216,70 @@ class ImmichClient:
                 timeout=self._timeout,
             )
         except httpx.HTTPError as exc:
-            msg = f"Immich album search failed: {exc}"
+            msg = f"Immich album search failed on page {page}: {exc}"
             raise ImmichClientError(msg) from exc
 
         if response.status_code != HTTPStatus.OK:
-            msg = f"Immich album search returned HTTP {response.status_code}"
+            msg = f"Immich album search returned HTTP {response.status_code} on page {page}"
             raise ImmichClientError(msg)
 
         try:
             payload: _JsonValue = response.json()
         except ValueError as exc:
-            msg = f"Immich album search response is not valid JSON: {exc}"
+            msg = f"Immich album search response is not valid JSON on page {page}: {exc}"
             raise ImmichClientError(msg) from exc
 
         if not isinstance(payload, dict):
-            return ()
+            msg = f"Immich album search response must be a JSON object on page {page}"
+            raise ImmichClientError(msg)
+
         assets_obj = payload.get("assets")
         if not isinstance(assets_obj, dict):
-            return ()
+            msg = f"Immich album search response missing 'assets' object on page {page}"
+            raise ImmichClientError(msg)
+
         raw_items = assets_obj.get("items")
         if not isinstance(raw_items, list):
-            return ()
+            msg = f"Immich album search response missing 'assets.items' list on page {page}"
+            raise ImmichClientError(msg)
 
-        assets: list[ImmichAsset] = []
-        for item in raw_items:
-            parsed = _parse_asset(item)
-            if parsed is not None:
-                assets.append(parsed)
-        return tuple(assets)
+        return raw_items, _parse_next_page(assets_obj.get("nextPage"), page=page)
 
     async def list_album_images(self, album_id: str) -> tuple[ImmichAsset, ...]:
-        """Returns all image assets in `album_id`, skipping videos and malformed entries."""
-        url = f"{self._base_url}/api/albums/{quote(album_id, safe='')}"
-        try:
-            response = await self._http.get(
-                url,
-                headers=self._headers(),
-                timeout=self._timeout,
-            )
-        except httpx.HTTPError as exc:
-            msg = f"Immich album request failed: {exc}"
-            raise ImmichClientError(msg) from exc
+        """Returns all deduplicated image assets across all pages of `album_id`."""
+        assets: list[ImmichAsset] = []
+        seen_ids: set[str] = set()
+        seen_pages: set[int] = set()
+        current_page: int | None = 1
 
-        if response.status_code != HTTPStatus.OK:
-            msg = f"Immich album request returned HTTP {response.status_code}"
-            raise ImmichClientError(msg)
-
-        try:
-            payload: _JsonValue = response.json()
-        except ValueError as exc:
-            msg = f"Immich album response is not valid JSON: {exc}"
-            raise ImmichClientError(msg) from exc
-
-        if not isinstance(payload, dict):
-            msg = "Immich album response must be a JSON object"
-            raise ImmichClientError(msg)
-
-        raw_assets = payload.get("assets")
-        if isinstance(raw_assets, list) and raw_assets:
-            assets: list[ImmichAsset] = []
-            for item in raw_assets:
+        while current_page is not None:
+            if len(seen_pages) >= _MAX_SEARCH_PAGES:
+                logger.warning(
+                    "Immich album '{}' reached pagination cap ({} pages, {} images)",
+                    album_id,
+                    _MAX_SEARCH_PAGES,
+                    len(assets),
+                )
+                break
+            if current_page in seen_pages:
+                logger.warning(
+                    "Immich album '{}' returned repeating nextPage={}; stopping pagination",
+                    album_id,
+                    current_page,
+                )
+                break
+            seen_pages.add(current_page)
+            raw_items, next_page = await self._fetch_search_page(album_id, page=current_page)
+            for item in raw_items:
                 parsed = _parse_asset(item)
-                if parsed is not None:
+                if parsed is not None and parsed.asset_id not in seen_ids:
+                    seen_ids.add(parsed.asset_id)
                     assets.append(parsed)
-            return tuple(assets)
+            if not raw_items:
+                break
+            current_page = next_page
 
-        raw_count = payload.get("assetCount")
-        if isinstance(raw_count, int) and raw_count > 0:
-            return await self._search_album_images(album_id)
-        return ()
+        return tuple(assets)
 
     async def download_preview(self, asset_id: str) -> bytes:
         """Downloads a Telegram-compatible JPEG preview for `asset_id`."""

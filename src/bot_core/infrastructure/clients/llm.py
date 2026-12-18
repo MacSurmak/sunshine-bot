@@ -1,18 +1,21 @@
-"""Async OpenWebUI / OpenAI-compatible chat completions client with tool-calling support.
+"""Async OpenWebUI / OpenAI-compatible chat completions client with tool-calling and vision support.
 
 Responsibility:
     Sends stateless Chat Completions requests to OpenWebUI (`/api/chat/completions`)
-    or any OpenAI-compatible gateway using the shared `httpx.AsyncClient`.
+    or any OpenAI-compatible gateway using the shared `httpx.AsyncClient`, including
+    multimodal `user` messages carrying base64-encoded image previews.
 
 Invariants:
     - Never overrides model generation parameters (`temperature`, `top_p`, etc.) so
       OpenWebUI workspace model defaults remain the single source of truth.
     - When `enable_web_search` is True on a call, passes `features.web_search=True`
       and `params.function_calling="legacy"` per OpenWebUI stateless API contract.
+    - Multimodal image attachments validate image magic bytes deterministically
+      (JPEG/PNG/WebP/GIF) and fail fast on unsupported or empty payloads.
     - Zero `Any` annotations; uses explicit recursive JSON value type aliases.
 
 Dependencies:
-    http, json, typing, dataclasses, httpx, pydantic, bot_core.domain.exceptions.
+    base64, http, json, typing, dataclasses, httpx, pydantic, bot_core.domain.exceptions.
 
 Extension Point:
     Attach OpenWebUI `files` (`Knowledge` collections) via `knowledge_collection_id`
@@ -21,6 +24,7 @@ Extension Point:
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -38,6 +42,9 @@ type ChatMessage = dict[str, JsonValue]
 type ToolSchema = dict[str, JsonValue]
 
 _EMPTY_ARGS: Final[str] = "{}"
+_JPEG_MAGIC: Final[bytes] = b"\xff\xd8\xff"
+_PNG_MAGIC: Final[bytes] = b"\x89PNG\r\n\x1a\n"
+_WEBP_MIN_BYTES: Final[int] = 12
 
 
 class LlmClientError(BotCoreError):
@@ -115,6 +122,43 @@ class LlmResponse:
             "content": self.content if self.content else None,
             "tool_calls": serialized_calls,
         }
+
+
+def detect_image_mime(image_bytes: bytes) -> str:
+    """Deterministically identifies JPEG/PNG/WebP/GIF MIME type from magic bytes."""
+    if not image_bytes:
+        msg = "Cannot detect MIME type of empty image bytes"
+        raise LlmClientError(msg)
+    if image_bytes.startswith(_JPEG_MAGIC):
+        return "image/jpeg"
+    if image_bytes.startswith(_PNG_MAGIC):
+        return "image/png"
+    if (
+        len(image_bytes) >= _WEBP_MIN_BYTES
+        and image_bytes[:4] == b"RIFF"
+        and image_bytes[8:12] == b"WEBP"
+    ):
+        return "image/webp"
+    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    msg = "Unsupported image bytes format for multimodal LLM input"
+    raise LlmClientError(msg)
+
+
+def make_user_message(text: str, *, image_bytes: bytes | None = None) -> ChatMessage:
+    """Builds a standard OpenAI `user` message, attaching `image_bytes` as data URI when given."""
+    if image_bytes is None:
+        return {"role": "user", "content": text}
+    mime = detect_image_mime(image_bytes)
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    parts: list[JsonValue] = [
+        {"type": "text", "text": text},
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{encoded}"},
+        },
+    ]
+    return {"role": "user", "content": parts}
 
 
 def make_tool_result_message(call_id: str, payload: dict[str, JsonValue]) -> ChatMessage:

@@ -1455,6 +1455,16 @@ async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id
 
     result = await service.generate_and_send_digest(6060)
     assert result.used_fallback is False
+    expected_image_part = {
+        "type": "image_url",
+        "image_url": {"url": "data:image/jpeg;base64,/9j/UEhPVE8="},
+    }
+    planner_messages = mock_llm.complete.await_args_list[0].args[0]
+    writer_messages = mock_llm.complete.await_args_list[-1].args[0]
+    assert isinstance(planner_messages[1]["content"], list)
+    assert expected_image_part in planner_messages[1]["content"]
+    assert isinstance(writer_messages[1]["content"], list)
+    assert expected_image_part in writer_messages[1]["content"]
     mock_screen.send_photo_notice.assert_awaited_once()
     photo_kwargs = mock_screen.send_photo_notice.await_args.kwargs
     assert photo_kwargs["chat_id"] == 6060
