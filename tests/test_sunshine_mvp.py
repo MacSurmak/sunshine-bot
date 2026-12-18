@@ -987,6 +987,7 @@ async def test_button_driven_note_add_flow(
         active_notes = await SunshineRepository(session).list_all_active_notes(limit=10)
         assert len(active_notes) == 1
         assert active_notes[0].summary == "Предзащита курсовой"
+        assert mock_responder.show_screen.call_args.kwargs.get("preserve_content") is True
 
 
 def test_keyboard_button_placement_for_weather_notes_and_roles(

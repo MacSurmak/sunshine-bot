@@ -278,6 +278,30 @@ def notes_kb(l10n: LexiconSchema, notes: list[ContextNote]) -> InlineKeyboardMar
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def note_saved_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
+    """Navigation keyboard shown below a preserved note-saved confirmation card."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=l10n.sunshine.btn_note_add,
+                    callback_data=SunshineCb(action="note_add").pack(),
+                ),
+                InlineKeyboardButton(
+                    text=l10n.sunshine.btn_notes,
+                    callback_data=SunshineCb(action="notes").pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=l10n.common.btn_back_main,
+                    callback_data=MenuCb(action="main").pack(),
+                )
+            ],
+        ]
+    )
+
+
 def place_cancel_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
     """Cancel button keyboard for the saved-place addition FSM."""
     return InlineKeyboardMarkup(

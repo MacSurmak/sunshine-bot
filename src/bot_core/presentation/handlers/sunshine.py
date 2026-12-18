@@ -67,6 +67,7 @@ from bot_core.presentation.keyboards.common_kb import back_to_main_kb
 from bot_core.presentation.keyboards.sunshine_kb import (
     COLLECTION_PAGE_SCOPE,
     collection_kb,
+    note_saved_kb,
     notes_kb,
     place_cancel_kb,
     places_manage_kb,
@@ -298,6 +299,7 @@ async def _run_admin_test_digest(
             responder.l10n.sunshine.test_digest_failed.format(error=html.escape(str(exc))),
             reply_markup=back_to_main_kb(responder.l10n),
             force_new=True,
+            preserve_content=True,
         )
         return
 
@@ -394,6 +396,7 @@ async def cb_weather_place(
     await responder.show_screen(
         _format_weather_card(responder.l10n, snap),
         reply_markup=weather_card_kb(responder.l10n),
+        preserve_content=True,
     )
 
 
@@ -796,8 +799,9 @@ async def cmd_note(
             summary=html.escape(note.summary),
             when=html.escape(_format_note_when(responder.l10n, note)),
         ),
-        reply_markup=back_to_main_kb(responder.l10n),
+        reply_markup=note_saved_kb(responder.l10n),
         force_new=True,
+        preserve_content=True,
     )
 
 
@@ -897,15 +901,14 @@ async def msg_note_add_input(
     )
     await session.commit()
     await state.clear()
-    banner = responder.l10n.sunshine.note_saved.format(
-        summary=html.escape(note.summary),
-        when=html.escape(_format_note_when(responder.l10n, note)),
-    )
-    await _render_notes_list(
-        session=session,
-        responder=responder,
+    await responder.show_screen(
+        responder.l10n.sunshine.note_saved.format(
+            summary=html.escape(note.summary),
+            when=html.escape(_format_note_when(responder.l10n, note)),
+        ),
+        reply_markup=note_saved_kb(responder.l10n),
         force_new=True,
-        banner=banner,
+        preserve_content=True,
     )
 
 
@@ -1027,4 +1030,5 @@ async def msg_free_text_city_weather(
         _format_weather_card(responder.l10n, snap),
         reply_markup=weather_card_kb(responder.l10n),
         force_new=True,
+        preserve_content=True,
     )
