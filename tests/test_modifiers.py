@@ -45,7 +45,8 @@ from bot_core.infrastructure.clients.geo import (
     classify_climate_zone,
     load_world_city_catalog,
 )
-from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient
+from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient, ImmichClientError
+from bot_core.infrastructure.clients.llm import LlmClientError, detect_image_mime, make_user_message
 from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalyClient,
     ClimateAnomalySnapshot,
@@ -411,40 +412,78 @@ async def test_modifier_orchestrator_enriches_world_city_with_searxng_and_histor
 
 
 @pytest.mark.asyncio
-async def test_immich_client_filters_images_parses_exif_and_downloads_preview() -> None:
-    """Filters out VIDEO assets, parses EXIF GPS/date, and downloads JPEG preview."""
+async def test_immich_client_paginates_filters_deduplicates_and_downloads_preview() -> None:
+    """Paginates POST /api/search/metadata, skips VIDEO/dupes, filters Null Island, downloads preview."""
     seen_headers: list[str] = []
+    seen_pages: list[int] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_headers.append(request.headers.get("x-api-key", ""))
-        if request.url.path == "/api/albums/alb-1":
-            return httpx.Response(
-                200,
-                json={
-                    "id": "alb-1",
-                    "assets": [
-                        {"id": "vid-1", "type": "VIDEO"},
-                        {
-                            "id": "img-bad-gps",
-                            "type": "IMAGE",
-                            "exifInfo": {"latitude": 0.0, "longitude": 0.0},
-                        },
-                        {
-                            "id": "img-1",
-                            "type": "IMAGE",
-                            "localDateTime": "2024-07-14T15:30:00Z",
-                            "exifInfo": {
-                                "dateTimeOriginal": "2024-07-14T15:30:00+03:00",
-                                "latitude": 55.7298,
-                                "longitude": 37.6019,
-                                "city": "Москва",
-                                "country": "Россия",
-                                "description": "Прогулка по набережной",
-                            },
-                        },
-                    ],
-                },
-            )
+        if request.url.path == "/api/search/metadata":
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload["albumIds"] == ["alb-1"]
+            assert payload["type"] == "IMAGE"
+            assert payload["withExif"] is True
+            page = int(payload["page"])
+            seen_pages.append(page)
+            if page == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "assets": {
+                            "nextPage": "2",
+                            "items": [
+                                {"id": "vid-1", "type": "VIDEO"},
+                                {
+                                    "id": "img-bad-gps",
+                                    "type": "IMAGE",
+                                    "exifInfo": {"latitude": 0.0, "longitude": 0.0},
+                                },
+                                {
+                                    "id": "img-1",
+                                    "type": "IMAGE",
+                                    "localDateTime": "2024-07-14T15:30:00Z",
+                                    "exifInfo": {
+                                        "dateTimeOriginal": "2024-07-14T15:30:00+03:00",
+                                        "latitude": 55.7298,
+                                        "longitude": 37.6019,
+                                        "city": "Москва",
+                                        "country": "Россия",
+                                        "description": "Прогулка по набережной",
+                                    },
+                                },
+                            ],
+                        }
+                    },
+                )
+            if page == 2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "assets": {
+                            "nextPage": None,
+                            "items": [
+                                {
+                                    "id": "img-1",
+                                    "type": "IMAGE",
+                                    "exifInfo": {"city": "Duplicate"},
+                                },
+                                {
+                                    "id": "img-2",
+                                    "type": "IMAGE",
+                                    "exifInfo": {
+                                        "dateTimeOriginal": "2023-05-09T12:00:00+03:00",
+                                        "latitude": 59.9343,
+                                        "longitude": 30.3351,
+                                        "city": "Санкт-Петербург",
+                                        "country": "Россия",
+                                        "description": "",
+                                    },
+                                },
+                            ],
+                        }
+                    },
+                )
         if request.url.path == "/api/assets/img-1/thumbnail":
             assert request.url.params.get("size") == "preview"
             return httpx.Response(200, content=b"\xff\xd8\xffFAKEJPEG")
@@ -458,64 +497,102 @@ async def test_immich_client_filters_images_parses_exif_and_downloads_preview() 
             api_key=SecretStr("secret-immich-key"),
         )
         images = await client.list_album_images("alb-1")
-        assert len(images) == 2
-        assert images[0].asset_id == "img-bad-gps"
+        assert seen_pages == [1, 2]
+        assert [img.asset_id for img in images] == ["img-bad-gps", "img-1", "img-2"]
         assert images[0].lat is None
         assert images[0].lon is None
-        assert images[1].asset_id == "img-1"
         assert images[1].shot_date == date(2024, 7, 14)
         assert images[1].lat == 55.7298
         assert images[1].lon == 37.6019
         assert images[1].exif_city == "Москва"
         assert images[1].description == "Прогулка по набережной"
+        assert images[2].exif_city == "Санкт-Петербург"
 
         preview = await client.download_preview("img-1")
         assert preview.startswith(b"\xff\xd8\xff")
-        assert seen_headers == ["secret-immich-key", "secret-immich-key"]
+        assert seen_headers == ["secret-immich-key", "secret-immich-key", "secret-immich-key"]
 
 
 @pytest.mark.asyncio
-async def test_immich_client_falls_back_to_search_metadata_on_v3() -> None:
-    """Falls back to POST /api/search/metadata when album metadata omits `assets`."""
+async def test_immich_client_guards_next_page_cycle_and_fails_fast_on_bad_schema() -> None:
+    """Stops cleanly on looping nextPage tokens and raises ImmichClientError on invalid schema."""
+    call_counter: list[int] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/albums/alb-v3":
-            return httpx.Response(200, json={"id": "alb-v3", "assetCount": 1})
-        if request.url.path == "/api/search/metadata":
-            return httpx.Response(
-                200,
-                json={
-                    "assets": {
-                        "items": [
-                            {
-                                "id": "img-v3-1",
-                                "type": "IMAGE",
-                                "exifInfo": {
-                                    "dateTimeOriginal": "2026-12-14T20:57:56+00:00",
-                                    "latitude": 55.7018,
-                                    "longitude": 37.5327,
-                                    "city": "Moscow",
-                                    "country": "Russia",
-                                    "description": "",
-                                },
-                            }
-                        ]
-                    }
-                },
-            )
-        return httpx.Response(404)
+    def looping_handler(request: httpx.Request) -> httpx.Response:
+        call_counter.append(1)
+        assert request.url.path == "/api/search/metadata"
+        return httpx.Response(
+            200,
+            json={
+                "assets": {
+                    "nextPage": "1",
+                    "items": [{"id": "img-loop", "type": "IMAGE", "exifInfo": {}}],
+                }
+            },
+        )
 
-    transport = httpx.MockTransport(handler)
-    async with httpx.AsyncClient(transport=transport) as http_client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(looping_handler)) as http_client:
         client = ImmichClient(
             http_client=http_client,
             base_url="http://192.168.40.192:2283",
             api_key=SecretStr("secret-immich-key"),
         )
-        images = await client.list_album_images("alb-v3")
-        assert len(images) == 1
-        assert images[0].asset_id == "img-v3-1"
-        assert images[0].exif_city == "Moscow"
+        images = await client.list_album_images("alb-loop")
+        assert len(call_counter) == 1
+        assert [img.asset_id for img in images] == ["img-loop"]
+
+    def bad_schema_handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        return httpx.Response(200, json={"unexpected": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_schema_handler)) as http_client:
+        client = ImmichClient(
+            http_client=http_client,
+            base_url="http://192.168.40.192:2283",
+            api_key=SecretStr("secret-immich-key"),
+        )
+        with pytest.raises(ImmichClientError, match="missing 'assets' object"):
+            await client.list_album_images("alb-bad")
+
+    def bad_next_page_handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        return httpx.Response(
+            200,
+            json={"assets": {"nextPage": "not-a-number", "items": []}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_next_page_handler)) as http_client:
+        client = ImmichClient(
+            http_client=http_client,
+            base_url="http://192.168.40.192:2283",
+            api_key=SecretStr("secret-immich-key"),
+        )
+        with pytest.raises(ImmichClientError, match=r"non-numeric 'assets\.nextPage'"):
+            await client.list_album_images("alb-bad-page")
+
+
+def test_make_user_message_encodes_multimodal_images_and_rejects_invalid_bytes() -> None:
+    """Encodes JPEG/PNG/WebP into OpenAI image_url data URIs and fails fast on unknown bytes."""
+    plain = make_user_message("hello")
+    assert plain == {"role": "user", "content": "hello"}
+
+    jpeg_msg = make_user_message("look", image_bytes=b"\xff\xd8\xffPHOTO")
+    assert jpeg_msg["role"] == "user"
+    content = jpeg_msg["content"]
+    assert isinstance(content, list)
+    assert content[0] == {"type": "text", "text": "look"}
+    assert content[1] == {
+        "type": "image_url",
+        "image_url": {"url": "data:image/jpeg;base64,/9j/UEhPVE8="},
+    }
+
+    assert detect_image_mime(b"\x89PNG\r\n\x1a\nDATA") == "image/png"
+    assert detect_image_mime(b"RIFF1234WEBPDATA") == "image/webp"
+
+    with pytest.raises(LlmClientError, match="empty"):
+        make_user_message("bad", image_bytes=b"")
+    with pytest.raises(LlmClientError, match="Unsupported image"):
+        make_user_message("bad", image_bytes=b"<html>not an image</html>")
 
 
 @pytest.mark.asyncio

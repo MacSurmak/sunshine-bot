@@ -514,7 +514,7 @@ class ModifierOrchestrator:
         place_label = _format_immich_place(levels=levels, asset=chosen)
         self._recent_immich_ids.append(chosen.asset_id)
 
-        facts: list[str] = ["К этому дайджесту прикреплено общее фото из альбома Immich"]
+        facts: list[str] = ["К этому дайджесту прикреплено общее фото из альбома Immich (изображение передано тебе напрямую — опирайся на то, что реально видно в кадре)"]
         caption_parts: list[str] = []
         if chosen.shot_date is not None:
             facts.append(f"дата съёмки: {format_russian_date(chosen.shot_date)}")
