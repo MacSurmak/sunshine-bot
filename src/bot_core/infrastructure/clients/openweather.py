@@ -21,6 +21,7 @@ Extension Point:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from types import MappingProxyType
@@ -34,6 +35,9 @@ from bot_core.domain.exceptions import BotCoreError
 
 _OWM_CURRENT_URL: Final[str] = "https://api.openweathermap.org/data/2.5/weather"
 _OWM_AIR_POLLUTION_URL: Final[str] = "https://api.openweathermap.org/data/2.5/air_pollution"
+_OWM_GEO_DIRECT_URL: Final[str] = "https://api.openweathermap.org/geo/1.0/direct"
+_GEO_DEDUP_DEG: Final[float] = 0.25
+_MAX_DISAMBIGUATION_OPTIONS: Final[int] = 5
 _WIND_CALM_MAX: Final[int] = 5
 _WIND_BREEZY_MAX: Final[int] = 10
 _WIND_STRONG_MAX: Final[int] = 20
@@ -49,6 +53,80 @@ _AQI_LABELS_RU: Final[MappingProxyType[int, str]] = MappingProxyType(
         5: "очень плохой (AQI 5/5)",
     }
 )
+
+
+
+@dataclass(frozen=True, slots=True)
+class GeoCandidate:
+    """Deduplicated geocoding candidate returned by OpenWeatherMap Direct Geocoding API."""
+
+    name: str
+    state: str
+    country: str
+    lat: float
+    lon: float
+
+    def display_label(self) -> str:
+        """Formats a concise human-readable button label with region and country code."""
+        if self.state and self.state.casefold() != self.name.casefold():
+            return f"{self.name} — {self.state} ({self.country})"
+        if self.country:
+            return f"{self.name} ({self.country})"
+        return self.name
+
+
+def resolve_city_candidates(
+    query: str,
+    candidates: list[GeoCandidate],
+    *,
+    preferred_country: str = "RU",
+) -> tuple[GeoCandidate | None, list[GeoCandidate]]:
+    """Decides whether a geocoding result is unambiguous or needs user disambiguation."""
+    if not candidates:
+        return None, []
+    if len(candidates) == 1 or "," in query:
+        return candidates[0], []
+    if preferred_country:
+        in_preferred = [c for c in candidates if c.country == preferred_country]
+        if len(in_preferred) == 1:
+            return in_preferred[0], []
+        if len(in_preferred) > 1:
+            return None, in_preferred[:_MAX_DISAMBIGUATION_OPTIONS]
+    return None, candidates[:_MAX_DISAMBIGUATION_OPTIONS]
+
+
+def _parse_geo_candidates(raw_items: list[dict[str, str | float | dict[str, str]]], *, lang: str) -> list[GeoCandidate]:
+    results: list[GeoCandidate] = []
+    for item in raw_items:
+        raw_lat = item.get("lat")
+        raw_lon = item.get("lon")
+        raw_name = item.get("name")
+        if not isinstance(raw_lat, (int, float)) or not isinstance(raw_lon, (int, float)):
+            continue
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        local_names = item.get("local_names")
+        localized = (
+            local_names.get(lang)
+            if isinstance(local_names, dict) and isinstance(local_names.get(lang), str)
+            else None
+        )
+        name = localized.strip() if isinstance(localized, str) and localized.strip() else raw_name.strip()
+        raw_state = item.get("state")
+        state = raw_state.strip() if isinstance(raw_state, str) else ""
+        raw_country = item.get("country")
+        country = raw_country.strip().upper() if isinstance(raw_country, str) else ""
+        lat = float(raw_lat)
+        lon = float(raw_lon)
+        is_dup = any(
+            existing.country == country
+            and abs(existing.lat - lat) < _GEO_DEDUP_DEG
+            and abs(existing.lon - lon) < _GEO_DEDUP_DEG
+            for existing in results
+        )
+        if not is_dup:
+            results.append(GeoCandidate(name=name, state=state, country=country, lat=lat, lon=lon))
+    return results
 
 
 class WeatherClientError(BotCoreError):
@@ -208,6 +286,43 @@ class OpenWeatherClient:
             "appid": self._api_key.get_secret_value(),
         }
         return await self._fetch(params=params, label_override=label, fallback_coords=None)
+
+    async def geocode_city(
+        self,
+        city_query: str,
+        *,
+        lang: str = "ru",
+        limit: int = 5,
+    ) -> list[GeoCandidate]:
+        """Resolves a city query into deduplicated geographic candidates (fail-safe empty list)."""
+        cleaned = city_query.strip()
+        if not cleaned:
+            return []
+        params: dict[str, str | int] = {
+            "q": cleaned,
+            "limit": limit,
+            "appid": self._api_key.get_secret_value(),
+        }
+        try:
+            response = await self._http.get(
+                _OWM_GEO_DIRECT_URL,
+                params=params,
+                timeout=self._timeout_sec,
+            )
+        except httpx.HTTPError as exc:
+            logger.debug("OpenWeatherMap direct geocoding skipped for '{}': {}", cleaned, exc)
+            return []
+
+        if response.status_code != HTTPStatus.OK:
+            return []
+        try:
+            data = response.json()
+        except ValueError:
+            return []
+        if not isinstance(data, list):
+            return []
+        dict_items = [item for item in data if isinstance(item, dict)]
+        return _parse_geo_candidates(dict_items, lang=lang)
 
     async def get_air_quality(self, *, lat: float, lon: float) -> str | None:
         """Fetches free OpenWeatherMap Air Pollution AQI label in Russian (fail-safe None)."""

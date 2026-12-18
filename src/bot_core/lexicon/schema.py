@@ -143,6 +143,7 @@ class SunshineLexicon(_LexiconSection):
     weather_wind_storm: str = Field(min_length=1)
     weather_not_found: str = Field(min_length=1)
     weather_error: str = Field(min_length=1)
+    weather_pick_city: str = Field(min_length=1)
 
     places_title: str = Field(min_length=1)
     places_add_prompt: str = Field(min_length=1)
@@ -151,7 +152,10 @@ class SunshineLexicon(_LexiconSection):
     place_deleted: str = Field(min_length=1)
     place_delete_last_denied: str = Field(min_length=1)
     place_not_found: str = Field(min_length=1)
-    place_invalid_coords: str = Field(min_length=1)
+    places_need_location: str = Field(min_length=1)
+    places_choose_level: str = Field(min_length=1)
+    places_alias_prompt: str = Field(min_length=1)
+    btn_place_confirm: str = Field(min_length=1)
 
     reaction_saved_heart: str = Field(min_length=1)
     reaction_saved_laugh: str = Field(min_length=1)

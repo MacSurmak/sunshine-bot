@@ -59,3 +59,16 @@ class DigestReactCb(CallbackData, prefix="dr"):
 
     digest_id: int
     reaction: str
+
+
+class PlaceLevelCb(CallbackData, prefix="pl"):
+    """Selects a reverse-geocoded geographic scale level (spot, district, city)."""
+
+    idx: int
+
+
+class WeatherPickCb(CallbackData, prefix="wp"):
+    """Disambiguates a free-text city weather query by exact rounded coordinates."""
+
+    lat: str
+    lon: str

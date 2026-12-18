@@ -36,9 +36,11 @@ class AdminUserSearchState(StatesGroup):
 
 
 class PlaceAddState(StatesGroup):
-    """Single-step FSM for adding a saved place (Telegram location, city, or `Name | lat, lon`)."""
+    """Unified pin-first FSM for adding a saved place (location -> scale level -> alias)."""
 
-    waiting_input = State()
+    waiting_location = State()
+    choosing_level = State()
+    waiting_alias = State()
 
 
 class NoteAddState(StatesGroup):

@@ -64,6 +64,7 @@ from bot_core.infrastructure.clients.modifiers import (
     EarthNewsClient,
     WikiSummaryClient,
 )
+from bot_core.infrastructure.clients.nominatim import ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.clients.searxng import SearxngClient
 from bot_core.infrastructure.crypto.fernet import FernetVault
@@ -97,6 +98,7 @@ class _SunshineBundle:
     """Bundled sunshine-bot domain clients and application services."""
 
     openweather_client: OpenWeatherClient
+    reverse_geocoder_client: ReverseGeocoderClient
     digest_service: DigestService
     note_service: NoteService
 
@@ -283,6 +285,7 @@ def _build_sunshine_bundle(
     )
     return _SunshineBundle(
         openweather_client=openweather_client,
+        reverse_geocoder_client=ReverseGeocoderClient(http_client=http_client),
         digest_service=digest_service,
         note_service=NoteService(
             llm_client=llm_client,
@@ -314,6 +317,7 @@ def _build_dispatcher(
     dp["http_client"] = http_client
     dp["vault"] = vault
     dp["openweather_client"] = sunshine.openweather_client
+    dp["reverse_geocoder_client"] = sunshine.reverse_geocoder_client
     dp["digest_service"] = sunshine.digest_service
     dp["note_service"] = sunshine.note_service
 
