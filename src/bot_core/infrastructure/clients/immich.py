@@ -4,22 +4,27 @@ Responsibility:
     Queries a configured Immich shared album via paginated
     `POST /api/search/metadata` (Immich 2.x/3.x canonical endpoint),
     filters out non-image assets, extracts EXIF capture date, GPS coordinates,
-    city/country, and description, and downloads Telegram-ready JPEG previews
-    (`thumbnail?size=preview`).
+    city/country, and description, and downloads original assets
+    (`GET /api/assets/{id}/original`) transcoded into Telegram- and
+    Vision-LLM-ready RGB JPEG bytes (supporting JPEG XL, HEIC/HEIF, AVIF,
+    WebP, PNG, JPEG, TIFF, and BMP natively).
 
 Invariants:
     - Zero synchronous HTTP calls; strictly reuses the injected `httpx.AsyncClient`.
+    - Image transcoding runs off the event loop via `asyncio.to_thread`.
     - API key is transmitted strictly via the `x-api-key` header and never logged.
     - Pagination enforces both a `seen_pages` cycle guard and a bounded page cap
       (`_MAX_SEARCH_PAGES`) so malformed or looping `nextPage` tokens never hang.
     - Fail-fast on any HTTP error, invalid JSON, malformed `nextPage` token,
-      or malformed response schema.
-    - Downloads enforce Telegram's 10 MB photo cap so oversized payloads never
-      reach `sendPhoto`.
+      unreadable image payload, or malformed response schema.
+    - Transcoded JPEGs enforce EXIF orientation, 2048px max edge, and Telegram's
+      10 MB photo cap so oversized or unsupported payloads never reach Telegram
+      or the multimodal LLM.
 
 Dependencies:
-    dataclasses, datetime, http, math, typing, urllib.parse, httpx, loguru,
-    pydantic, bot_core.domain.exceptions.
+    asyncio, dataclasses, datetime, http, io, math, typing, urllib.parse,
+    httpx, loguru, PIL, pillow_heif, pillow_jxl, pydantic,
+    bot_core.domain.exceptions.
 
 Extension Point:
     Add smart-search or multi-album helpers here if multiple albums are added.
@@ -27,6 +32,8 @@ Extension Point:
 
 from __future__ import annotations
 
+import asyncio
+import io
 import math
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -36,14 +43,23 @@ from urllib.parse import quote
 
 import httpx
 from loguru import logger
+from PIL import Image, ImageOps, UnidentifiedImageError
+from pillow_heif import register_heif_opener
+from pillow_jxl import JpegXLImagePlugin
 from pydantic import SecretStr
 
 from bot_core.domain.exceptions import BotCoreError
 
+register_heif_opener()
+
 type _JsonScalar = str | int | float | bool | None
 type _JsonValue = _JsonScalar | list[_JsonValue] | dict[str, _JsonValue]
 
+_REGISTERED_JXL_PLUGIN: Final[str] = JpegXLImagePlugin.__name__
+_MAX_ORIGINAL_DOWNLOAD_BYTES: Final[int] = 50 * 1024 * 1024
 _MAX_TELEGRAM_PHOTO_BYTES: Final[int] = 10 * 1024 * 1024
+_MAX_JPEG_EDGE_PX: Final[int] = 2048
+_JPEG_QUALITY: Final[int] = 88
 _IMAGE_ASSET_TYPE: Final[str] = "IMAGE"
 _SEARCH_PAGE_SIZE: Final[int] = 1000
 _MAX_SEARCH_PAGES: Final[int] = 20
@@ -171,8 +187,31 @@ def _parse_asset(raw: _JsonValue) -> ImmichAsset | None:
     )
 
 
+def transcode_to_jpeg(raw_bytes: bytes) -> bytes:
+    """Decodes JXL/HEIC/AVIF/WebP/PNG/JPEG bytes into an EXIF-oriented <=2048px RGB JPEG."""
+    if not raw_bytes:
+        msg = "Cannot transcode empty image bytes to JPEG"
+        raise ImmichClientError(msg)
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            oriented = ImageOps.exif_transpose(opened)
+            oriented.thumbnail((_MAX_JPEG_EDGE_PX, _MAX_JPEG_EDGE_PX), Image.Resampling.LANCZOS)
+            rgb = oriented.convert("RGB")
+            output = io.BytesIO()
+            rgb.save(output, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        msg = f"Failed to decode Immich image (plugin={_REGISTERED_JXL_PLUGIN}): {exc}"
+        raise ImmichClientError(msg) from exc
+
+    jpeg_bytes = output.getvalue()
+    if len(jpeg_bytes) > _MAX_TELEGRAM_PHOTO_BYTES:
+        msg = "Transcoded Immich JPEG exceeds 10 MB Telegram photo limit"
+        raise ImmichClientError(msg)
+    return jpeg_bytes
+
+
 class ImmichClient:
-    """Fail-fast async client for Immich shared album inspection and preview download."""
+    """Fail-fast async client for Immich shared album inspection and original photo download."""
 
     def __init__(
         self,
@@ -180,7 +219,7 @@ class ImmichClient:
         http_client: httpx.AsyncClient,
         base_url: str,
         api_key: SecretStr,
-        timeout_sec: float = 15.0,
+        timeout_sec: float = 30.0,
     ) -> None:
         self._http = http_client
         self._base_url = base_url.rstrip("/")
@@ -281,30 +320,29 @@ class ImmichClient:
 
         return tuple(assets)
 
-    async def download_preview(self, asset_id: str) -> bytes:
-        """Downloads a Telegram-compatible JPEG preview for `asset_id`."""
-        url = f"{self._base_url}/api/assets/{quote(asset_id, safe='')}/thumbnail"
+    async def download_photo(self, asset_id: str) -> bytes:
+        """Downloads the original Immich asset and transcodes it to a Telegram/LLM-ready JPEG."""
+        url = f"{self._base_url}/api/assets/{quote(asset_id, safe='')}/original"
         headers = {"x-api-key": self._api_key.get_secret_value()}
         try:
             response = await self._http.get(
                 url,
-                params={"size": "preview"},
                 headers=headers,
                 timeout=self._timeout,
             )
         except httpx.HTTPError as exc:
-            msg = f"Immich preview download failed: {exc}"
+            msg = f"Immich original photo download failed: {exc}"
             raise ImmichClientError(msg) from exc
 
         if response.status_code != HTTPStatus.OK:
-            msg = f"Immich preview download returned HTTP {response.status_code}"
+            msg = f"Immich original photo download returned HTTP {response.status_code}"
             raise ImmichClientError(msg)
 
         data = response.content
         if not data:
-            msg = f"Immich preview for asset '{asset_id}' is empty"
+            msg = f"Immich original photo for asset '{asset_id}' is empty"
             raise ImmichClientError(msg)
-        if len(data) > _MAX_TELEGRAM_PHOTO_BYTES:
-            msg = f"Immich preview for asset '{asset_id}' exceeds 10 MB Telegram photo limit"
+        if len(data) > _MAX_ORIGINAL_DOWNLOAD_BYTES:
+            msg = f"Immich original photo for asset '{asset_id}' exceeds 50 MB download limit"
             raise ImmichClientError(msg)
-        return data
+        return await asyncio.to_thread(transcode_to_jpeg, data)
