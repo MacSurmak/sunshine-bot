@@ -28,6 +28,7 @@ import secrets
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+from enum import StrEnum
 from http import HTTPStatus
 from pathlib import Path
 from typing import Final
@@ -43,6 +44,10 @@ _KP_MIN_ROWS: Final[int] = 2
 _KP_STORM_THRESHOLD: Final[float] = 5.0
 _KP_UNSETTLED_THRESHOLD: Final[float] = 4.0
 _TSV_MIN_COLS: Final[int] = 7
+_HIGHLAND_ELEVATION_M: Final[int] = 1800
+_ARCTIC_LAT_DEG: Final[float] = 60.0
+_NORTH_TEMPERATE_LAT_DEG: Final[float] = 35.0
+_TROPICAL_LAT_DEG: Final[float] = 20.0
 
 
 @dataclass(frozen=True)
@@ -58,13 +63,52 @@ class WorldCity:
     elevation_m: int | None
 
 
+class ClimateZone(StrEnum):
+    """Broad geographic/climatic stratification buckets for balanced world-city draws."""
+
+    HIGHLAND = "highland"
+    ARCTIC_SUBARCTIC = "arctic_subarctic"
+    NORTH_TEMPERATE = "north_temperate"
+    SUBTROPICAL = "subtropical"
+    TROPICAL = "tropical"
+    SOUTHERN = "southern"
+
+
+def classify_climate_zone(city: WorldCity) -> ClimateZone:
+    """Assigns a settlement to one of 6 balanced geographic/climatic buckets."""
+    if city.elevation_m is not None and city.elevation_m >= _HIGHLAND_ELEVATION_M:
+        return ClimateZone.HIGHLAND
+    if abs(city.lat) >= _ARCTIC_LAT_DEG:
+        return ClimateZone.ARCTIC_SUBARCTIC
+    if city.lat >= _NORTH_TEMPERATE_LAT_DEG:
+        return ClimateZone.NORTH_TEMPERATE
+    if city.lat >= _TROPICAL_LAT_DEG:
+        return ClimateZone.SUBTROPICAL
+    if city.lat <= -_TROPICAL_LAT_DEG:
+        return ClimateZone.SOUTHERN
+    return ClimateZone.TROPICAL
+
+
 class WorldCityCatalog:
-    """In-memory GeoNames settlement catalog with country-stratified random selection."""
+    """In-memory GeoNames settlement catalog with 6-zone climate & country stratification."""
 
     def __init__(self, by_country: dict[str, tuple[WorldCity, ...]]) -> None:
         self._by_country: dict[str, tuple[WorldCity, ...]] = by_country
         self._countries: tuple[str, ...] = tuple(sorted(by_country.keys()))
         self._total_cities: int = sum(len(items) for items in by_country.values())
+
+        zone_buckets: dict[ClimateZone, dict[str, list[WorldCity]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for country_code, cities in by_country.items():
+            for city in cities:
+                zone_buckets[classify_climate_zone(city)][country_code].append(city)
+
+        self._by_zone: dict[ClimateZone, dict[str, tuple[WorldCity, ...]]] = {
+            zone: {cc: tuple(items) for cc, items in cc_map.items()}
+            for zone, cc_map in zone_buckets.items()
+        }
+        self._zones: tuple[ClimateZone, ...] = tuple(sorted(self._by_zone.keys()))
 
     @property
     def total_cities(self) -> int:
@@ -76,13 +120,30 @@ class WorldCityCatalog:
         """Number of unique ISO-3166 country/territory codes."""
         return len(self._countries)
 
-    def pick_random_city(self) -> WorldCity:
-        """Selects a random country first, then a random settlement inside it."""
-        if not self._countries:
+    @property
+    def zone_count(self) -> int:
+        """Number of populated geographic/climatic buckets."""
+        return len(self._zones)
+
+    def pick_random_city(
+        self,
+        *,
+        exclude_zones: frozenset[ClimateZone] = frozenset(),
+        exclude_countries: frozenset[str] = frozenset(),
+    ) -> WorldCity:
+        """Selects a balanced climate zone, then a country, then a settlement inside it."""
+        if not self._zones:
             msg = "WorldCityCatalog is empty"
             raise ValueError(msg)
-        country_code = secrets.choice(self._countries)
-        return secrets.choice(self._by_country[country_code])
+
+        eligible_zones = tuple(z for z in self._zones if z not in exclude_zones)
+        chosen_zone = secrets.choice(eligible_zones if eligible_zones else self._zones)
+
+        zone_countries = self._by_zone[chosen_zone]
+        all_zone_cc = tuple(zone_countries.keys())
+        eligible_cc = tuple(cc for cc in all_zone_cc if cc not in exclude_countries)
+        chosen_cc = secrets.choice(eligible_cc if eligible_cc else all_zone_cc)
+        return secrets.choice(zone_countries[chosen_cc])
 
 
 def _parse_optional_int(raw: str) -> int | None:

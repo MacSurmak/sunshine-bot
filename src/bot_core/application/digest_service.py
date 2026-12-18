@@ -41,6 +41,7 @@ import html
 import json
 import re
 import secrets
+from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
@@ -61,8 +62,10 @@ from bot_core.domain.sunshine import (
     SavedPlace,
 )
 from bot_core.infrastructure.clients.geo import (
+    ClimateZone,
     GeoTelemetryClient,
     WorldCityCatalog,
+    classify_climate_zone,
     compute_daylight_delta_minutes,
     describe_kp_index,
 )
@@ -114,6 +117,9 @@ _SAMPLER_HISTORY_DAYS: Final[int] = 180
 _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _SECONDS_PER_DAY: Final[float] = 86400.0
 _KP_MENTION_THRESHOLD: Final[float] = 4.0
+_NOTABLE_ELEVATION_M: Final[int] = 1500
+_RECENT_ZONES_WINDOW: Final[int] = 2
+_RECENT_COUNTRIES_WINDOW: Final[int] = 5
 _RAG_CITATION_RE: Final[re.Pattern[str]] = re.compile(r"\s*\[\d+\]")
 _CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*```(?:html)?\s*\n(.*?)\s*```\s*$",
@@ -625,6 +631,8 @@ class DigestService:
         self._geo = geo_client
         self._world_cities = world_cities
         self._searxng = searxng_client
+        self._recent_world_zones: deque[ClimateZone] = deque(maxlen=_RECENT_ZONES_WINDOW)
+        self._recent_world_countries: deque[str] = deque(maxlen=_RECENT_COUNTRIES_WINDOW)
 
     async def _fetch_place_weather(self, place: SavedPlace) -> WeatherSnapshot:
         """Fetches weather for a DB-backed `SavedPlace` by coordinates or city query."""
@@ -703,7 +711,13 @@ class DigestService:
                 )
             }, None
 
-        city = self._world_cities.pick_random_city()
+        city = self._world_cities.pick_random_city(
+            exclude_zones=frozenset(self._recent_world_zones),
+            exclude_countries=frozenset(self._recent_world_countries),
+        )
+        zone = classify_climate_zone(city)
+        self._recent_world_zones.append(zone)
+        self._recent_world_countries.append(city.country_code)
         try:
             snap = await self._weather.get_by_coords(
                 lat=city.lat,
@@ -718,6 +732,7 @@ class DigestService:
         payload: dict[str, JsonValue] = {
             "name": city.name,
             "country_code": city.country_code,
+            "climate_zone": zone.value,
             "lat": round(city.lat, 2),
             "lon": round(city.lon, 2),
             "population": city.population,
@@ -726,7 +741,8 @@ class DigestService:
         elev_part = ""
         if city.elevation_m is not None:
             payload["elevation_m"] = city.elevation_m
-            elev_part = f", высота {city.elevation_m} м"
+            if city.elevation_m >= _NOTABLE_ELEVATION_M or city.elevation_m < 0:
+                elev_part = f", высота {city.elevation_m} м"
         fact_line = (
             f"{city.name} ({city.country_code}, {round(city.lat, 2)}°, {round(city.lon, 2)}°, "
             f"население {city.population}{elev_part}): {weather_line}"

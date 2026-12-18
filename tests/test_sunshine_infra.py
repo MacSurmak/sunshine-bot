@@ -24,6 +24,12 @@ from pydantic import SecretStr
 
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import DigestReaction, DigestType
+from bot_core.infrastructure.clients.geo import (
+    ClimateZone,
+    WorldCity,
+    WorldCityCatalog,
+    classify_climate_zone,
+)
 from bot_core.infrastructure.clients.llm import JsonValue, OpenWebUiClient, make_tool_result_message
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
@@ -287,3 +293,48 @@ async def test_searxng_client_parses_snippets_and_raises_on_http_error() -> None
 
         with pytest.raises(SearxngClientError):
             await client.search("fail")
+
+
+def test_world_city_catalog_stratifies_climate_zones_and_excludes_recent() -> None:
+    """WorldCityCatalog classifies all 6 zones and respects zone/country anti-repeat filters."""
+    la_paz = WorldCity(1, "La Paz", "BO", -16.5, -68.15, 812799, 3640)
+    tromso = WorldCity(2, "Tromso", "NO", 69.65, 18.96, 77000, 12)
+    kyoto = WorldCity(3, "Kyoto", "JP", 35.01, 135.77, 1465000, 50)
+    cairo = WorldCity(4, "Cairo", "EG", 30.04, 31.24, 9500000, 23)
+    zwedru = WorldCity(5, "Zwedru", "LR", 6.07, -8.13, 25678, 221)
+    ushuaia = WorldCity(6, "Ushuaia", "AR", -54.8, -68.3, 58000, 20)
+
+    assert classify_climate_zone(la_paz) == ClimateZone.HIGHLAND
+    assert classify_climate_zone(tromso) == ClimateZone.ARCTIC_SUBARCTIC
+    assert classify_climate_zone(kyoto) == ClimateZone.NORTH_TEMPERATE
+    assert classify_climate_zone(cairo) == ClimateZone.SUBTROPICAL
+    assert classify_climate_zone(zwedru) == ClimateZone.TROPICAL
+    assert classify_climate_zone(ushuaia) == ClimateZone.SOUTHERN
+
+    catalog = WorldCityCatalog(
+        {
+            "BO": (la_paz,),
+            "NO": (tromso,),
+            "JP": (kyoto,),
+            "EG": (cairo,),
+            "LR": (zwedru,),
+            "AR": (ushuaia,),
+        }
+    )
+    expected_zones = 6
+    assert catalog.zone_count == expected_zones
+
+    excluded = frozenset(
+        {
+            ClimateZone.HIGHLAND,
+            ClimateZone.NORTH_TEMPERATE,
+            ClimateZone.SUBTROPICAL,
+            ClimateZone.TROPICAL,
+            ClimateZone.SOUTHERN,
+        }
+    )
+    picked = catalog.pick_random_city(exclude_zones=excluded)
+    assert picked.name == "Tromso"
+
+    fallback_pick = catalog.pick_random_city(exclude_zones=frozenset(ClimateZone))
+    assert fallback_pick.country_code in {"BO", "NO", "JP", "EG", "LR", "AR"}
