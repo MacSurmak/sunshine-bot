@@ -23,6 +23,7 @@ Extension Point:
 from __future__ import annotations
 
 import gzip
+import io
 import json
 from datetime import date
 from pathlib import Path
@@ -30,6 +31,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from PIL import Image
 from pydantic import SecretStr
 
 from bot_core.application.modifier_orchestrator import (
@@ -60,7 +62,6 @@ from bot_core.infrastructure.clients.modifiers import (
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
-from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 
 
 def test_climate_zone_v2_separates_polar_cold_from_nordic_and_injects_antarctica(
@@ -342,8 +343,8 @@ async def test_on_this_day_client_samples_verified_events_and_caches() -> None:
 
 
 @pytest.mark.asyncio
-async def test_modifier_orchestrator_enriches_world_city_with_searxng_and_history() -> None:
-    """Enriches world_city with SearXNG cultural/geographic facts and runs THIS_DAY_IN_HISTORY."""
+async def test_modifier_orchestrator_enriches_world_city_with_wiki_and_history() -> None:
+    """Enriches world_city with exact Wikipedia summary and runs THIS_DAY_IN_HISTORY."""
     catalog = WorldCityCatalog(
         {"NO": (WorldCity(1, "Tromso", "NO", 69.65, 18.96, 77000, 10),)}
     )
@@ -368,16 +369,6 @@ async def test_modifier_orchestrator_enriches_world_city_with_searxng_and_histor
     )
     mock_wiki = MagicMock(spec=WikiSummaryClient)
     mock_wiki.get_summary = AsyncMock(return_value="Тромсё — город за Полярным кругом в Норвегии.")
-    mock_searx = MagicMock(spec=SearxngClient)
-    mock_searx.search = AsyncMock(
-        return_value=(
-            SearchSnippet(
-                title="Тромсё",
-                url="https://example.org/tromso",
-                snippet="Знаменит Арктическим собором и северным сиянием.",
-            ),
-        )
-    )
     mock_otd = MagicMock(spec=OnThisDayClient)
     mock_otd.sample_events = AsyncMock(
         return_value=(
@@ -393,7 +384,6 @@ async def test_modifier_orchestrator_enriches_world_city_with_searxng_and_histor
         world_cities=catalog,
         wiki_client=mock_wiki,
         on_this_day_client=mock_otd,
-        searxng_client=mock_searx,
         min_modifiers=2,
         max_modifiers=2,
     )
@@ -404,7 +394,7 @@ async def test_modifier_orchestrator_enriches_world_city_with_searxng_and_histor
     )
     assert set(bundle.active_kind_values) == {"world_city", "this_day_in_history"}
     joined = "\n".join(bundle.to_prompt_lines())
-    assert "Арктическим собором" in joined
+    assert "Тромсё — город за Полярным кругом" in joined
     assert "1957 год" in joined
     progress_desc = bundle.describe_for_progress()
     assert "Tromso" in progress_desc
@@ -484,9 +474,10 @@ async def test_immich_client_paginates_filters_deduplicates_and_downloads_previe
                         }
                     },
                 )
-        if request.url.path == "/api/assets/img-1/thumbnail":
-            assert request.url.params.get("size") == "preview"
-            return httpx.Response(200, content=b"\xff\xd8\xffFAKEJPEG")
+        if request.url.path == "/api/assets/img-1/original":
+            jxl_buf = io.BytesIO()
+            Image.new("RGB", (64, 48), color=(40, 120, 200)).save(jxl_buf, format="JXL")
+            return httpx.Response(200, content=jxl_buf.getvalue())
         return httpx.Response(404)
 
     transport = httpx.MockTransport(handler)
@@ -508,8 +499,11 @@ async def test_immich_client_paginates_filters_deduplicates_and_downloads_previe
         assert images[1].description == "Прогулка по набережной"
         assert images[2].exif_city == "Санкт-Петербург"
 
-        preview = await client.download_preview("img-1")
-        assert preview.startswith(b"\xff\xd8\xff")
+        photo_jpeg = await client.download_photo("img-1")
+        assert photo_jpeg.startswith(b"\xff\xd8\xff")
+        with Image.open(io.BytesIO(photo_jpeg)) as decoded:
+            assert decoded.format == "JPEG"
+            assert decoded.size == (64, 48)
         assert seen_headers == ["secret-immich-key", "secret-immich-key", "secret-immich-key"]
 
 
@@ -664,7 +658,7 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
             ),
         )
     )
-    mock_immich.download_preview = AsyncMock(return_value=b"\xff\xd8\xffJPEGDATA")
+    mock_immich.download_photo = AsyncMock(return_value=b"\xff\xd8\xffJPEGDATA")
     mock_geo = MagicMock(spec=ReverseGeocoderClient)
     mock_geo.reverse_levels = AsyncMock(
         return_value=[

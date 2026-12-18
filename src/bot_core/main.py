@@ -284,7 +284,6 @@ def _build_sunshine_bundle(
         earth_news_client=earth_news_client,
         wiki_client=wiki_client,
         on_this_day_client=on_this_day_client,
-        searxng_client=searxng_client,
         immich_client=immich_client,
         immich_album_id=settings.immich.album_id,
         reverse_geocoder=reverse_geocoder,
