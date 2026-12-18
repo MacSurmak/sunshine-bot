@@ -78,6 +78,8 @@ from bot_core.presentation.handlers.sunshine import (
     msg_note_add_input,
     msg_place_add_location,
 )
+from bot_core.presentation.keyboards.common_kb import main_menu_kb
+from bot_core.presentation.keyboards.sunshine_kb import notes_kb, weather_menu_kb
 from bot_core.presentation.messaging.screen_manager import Responder, ScreenManager
 from bot_core.presentation.middlewares.callback_ack import InstantCallbackAckMiddleware
 from bot_core.presentation.middlewares.db import HandlerResult, MiddlewareData
@@ -985,3 +987,43 @@ async def test_button_driven_note_add_flow(
         active_notes = await SunshineRepository(session).list_all_active_notes(limit=10)
         assert len(active_notes) == 1
         assert active_notes[0].summary == "Предзащита курсовой"
+
+
+def test_keyboard_button_placement_for_weather_notes_and_roles(
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Ensures `note_add` lives strictly in `notes_kb` (never `weather_menu_kb`) and role splits hold."""
+    l10n = test_lexicon.get("ru")
+    weather_cbs = [
+        btn.callback_data
+        for row in weather_menu_kb(l10n, [], is_admin=True).inline_keyboard
+        for btn in row
+        if btn.callback_data is not None
+    ]
+    assert not any("note_add" in cb for cb in weather_cbs)
+
+    notes_cbs = [
+        btn.callback_data
+        for row in notes_kb(l10n, []).inline_keyboard
+        for btn in row
+        if btn.callback_data is not None
+    ]
+    assert any("note_add" in cb for cb in notes_cbs)
+
+    admin_main_cbs = [
+        btn.callback_data
+        for row in main_menu_kb(l10n, is_admin=True).inline_keyboard
+        for btn in row
+        if btn.callback_data is not None
+    ]
+    assert any("places_manage" in cb for cb in admin_main_cbs)
+    assert any(":notes:" in cb for cb in admin_main_cbs)
+
+    user_main_cbs = [
+        btn.callback_data
+        for row in main_menu_kb(l10n, is_admin=False).inline_keyboard
+        for btn in row
+        if btn.callback_data is not None
+    ]
+    assert not any("places_manage" in cb for cb in user_main_cbs)
+    assert not any(":notes:" in cb for cb in user_main_cbs)
