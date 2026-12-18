@@ -289,10 +289,8 @@ class SunshineRepository:
         return target
 
     async def delete_place(self, place_id: int) -> bool:
-        """Deletes a saved place unless it is the last remaining place."""
+        """Deletes any existing saved place, promoting the next place if current was removed."""
         places = await self.list_places()
-        if len(places) <= 1:
-            return False
         target = next((p for p in places if p.id == place_id), None)
         if target is None:
             return False

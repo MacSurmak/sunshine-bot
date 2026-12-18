@@ -62,6 +62,7 @@ from bot_core.infrastructure.clients.llm import OpenWebUiClient
 from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalyClient,
     EarthNewsClient,
+    OnThisDayClient,
     WikiSummaryClient,
 )
 from bot_core.infrastructure.clients.nominatim import ReverseGeocoderClient
@@ -263,12 +264,15 @@ def _build_sunshine_bundle(
     climate_client = ClimateAnomalyClient(http_client=http_client)
     earth_news_client = EarthNewsClient(http_client=http_client)
     wiki_client = WikiSummaryClient(http_client=http_client)
+    on_this_day_client = OnThisDayClient(http_client=http_client)
     modifier_orchestrator = ModifierOrchestrator(
         weather_client=openweather_client,
         world_cities=world_cities,
         climate_client=climate_client,
         earth_news_client=earth_news_client,
         wiki_client=wiki_client,
+        on_this_day_client=on_this_day_client,
+        searxng_client=searxng_client,
     )
     digest_service = DigestService(
         session_factory=session_factory,

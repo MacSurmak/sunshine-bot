@@ -92,23 +92,20 @@ def places_manage_kb(
 ) -> InlineKeyboardMarkup:
     """Admin keyboard for switching active current location, adding, or deleting places."""
     rows: list[list[InlineKeyboardButton]] = []
-    can_delete = len(places) > 1
     for place in places:
         marker = "📍" if place.is_current else "⚪"
-        row = [
-            InlineKeyboardButton(
-                text=f"{marker} {place.name}",
-                callback_data=SunshineCb(action="place_set_current", item_id=place.id).pack(),
-            )
-        ]
-        if can_delete:
-            row.append(
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{marker} {place.name}",
+                    callback_data=SunshineCb(action="place_set_current", item_id=place.id).pack(),
+                ),
                 InlineKeyboardButton(
                     text="🗑",
                     callback_data=SunshineCb(action="place_delete", item_id=place.id).pack(),
-                )
-            )
-        rows.append(row)
+                ),
+            ]
+        )
 
     rows.append(
         [
