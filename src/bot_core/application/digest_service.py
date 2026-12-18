@@ -70,6 +70,7 @@ from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     JsonValue,
     LlmClientError,
+    LlmResponse,
     OpenWebUiClient,
     ToolSchema,
     make_tool_result_message,
@@ -87,6 +88,7 @@ from bot_core.infrastructure.nicknames.sampler import (
     LAUGH_WEIGHT,
     NicknameSpace,
     ReactionRecord,
+    SamplerConfig,
     SamplerError,
     SamplerState,
     make_sampler_config,
@@ -99,6 +101,13 @@ from bot_core.presentation.keyboards.sunshine_kb import digest_reaction_kb
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 _MAX_RESAMPLE_CALLS: Final[int] = 3
+_MAX_LLM_CALL_ATTEMPTS: Final[int] = 3
+_MAX_WRITER_ATTEMPTS: Final[int] = 3
+_MAX_PLANNER_RUN_ATTEMPTS: Final[int] = 2
+_RETRY_BACKOFF_BASE_SEC: Final[float] = 1.5
+_MISSING_TOOL_NUDGE: Final[str] = (
+    "Не пиши финальный текст на этом шаге: вызови нужный инструмент и заверши план вызовом submit_plan."
+)
 _SAMPLER_HISTORY_DAYS: Final[int] = 180
 _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _SECONDS_PER_DAY: Final[float] = 86400.0
@@ -454,8 +463,8 @@ def _format_planner_prompt(
     if web_search_enabled:
         lines.append("")
         lines.append(
-            "Опционально: если поиск принёс действительно свежую новость из географии, "
-            "картографии, гляциологии или космоса, добавь её тезисом без ссылок и `[1]`."
+            "Опционально: если поиск принёс действительно свежую новость из наук о Земле "
+            "или космоса, добавь её тезисом без ссылок и числовых сносок."
         )
 
     lines.append("")
@@ -502,14 +511,47 @@ def _validate_submitted_plan(
     )
 
 
+def _pick_random_fallback_word(
+    *,
+    space: NicknameSpace | None,
+    base_state: SamplerState,
+    sampler_cfg: SamplerConfig,
+    offered_sources: dict[str, str],
+) -> tuple[str, str, str]:
+    """Selects a random nickname word even when the LLM is completely unavailable."""
+    if offered_sources:
+        word, source = secrets.choice(list(offered_sources.items()))
+        return word, word, source
+    if space is None:
+        return _FALLBACK_WORD, _FALLBACK_WORD, _FALLBACK_WORD
+    try:
+        shortlist = sample_blind_shortlist(
+            space,
+            base_state,
+            sampler_cfg,
+            seed=secrets.randbits(63),
+        )
+    except SamplerError as exc:
+        logger.warning("Fallback random word sampling failed: {}", exc)
+        return _FALLBACK_WORD, _FALLBACK_WORD, _FALLBACK_WORD
+    if not shortlist.candidates:
+        return _FALLBACK_WORD, _FALLBACK_WORD, _FALLBACK_WORD
+    chosen = secrets.choice(list(shortlist.candidates))
+    return chosen.word, chosen.word, chosen.source
+
+
 def _build_fallback_digest(
     *,
     l10n: LexiconSchema,
     weather_snapshots: tuple[WeatherSnapshot, ...],
     notes: list[ContextNote],
+    display_word: str | None = None,
 ) -> str:
     """Builds a clean localized fallback morning digest when the LLM is unavailable."""
-    parts: list[str] = [l10n.sunshine.digest_fallback_header]
+    header = l10n.sunshine.digest_fallback_header
+    if display_word is not None and display_word != _FALLBACK_WORD:
+        header = f"{header} ({html.escape(display_word)})"
+    parts: list[str] = [header]
     if weather_snapshots:
         weather_lines = [
             l10n.sunshine.digest_fallback_weather_line.format(
@@ -662,6 +704,38 @@ class DigestService:
         )
         return payload, fact_line
 
+    async def _complete_with_retry(
+        self,
+        messages: list[ChatMessage],
+        *,
+        tools: tuple[ToolSchema, ...] | None,
+        use_web_search: bool,
+        use_knowledge: bool,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+    ) -> LlmResponse | None:
+        """Retries transient LLM gateway failures before giving up."""
+        for attempt in range(1, _MAX_LLM_CALL_ATTEMPTS + 1):
+            try:
+                return await self._llm.complete(
+                    messages,
+                    tools=tools,
+                    use_web_search=use_web_search,
+                    use_knowledge=use_knowledge,
+                    reasoning_effort=reasoning_effort,
+                    temperature=temperature,
+                )
+            except LlmClientError as exc:
+                logger.warning(
+                    "LLM request attempt {}/{} failed: {}",
+                    attempt,
+                    _MAX_LLM_CALL_ATTEMPTS,
+                    exc,
+                )
+                if attempt < _MAX_LLM_CALL_ATTEMPTS:
+                    await asyncio.sleep(_RETRY_BACKOFF_BASE_SEC * attempt)
+        return None
+
     async def _run_writer_pass(
         self,
         *,
@@ -669,7 +743,7 @@ class DigestService:
         context_summary: str,
         world_city_fact: str | None,
     ) -> str | None:
-        """Runs Step 2 (Writer) with thinking disabled via `reasoning_effort` override."""
+        """Runs Step 2 (Writer) with thinking disabled and retries empty/transient responses."""
         try:
             writer_prompt = await self._prompts.read(_WRITER_PROMPT_NAME)
         except PromptLoadError as exc:
@@ -694,8 +768,8 @@ class DigestService:
         ]
         effort_raw = self._settings.llm.writer_reasoning_effort.strip()
         effort_arg = effort_raw if effort_raw else None
-        try:
-            response = await self._llm.complete(
+        for attempt in range(1, _MAX_WRITER_ATTEMPTS + 1):
+            response = await self._complete_with_retry(
                 messages,
                 tools=None,
                 use_web_search=False,
@@ -703,15 +777,15 @@ class DigestService:
                 reasoning_effort=effort_arg,
                 temperature=self._settings.llm.writer_temperature,
             )
-        except LlmClientError as exc:
-            logger.warning("Digest writer pass failed: {}", exc)
-            return None
-
-        cleaned = sanitize_telegram_html(response.content)
-        if not cleaned:
-            logger.warning("Digest writer returned empty text")
-            return None
-        return cleaned
+            if response is None:
+                return None
+            cleaned = sanitize_telegram_html(response.content)
+            if cleaned:
+                return cleaned
+            logger.warning("Digest writer returned empty text (attempt {}/{})", attempt, _MAX_WRITER_ATTEMPTS)
+            if attempt < _MAX_WRITER_ATTEMPTS:
+                await asyncio.sleep(_RETRY_BACKOFF_BASE_SEC * attempt)
+        return None
 
     async def _load_planner_prompt(self) -> str | None:
         """Loads the external planner system prompt, logging cleanly on failure."""
@@ -732,11 +806,11 @@ class DigestService:
         notes: list[ContextNote],
         recent_digests: list[DailyDigest],
         base_state: SamplerState,
-    ) -> tuple[_SubmittedDigest | None, list[list[str]]]:
+    ) -> tuple[_SubmittedDigest | None, list[list[str]], dict[str, str]]:
         """Executes Step 1 (Planner, thinking ON) followed by Step 2 (Writer, thinking OFF)."""
         planner_prompt = await self._load_planner_prompt()
         if self._space is None or planner_prompt is None:
-            return None, []
+            return None, [], {}
 
         factual_context = _format_factual_context(
             local_now=local_now,
@@ -767,21 +841,24 @@ class DigestService:
         for step in range(1, self._settings.llm.max_tool_steps + 1):
             use_web = step == 1 and self._settings.llm.enable_web_search
             use_kb = step == 1 and bool(self._settings.llm.knowledge_collection_id.strip())
-            try:
-                response = await self._llm.complete(
-                    messages,
-                    tools=_PLANNER_TOOLS,
-                    use_web_search=use_web,
-                    use_knowledge=use_kb,
-                )
-            except LlmClientError as exc:
-                logger.warning("Digest planner step {} failed: {}", step, exc)
-                return None, offered_batches
+            response = await self._complete_with_retry(
+                messages,
+                tools=_PLANNER_TOOLS,
+                use_web_search=use_web,
+                use_knowledge=use_kb,
+            )
+            if response is None:
+                logger.warning("Digest planner step {} failed after retries", step)
+                return None, offered_batches, offered_sources
 
             messages.append(response.to_assistant_message())
             if not response.tool_calls:
-                logger.warning("Digest planner stopped at step {} without calling submit_plan", step)
-                return None, offered_batches
+                logger.warning(
+                    "Digest planner step {} returned no tool calls; nudging to continue",
+                    step,
+                )
+                messages.append({"role": "user", "content": _MISSING_TOOL_NUDGE})
+                continue
 
             for call in response.tool_calls:
                 if call.name == "get_nickname_candidates":
@@ -815,7 +892,7 @@ class DigestService:
                         )
                     except SamplerError as exc:
                         logger.warning("Nickname sampler failed: {}", exc)
-                        return None, offered_batches
+                        return None, offered_batches, offered_sources
 
                     candidate_calls += 1
                     for cand in shortlist.candidates:
@@ -865,7 +942,7 @@ class DigestService:
                         if final_html is not None
                         else None
                     )
-                    return submitted, offered_batches
+                    return submitted, offered_batches, offered_sources
 
                 messages.append(
                     make_tool_result_message(
@@ -878,7 +955,7 @@ class DigestService:
             "Digest planner exceeded max_tool_steps={} without submit_plan",
             self._settings.llm.max_tool_steps,
         )
-        return None, offered_batches
+        return None, offered_batches, offered_sources
 
     async def generate_and_send_digest(
         self,
@@ -937,13 +1014,28 @@ class DigestService:
             )
         )
 
-        submitted, offered_batches = await self._run_agent_loop(
-            local_now=local_now,
-            weather_ctx=weather_ctx,
-            notes=notes,
-            recent_digests=recent_digests,
-            base_state=base_state,
-        )
+        submitted: _SubmittedDigest | None = None
+        offered_batches: list[list[str]] = []
+        offered_sources: dict[str, str] = {}
+        for run_idx in range(1, _MAX_PLANNER_RUN_ATTEMPTS + 1):
+            submitted, run_batches, run_sources = await self._run_agent_loop(
+                local_now=local_now,
+                weather_ctx=weather_ctx,
+                notes=notes,
+                recent_digests=recent_digests,
+                base_state=base_state,
+            )
+            offered_batches.extend(run_batches)
+            offered_sources.update(run_sources)
+            if submitted is not None:
+                break
+            if run_idx < _MAX_PLANNER_RUN_ATTEMPTS:
+                logger.warning(
+                    "Digest generation run {}/{} failed; retrying full pass",
+                    run_idx,
+                    _MAX_PLANNER_RUN_ATTEMPTS,
+                )
+                await asyncio.sleep(_RETRY_BACKOFF_BASE_SEC * run_idx)
 
         l10n = self._screen_manager.lexicon_for(user_lang)
         used_fallback = submitted is None
@@ -953,13 +1045,21 @@ class DigestService:
             word_source = submitted.word_source
             html_text = submitted.html_text
         else:
-            base_word = _FALLBACK_WORD
-            display_word = _FALLBACK_WORD
-            word_source = _FALLBACK_WORD
+            sampler_cfg = make_sampler_config(
+                taste_count=self._settings.digest.taste_count,
+                explore_count=self._settings.digest.explore_count,
+            )
+            base_word, display_word, word_source = _pick_random_fallback_word(
+                space=self._space,
+                base_state=base_state,
+                sampler_cfg=sampler_cfg,
+                offered_sources=offered_sources,
+            )
             html_text = _build_fallback_digest(
                 l10n=l10n,
                 weather_snapshots=weather_ctx.all_snapshots,
                 notes=notes,
+                display_word=display_word,
             )
 
         weather_json = json.dumps(

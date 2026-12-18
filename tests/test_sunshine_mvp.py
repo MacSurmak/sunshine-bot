@@ -24,6 +24,7 @@ Extension Point:
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 from collections.abc import Sequence
@@ -406,8 +407,10 @@ async def test_digest_service_falls_back_on_llm_error(
     db_manager: DatabaseManager,
     test_settings: Settings,
     test_lexicon: LexiconRegistry,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Delivers localized weather fallback digest when OpenWebUI is unreachable."""
+    """Retries LLM gateway errors and still picks a random nickname word on total outage."""
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
@@ -446,9 +449,131 @@ async def test_digest_service_falls_back_on_llm_error(
     result = await service.generate_and_send_digest(888)
 
     assert result.used_fallback is True
-    assert result.word_source == "fallback"
+    assert mock_llm.complete.await_count >= 3
+    assert result.base_word in space.word_to_index
+    assert result.word_source in {"taste", "explore"}
+    assert result.display_word in result.html_text
     assert "Воробьёвы горы" in result.html_text
     mock_screen.push_screen.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_digest_service_retries_transient_llm_missing_tool_and_empty_writer(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    test_lexicon: LexiconRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovers without fallback from transient LLM error, missed tool call, and empty writer."""
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    space = _build_synthetic_space(tmp_path)
+
+    async with db_manager.session_factory() as session:
+        user_repo = UserRepository(session)
+        await user_repo.create(
+            telegram_id=889,
+            username="retry_user",
+            full_name="Retry User",
+            role=UserRole.USER,
+            lang="ru",
+            is_authorized=True,
+        )
+        await session.commit()
+
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("Воробьёвы горы", -2))
+    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -10))
+    mock_weather.get_air_quality = AsyncMock(return_value=None)
+
+    seen_candidates: list[str] = []
+    call_log: list[int] = []
+
+    async def flaky_complete(
+        messages: list[ChatMessage],
+        *,
+        tools: Sequence[ToolSchema] | None = None,
+        use_web_search: bool = False,
+        use_knowledge: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+    ) -> LlmResponse:
+        _ = (use_web_search, use_knowledge, reasoning_effort, temperature)
+        call_log.append(1)
+        call_counter = len(call_log)
+        if call_counter == 1:
+            msg = "transient gateway timeout"
+            raise LlmClientError(msg)
+        if call_counter == 2:
+            return LlmResponse(
+                content="Forgot to call a tool",
+                finish_reason="stop",
+                tool_calls=(),
+            )
+        if call_counter == 3:
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="c_retry_1",
+                        name="get_nickname_candidates",
+                        arguments={},
+                        raw_arguments="{}",
+                    ),
+                ),
+            )
+        if call_counter == 4:
+            cand_payload = json.loads(str(messages[-1]["content"]))
+            seen_candidates.extend(cand_payload["candidates"])
+            chosen = seen_candidates[0]
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="c_retry_2",
+                        name="submit_plan",
+                        arguments={
+                            "base_word": chosen,
+                            "display_word": chosen,
+                            "talking_points": "1. Погода на Воробьёвых горах.",
+                        },
+                        raw_arguments="{}",
+                    ),
+                ),
+            )
+        if call_counter == 5:
+            assert tools is None
+            return LlmResponse(content="", finish_reason="stop", tool_calls=())
+        assert tools is None
+        return LlmResponse(
+            content=f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\nНа Воробьёвых горах -2°C.",
+            finish_reason="stop",
+            tool_calls=(),
+        )
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=flaky_complete)
+
+    mock_screen = MagicMock(spec=ScreenManager)
+    mock_screen.lexicon_for.side_effect = test_lexicon.get
+    mock_screen.push_screen = AsyncMock(return_value=None)
+
+    service = DigestService(
+        session_factory=db_manager.session_factory,
+        weather_client=mock_weather,
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(_PROMPTS_DIR),
+        screen_manager=mock_screen,
+        settings=test_settings,
+        nickname_space=space,
+    )
+    result = await service.generate_and_send_digest(889)
+
+    assert result.used_fallback is False
+    assert result.base_word == seen_candidates[0]
+    assert "Воробьёвых горах" in result.html_text
 
 
 @pytest.mark.asyncio
