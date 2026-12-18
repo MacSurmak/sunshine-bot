@@ -39,6 +39,7 @@ from aiogram.types import CallbackQuery, TelegramObject
 from bot_core.application.digest_service import (
     DigestService,
     build_sampler_state,
+    sanitize_telegram_html,
     strip_rag_citations,
 )
 from bot_core.application.note_service import NoteService
@@ -134,6 +135,34 @@ def test_strip_rag_citations_removes_brackets_cleanly() -> None:
     assert strip_rag_citations(raw) == "<b>Morning!</b> Peru lost 59% of glacier area since 1962."
 
 
+def test_sanitize_telegram_html_handles_fences_markdown_and_broken_tags() -> None:
+    """Sanitizes fenced HTML, Markdown bold, unsupported tags, and unclosed Telegram tags."""
+    raw = (
+        "```html\n"
+        "<p><b>Доброе утро, лисичка!</p>"
+        "<br/>На улице **-5°C** и t < 0°C [12].<br>"
+        "<div><i>Хорошего дня</i></div>"
+        "```"
+    )
+    sanitized = sanitize_telegram_html(raw)
+    assert "```" not in sanitized
+    assert "[12]" not in sanitized
+    assert "<p>" not in sanitized
+    assert "<div>" not in sanitized
+    assert "<br" not in sanitized
+    assert "<b>-5°C</b>" in sanitized
+    assert "&lt; 0°C" in sanitized
+    assert "<i>Хорошего дня</i>" in sanitized
+    assert sanitized.count("<b>") == sanitized.count("</b>")
+
+
+def test_default_llm_settings_use_gemma4_and_none_effort(test_settings: Settings) -> None:
+    """Default example config targets gemma4-thinking with canonical reasoning_effort='none'."""
+    assert test_settings.llm.model == "gemma4-thinking"
+    assert test_settings.llm.writer_reasoning_effort == "none"
+    assert test_settings.llm.writer_temperature is None
+
+
 @pytest.mark.asyncio
 async def test_prompt_loader_reads_repo_prompts_and_blocks_traversal() -> None:
     """PromptLoader reads all external Russian prompts and rejects path traversal."""
@@ -143,7 +172,9 @@ async def test_prompt_loader_reads_repo_prompts_and_blocks_traversal() -> None:
     note = await loader.read("note_parser")
     assert "get_nickname_candidates" in planner
     assert "submit_plan" in planner
+    assert "на «ты»" in planner
     assert "Telegram HTML" in writer
+    assert "Строго на «ты»" in writer
     assert "save_note" in note
 
     with pytest.raises(PromptLoadError):
@@ -311,9 +342,10 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
                     ),
                 ),
             )
-        # Call 4 is Step 2 Writer (thinking OFF via reasoning_effort="off", tools=None)
-        assert tools is None
-        assert reasoning_effort == test_settings.llm.writer_reasoning_effort
+        # Call 4 is Step 2 Writer (thinking OFF via reasoning_effort="none", tools=None)
+        writer_user_msg = str(messages[1]["content"])
+        assert tools is None and reasoning_effort == "none"
+        assert "get_nickname_candidates" not in writer_user_msg and "Abeche" in writer_user_msg
         return LlmResponse(
             content=(
                 f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\n"

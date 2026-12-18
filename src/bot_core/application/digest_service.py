@@ -1,4 +1,4 @@
-"""Two-pass agentic morning digest service with external Russian prompts, DB places, and geo telemetry.
+"""Two-step Planner-Writer agentic digest service with external Russian prompts, DB places, and geo telemetry.
 
 Responsibility:
     Coordinates:
@@ -6,26 +6,28 @@ Responsibility:
     2. Concurrent live weather fetching, current-location Air Quality (AQI), exact
        astronomical daylight delta vs yesterday, and NOAA planetary Kp-index.
     3. Recent digest history & active `ContextNote` loading (omitted from prompt when empty).
-    4. Pass 1 (Author): external `prompts/digest_author.md`, blind nickname sampling
-       (`get_nickname_candidates` up to 3x), optional random world spot live weather
-       (`get_world_spot_weather`), and `submit_digest(base_word, display_word, html_text)`.
-    5. Pass 2 (Editor): external `prompts/digest_editor.md` reviewing and rewriting the
-       draft into clean, natural Russian Telegram HTML via `finalize_digest(html_text)`.
-    6. Persistence of `DailyDigest` & `ShortlistLog` and delivery via `ScreenManager.push_screen`.
+    4. Step 1 (Planner, thinking ON): external `prompts/digest_planner.md`, blind nickname
+       sampling (`get_nickname_candidates` up to 3x), country-stratified GeoNames random
+       city weather (`get_random_world_city_weather`), and `submit_plan`.
+    5. Step 2 (Writer, thinking OFF via `writer_reasoning_effort`): external
+       `prompts/digest_writer.md` rendering clean, natural Russian Telegram HTML from the
+       validated plan and clean factual context (without planner tool instructions).
+    6. Telegram HTML sanitization, persistence of `DailyDigest` & `ShortlistLog`, and
+       delivery via `ScreenManager.push_screen`.
 
 Invariants:
     - Zero hardcoded prompts in Python; all system prompts live in `prompts/*.md`.
-    - Never passes generation params (`temperature`, `top_p`) to OpenWebUI.
-    - Enables `use_web_search` and `use_knowledge` strictly on step 1 of Pass 1.
-    - Strips RAG citation brackets (e.g. `[15]`) before saving or sending Telegram HTML.
+    - Preserves OpenWebUI preset defaults unless `writer_temperature` is explicitly set.
+    - Enables `use_web_search` and `use_knowledge` strictly on step 1 of Planner.
+    - Sanitizes Telegram HTML (strips RAG `[15]` citations, code fences, unsupported tags,
+      and auto-closes unbalanced inline tags) before persisting or sending.
     - Validates `base_word` strictly against words offered by `get_nickname_candidates`.
-    - Falls back cleanly to Pass 1 draft if Pass 2 fails, and to localized weather digest
-      if Pass 1 / OpenWebUI / `.npz` is unavailable.
+    - Falls back cleanly to localized weather digest if Planner, Writer, or `.npz` fails.
 
 Dependencies:
-    asyncio, dataclasses, datetime, html, json, re, secrets, typing, loguru, sqlalchemy,
-    bot_core.config.settings, bot_core.domain.sunshine, bot_core.infrastructure.*,
-    bot_core.presentation.*.
+    asyncio, dataclasses, datetime, html, html.parser, json, re, secrets, typing, loguru,
+    sqlalchemy, bot_core.config.settings, bot_core.domain.sunshine,
+    bot_core.infrastructure.*, bot_core.presentation.*.
 
 Extension Point:
     Add Phase 2 Immich photo memory or cartographic map attachments directly in
@@ -41,6 +43,7 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from typing import Final
 
 from aiogram.exceptions import TelegramAPIError
@@ -101,6 +104,18 @@ _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _SECONDS_PER_DAY: Final[float] = 86400.0
 _KP_MENTION_THRESHOLD: Final[float] = 4.0
 _RAG_CITATION_RE: Final[re.Pattern[str]] = re.compile(r"\s*\[\d+\]")
+_CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*```(?:html)?\s*\n(.*?)\s*```\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_BR_TAG_RE: Final[re.Pattern[str]] = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_P_CLOSE_RE: Final[re.Pattern[str]] = re.compile(r"</p\s*>", re.IGNORECASE)
+_P_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"<p(?:\s[^>]*)?>", re.IGNORECASE)
+_MD_BOLD_RE: Final[re.Pattern[str]] = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_MULTI_NEWLINE_RE: Final[re.Pattern[str]] = re.compile(r"\n{3,}")
+_ALLOWED_TG_TAGS: Final[frozenset[str]] = frozenset(
+    {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre"}
+)
 _FALLBACK_WORD: Final[str] = "fallback"
 _PLANNER_PROMPT_NAME: Final[str] = "digest_planner"
 _WRITER_PROMPT_NAME: Final[str] = "digest_writer"
@@ -229,10 +244,70 @@ class _WeatherContext:
     kp_index: float | None
 
 
+class _TelegramHtmlSanitizer(HTMLParser):
+    """Sanitizes LLM output to strictly balanced Telegram-supported inline HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._parts: list[str] = []
+        self._open_tags: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        _ = attrs
+        lower = tag.lower()
+        if lower in _ALLOWED_TG_TAGS:
+            self._open_tags.append(lower)
+            self._parts.append(f"<{lower}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower not in _ALLOWED_TG_TAGS or lower not in self._open_tags:
+            return
+        while self._open_tags:
+            top = self._open_tags.pop()
+            self._parts.append(f"</{top}>")
+            if top == lower:
+                break
+
+    def handle_data(self, data: str) -> None:
+        self._parts.append(html.escape(data, quote=False))
+
+    def handle_entityref(self, name: str) -> None:
+        self._parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self._parts.append(f"&#{name};")
+
+    def finalize(self) -> str:
+        """Closes any unclosed allowed tags and returns sanitized Telegram HTML."""
+        while self._open_tags:
+            self._parts.append(f"</{self._open_tags.pop()}>")
+        return "".join(self._parts)
+
+
 def strip_rag_citations(text: str) -> str:
     """Removes inline OpenWebUI RAG citation markers like `[15]` from Telegram HTML."""
     cleaned = _RAG_CITATION_RE.sub("", text)
     return cleaned.strip()
+
+
+def sanitize_telegram_html(text: str) -> str:
+    """Normalizes LLM digest output into safe, balanced Telegram HTML."""
+    cleaned = strip_rag_citations(text)
+    fence_match = _CODE_FENCE_RE.match(cleaned)
+    if fence_match is not None:
+        cleaned = fence_match.group(1).strip()
+    cleaned = _BR_TAG_RE.sub("\n", cleaned)
+    cleaned = _P_CLOSE_RE.sub("\n\n", cleaned)
+    cleaned = _P_OPEN_RE.sub("", cleaned)
+    cleaned = _MD_BOLD_RE.sub(r"<b>\1</b>", cleaned)
+
+    sanitizer = _TelegramHtmlSanitizer()
+    sanitizer.feed(cleaned)
+    sanitizer.close()
+    result = sanitizer.finalize()
+    result = _MULTI_NEWLINE_RE.sub("\n\n", result)
+    return result.strip()
 
 
 def build_sampler_state(
@@ -350,15 +425,14 @@ def _format_recent_digests_lines(recent_digests: list[DailyDigest]) -> list[str]
     return lines
 
 
-def _format_user_prompt(
+def _format_factual_context(
     *,
     local_now: datetime,
     weather_ctx: _WeatherContext,
     notes: list[ContextNote],
     recent_digests: list[DailyDigest],
-    web_search_enabled: bool,
 ) -> str:
-    """Assembles the 100% Russian dynamic context block for Step 1 (Planner)."""
+    """Assembles the clean Russian factual context shared by Planner and Writer."""
     weekday = _WEEKDAYS_RU[local_now.weekday()]
     lines: list[str] = [
         f"Текущая дата и время (МСК): {local_now.strftime('%d.%m.%Y %H:%M')} ({weekday})",
@@ -367,7 +441,16 @@ def _format_user_prompt(
     lines.extend(_format_weather_lines(weather_ctx))
     lines.extend(_format_notes_lines(notes))
     lines.extend(_format_recent_digests_lines(recent_digests))
+    return "\n".join(lines)
 
+
+def _format_planner_prompt(
+    *,
+    factual_context: str,
+    web_search_enabled: bool,
+) -> str:
+    """Wraps factual context with Step 1 (Planner) tool-calling instructions."""
+    lines: list[str] = [factual_context]
     if web_search_enabled:
         lines.append("")
         lines.append(
@@ -624,7 +707,7 @@ class DigestService:
             logger.warning("Digest writer pass failed: {}", exc)
             return None
 
-        cleaned = strip_rag_citations(response.content)
+        cleaned = sanitize_telegram_html(response.content)
         if not cleaned:
             logger.warning("Digest writer returned empty text")
             return None
@@ -655,11 +738,14 @@ class DigestService:
         if self._space is None or planner_prompt is None:
             return None, []
 
-        user_prompt = _format_user_prompt(
+        factual_context = _format_factual_context(
             local_now=local_now,
             weather_ctx=weather_ctx,
             notes=notes,
             recent_digests=recent_digests,
+        )
+        user_prompt = _format_planner_prompt(
+            factual_context=factual_context,
             web_search_enabled=self._settings.llm.enable_web_search,
         )
 
@@ -766,7 +852,7 @@ class DigestService:
                         continue
                     final_html = await self._run_writer_pass(
                         plan=plan,
-                        context_summary=user_prompt,
+                        context_summary=factual_context,
                         world_city_fact=world_city_fact,
                     )
                     submitted = (

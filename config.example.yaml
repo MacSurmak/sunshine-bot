@@ -48,15 +48,16 @@ llm:
   # OpenWebUI unified OpenAI-compatible endpoint (port 3000 on CT 115)
   # Model parameters (temperature, top_p, etc.) are controlled by OpenWebUI defaults.
   base_url: "http://192.168.40.187:3000/api/chat/completions"
-  model: "qwen4-thinking"
+  # Recommended OpenWebUI presets: "gemma4-thinking", "qwen38-thinking", "qwen4-thinking"
+  model: "gemma4-thinking"
   timeout_sec: 120
   max_tool_steps: 6
   enable_web_search: true
   # Optional OpenWebUI Knowledge collection ID (empty = disabled)
   knowledge_collection_id: ""
-  # Reasoning effort override on Step 2 (Writer): "off" for Qwen4, "none" for Gemma 4, "" to disable
-  writer_reasoning_effort: "off"
-  # Optional temperature override on Step 2 (Writer); null keeps OpenWebUI default
+  # Canonical reasoning_effort override on Step 2 (Writer): "none" disables thinking across Gemma 4 / Qwen 3.8 / Qwen 4
+  writer_reasoning_effort: "none"
+  # Optional temperature override on Step 2 (Writer); null keeps OpenWebUI preset defaults (e.g. Gemma 4 temp=1.0, top_p=0.95, top_k=64)
   writer_temperature: null
 
 digest:

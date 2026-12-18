@@ -156,7 +156,7 @@ class LlmSettings(_StrictModel):
     max_tool_steps: int = Field(ge=2, le=12)
     enable_web_search: bool
     knowledge_collection_id: str
-    writer_reasoning_effort: str = "off"
+    writer_reasoning_effort: str = "none"
     writer_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
 
 
