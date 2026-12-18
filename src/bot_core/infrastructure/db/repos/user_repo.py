@@ -149,6 +149,20 @@ class UserRepository:
         rows = list((await self._session.scalars(stmt)).all())
         return rows, 0 if total is None else int(total)
 
+    async def list_active_recipients(self) -> list[User]:
+        """Returns active, authorized, non-banned non-admin users for scheduled digests."""
+        stmt = (
+            select(User)
+            .where(
+                User.is_active.is_(True),
+                User.is_authorized.is_(True),
+                User.is_banned.is_(False),
+                User.role != UserRole.ADMIN.value,
+            )
+            .order_by(User.id.asc())
+        )
+        return list((await self._session.scalars(stmt)).all())
+
     async def search_users(self, query: str, *, limit: int = 10) -> list[User]:
         """Searches users by exact Telegram ID, `@username`, or `full_name` substring."""
         cleaned = query.strip()

@@ -48,10 +48,13 @@ from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalySnapshot,
     EarthNewsClient,
     EarthNewsItem,
+    OnThisDayClient,
+    OnThisDayEvent,
     WikiSummaryClient,
     parse_earth_news_feed,
 )
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
+from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 
 
 def test_climate_zone_v2_separates_polar_cold_from_nordic_and_injects_antarctica(
@@ -259,4 +262,144 @@ async def test_wiki_summary_client_extracts_summary_and_skips_disambiguation() -
         assert summary is not None
         assert "Great Slave Lake" in summary
         assert await client.get_summary("Mercury") is None
-        assert await client.get_summary("UnknownCityXYZ") is None
+        assert await client.get_summary("NoSuchPlaceXYZ") is None
+
+
+@pytest.mark.asyncio
+async def test_wiki_summary_client_prefers_ru_and_falls_back_to_en() -> None:
+    """Queries ru.wikipedia.org first and falls back to en.wikipedia.org on 404."""
+    seen_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == "ru.wikipedia.org" and request.url.path.endswith("/Ushuaia"):
+            return httpx.Response(
+                200,
+                json={"type": "standard", "extract": "Ушуая — самый южный город на Земле."},
+            )
+        if request.url.host == "en.wikipedia.org" and request.url.path.endswith("/Plumtree"):
+            return httpx.Response(
+                200,
+                json={"type": "standard", "extract": "Plumtree is a border town in Zimbabwe."},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = WikiSummaryClient(http_client=http_client)
+        ru_res = await client.get_summary("Ushuaia")
+        assert ru_res is not None
+        assert "Ушуая" in ru_res
+        assert seen_hosts == ["ru.wikipedia.org"]
+
+        seen_hosts.clear()
+        en_res = await client.get_summary("Plumtree")
+        assert en_res is not None
+        assert "Zimbabwe" in en_res
+        assert seen_hosts == ["ru.wikipedia.org", "en.wikipedia.org"]
+
+
+@pytest.mark.asyncio
+async def test_on_this_day_client_samples_verified_events_and_caches() -> None:
+    """Samples verified Wikipedia events without string heuristics and caches per day."""
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        calls.append(1)
+        return httpx.Response(
+            200,
+            json={
+                "events": [
+                    {"year": 1820, "text": "Русская экспедиция открыла побережье Антарктиды."},
+                    {"year": 1995, "text": "Открыт небольшой городской парк."},
+                    {"year": 0, "text": "Invalid year skipped."},
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = OnThisDayClient(http_client=http_client)
+        batch = await client.sample_events(date(2026, 12, 18), count=1)
+        assert len(batch) == 1
+        assert batch[0].year in {1820, 1995}
+        assert len(calls) == 1
+
+        # Second call for same day hits cache and respects exclude_keys.
+        batch2 = await client.sample_events(
+            date(2026, 12, 18),
+            count=2,
+            exclude_keys=frozenset({batch[0].dedup_key}),
+        )
+        assert len(batch2) == 1
+        assert batch2[0].dedup_key != batch[0].dedup_key
+        assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_modifier_orchestrator_enriches_world_city_with_searxng_and_history() -> None:
+    """Enriches world_city with SearXNG cultural/geographic facts and runs THIS_DAY_IN_HISTORY."""
+    catalog = WorldCityCatalog(
+        {"NO": (WorldCity(1, "Tromso", "NO", 69.65, 18.96, 77000, 10),)}
+    )
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock(
+        return_value=WeatherSnapshot(
+            label="Tromso",
+            city_name="Tromso",
+            temp_c=-2,
+            feels_like_c=-6,
+            description="снег",
+            wind_speed_ms=4,
+            wind_advice_key="calm",
+            humidity_pct=80,
+            pressure_hpa=1008,
+            sunrise_utc=None,
+            sunset_utc=None,
+            daylight_hm="0 ч 00 мин",
+            lat=69.65,
+            lon=18.96,
+        )
+    )
+    mock_wiki = MagicMock(spec=WikiSummaryClient)
+    mock_wiki.get_summary = AsyncMock(return_value="Тромсё — город за Полярным кругом в Норвегии.")
+    mock_searx = MagicMock(spec=SearxngClient)
+    mock_searx.search = AsyncMock(
+        return_value=(
+            SearchSnippet(
+                title="Тромсё",
+                url="https://example.org/tromso",
+                snippet="Знаменит Арктическим собором и северным сиянием.",
+            ),
+        )
+    )
+    mock_otd = MagicMock(spec=OnThisDayClient)
+    mock_otd.sample_events = AsyncMock(
+        return_value=(
+            OnThisDayEvent(
+                year=1957,
+                text="Запущена первая полярная метеостанция.",
+            ),
+        )
+    )
+
+    orchestrator = ModifierOrchestrator(
+        weather_client=mock_weather,
+        world_cities=catalog,
+        wiki_client=mock_wiki,
+        on_this_day_client=mock_otd,
+        searxng_client=mock_searx,
+        min_modifiers=2,
+        max_modifiers=2,
+    )
+    bundle = await orchestrator.prefetch_bundle(
+        current_snap=None,
+        target_date=date(2026, 12, 18),
+        recent_weather_json=[],
+    )
+    assert set(bundle.active_kind_values) == {"world_city", "this_day_in_history"}
+    joined = "\n".join(bundle.to_prompt_lines())
+    assert "Арктическим собором" in joined
+    assert "1957 год" in joined
+    progress_desc = bundle.describe_for_progress()
+    assert "Tromso" in progress_desc
+    assert "день в истории" in progress_desc

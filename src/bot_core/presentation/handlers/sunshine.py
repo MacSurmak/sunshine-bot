@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import html
 import math
+import time
 from typing import Final
 
 from aiogram import F, Router
@@ -91,6 +92,7 @@ from bot_core.presentation.states import NoteAddState, PlaceAddState
 
 router: Final[Router] = Router(name="sunshine")
 _COLLECTION_PAGE_SIZE: Final[int] = 4
+_PROGRESS_MAX_LINES: Final[int] = 8
 _PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
 
@@ -272,13 +274,34 @@ async def _run_admin_test_digest(
     responder: Responder,
     force_new: bool = False,
 ) -> None:
-    """Generates and sends a test digest to the admin with immediate progress feedback."""
-    await responder.show_screen(
-        responder.l10n.sunshine.test_digest_generating,
-        force_new=force_new,
-    )
+    """Generates and sends a test digest to the admin with live concise progress updates."""
+    started_at = time.monotonic()
+    header = responder.l10n.sunshine.test_digest_generating
+    status_msg = await responder.show_screen(header, force_new=force_new)
+    progress_lines: list[str] = []
+
+    async def _on_progress(stage: str) -> None:
+        elapsed = int(time.monotonic() - started_at)
+        progress_lines.append(
+            responder.l10n.sunshine.progress_line.format(
+                elapsed_sec=elapsed,
+                stage=html.escape(stage),
+            )
+        )
+        if status_msg is None:
+            return
+        visible = progress_lines[-_PROGRESS_MAX_LINES:]
+        body = f"{header}\n\n" + "\n".join(visible)
+        try:
+            await status_msg.edit_text(body)
+        except TelegramAPIError as exc:
+            logger.debug("Progress edit skipped: {}", exc)
+
     try:
-        result = await digest_service.generate_and_send_digest(user.telegram_id)
+        result = await digest_service.generate_and_send_digest(
+            user.telegram_id,
+            on_progress=_on_progress,
+        )
     except (BotCoreError, SQLAlchemyError, TelegramAPIError, ValueError, OSError) as exc:
         logger.exception("Manual test digest failed")
         await responder.show_screen(
@@ -289,14 +312,14 @@ async def _run_admin_test_digest(
         )
         return
 
-    await responder.send_to(
-        chat_id=user.telegram_id,
-        text=responder.l10n.sunshine.test_digest_sent.format(
-            base_word=html.escape(result.base_word),
-            display_word=html.escape(result.display_word),
-            source=html.escape(result.word_source),
-        ),
+    total_sec = int(time.monotonic() - started_at)
+    summary_text = responder.l10n.sunshine.test_digest_sent.format(
+        base_word=html.escape(result.base_word),
+        display_word=html.escape(result.display_word),
+        source=html.escape(result.word_source),
+        elapsed_sec=total_sec,
     )
+    await responder.send_to(chat_id=user.telegram_id, text=summary_text)
 
 
 @router.message(Command("weather"))
@@ -472,7 +495,7 @@ async def cb_place_delete(
     user: User,
     responder: Responder,
 ) -> None:
-    """Admin callback removing a saved place (refuses to delete the last one)."""
+    """Admin callback removing a saved place."""
     _ = callback
     if not user.is_admin:
         await responder.show_screen(
@@ -487,7 +510,7 @@ async def cb_place_delete(
         await session.commit()
         banner = responder.l10n.sunshine.place_deleted
     else:
-        banner = responder.l10n.sunshine.place_delete_last_denied
+        banner = responder.l10n.sunshine.place_not_found
     await _render_places_manage(
         session=session,
         responder=responder,
@@ -1109,6 +1132,51 @@ async def cb_weather_pick(
     await responder.show_screen(
         _format_weather_card(responder.l10n, snap),
         reply_markup=weather_card_kb(responder.l10n),
+        preserve_content=True,
+    )
+
+
+@router.message(StateFilter(None), F.location)
+async def msg_free_location_weather(
+    message: Message,
+    *,
+    session: AsyncSession,
+    user: User,
+    openweather_client: OpenWeatherClient,
+    reverse_geocoder_client: ReverseGeocoderClient,
+    responder: Responder,
+) -> None:
+    """Shows live ad-hoc weather for any Telegram location pin sent outside FSM."""
+    location = message.location
+    if location is None:
+        return
+    levels = await reverse_geocoder_client.reverse_levels(
+        lat=location.latitude,
+        lon=location.longitude,
+        lang=responder.lang,
+    )
+    label = levels[0].label if levels else ""
+    try:
+        snap = await openweather_client.get_by_coords(
+            lat=location.latitude,
+            lon=location.longitude,
+            label=label,
+            lang=responder.lang,
+        )
+    except WeatherClientError as exc:
+        logger.warning("Free-location weather lookup failed: {}", exc)
+        places = await _load_saved_places(session)
+        await responder.show_screen(
+            responder.l10n.sunshine.weather_error,
+            reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
+            force_new=True,
+        )
+        return
+
+    await responder.show_screen(
+        _format_weather_card(responder.l10n, snap),
+        reply_markup=weather_card_kb(responder.l10n),
+        force_new=True,
         preserve_content=True,
     )
 

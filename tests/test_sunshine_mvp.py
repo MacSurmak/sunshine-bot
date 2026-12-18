@@ -44,6 +44,12 @@ from bot_core.application.digest_service import (
     sanitize_telegram_html,
     strip_rag_citations,
 )
+from bot_core.application.modifier_orchestrator import (
+    ModifierBundle,
+    ModifierKind,
+    ModifierOrchestrator,
+    ModifierPayload,
+)
 from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
@@ -56,6 +62,7 @@ from bot_core.infrastructure.clients.geo import (
 )
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
+    JsonValue,
     LlmClientError,
     LlmResponse,
     LlmToolCall,
@@ -79,6 +86,7 @@ from bot_core.presentation.handlers.sunshine import (
     cb_note_add,
     cb_place_confirm_alias,
     cb_place_pick_level,
+    msg_free_location_weather,
     msg_note_add_input,
     msg_place_add_location,
 )
@@ -221,7 +229,7 @@ def test_geo_daylight_delta_kp_and_world_city_catalog(tmp_path: Path) -> None:
 async def test_saved_places_crud_and_atomic_current_switch(
     db_manager: DatabaseManager,
 ) -> None:
-    """Adds DB places, auto-sets first as current, switches atomically, and blocks deleting last."""
+    """Adds DB places, auto-sets first as current, switches atomically, and deletes all including last."""
     async with db_manager.session_factory() as session:
         repo = SunshineRepository(session)
         assert await repo.list_places() == []
@@ -249,12 +257,10 @@ async def test_saved_places_crud_and_atomic_current_switch(
         assert added.name == "Сочи"
         assert await repo.delete_place(added.id) is True
 
-        # Delete until 1 remains, then verify deletion is denied
-        for p in (await repo.list_places())[1:]:
+        # Delete all places including the last remaining one
+        for p in await repo.list_places():
             assert await repo.delete_place(p.id) is True
-        remaining = await repo.list_places()
-        assert len(remaining) == 1
-        assert await repo.delete_place(remaining[0].id) is False
+        assert await repo.list_places() == []
 
 
 @pytest.mark.asyncio
@@ -1068,3 +1074,204 @@ def test_keyboard_button_placement_for_weather_notes_and_roles(
     ]
     assert not any("places_manage" in cb for cb in user_main_cbs)
     assert not any(":notes:" in cb for cb in user_main_cbs)
+
+
+@pytest.mark.asyncio
+async def test_digest_omits_duplicate_world_city_tool_reports_progress_and_season(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Verifies orchestrator omits legacy world-city tool, injects season, and emits progress."""
+    prompts_dir = tmp_path / "prompts_c20"
+    prompts_dir.mkdir()
+    (prompts_dir / "digest_planner.md").write_text("Planner prompt", encoding="utf-8")
+    (prompts_dir / "digest_writer.md").write_text("Writer prompt", encoding="utf-8")
+    space = _build_synthetic_space(tmp_path)
+
+    async with db_manager.session_factory() as session:
+        user_repo = UserRepository(session)
+        await user_repo.create(
+            telegram_id=5050,
+            username="partner",
+            full_name="Partner",
+            role=UserRole.USER,
+            lang="ru",
+            is_authorized=True,
+        )
+        await session.commit()
+
+    captured_tool_names: list[list[str]] = []
+    captured_user_prompts: list[str] = []
+
+    async def fake_complete(
+        messages: Sequence[ChatMessage],
+        *,
+        tools: Sequence[ToolSchema] | None = None,
+        use_web_search: bool = False,
+        use_knowledge: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+    ) -> LlmResponse:
+        _ = (use_web_search, use_knowledge, reasoning_effort, temperature)
+        if tools is not None:
+            names: list[str] = []
+            for tool_def in tools:
+                fn = tool_def.get("function")
+                if isinstance(fn, dict):
+                    names.append(str(fn.get("name", "")))
+            captured_tool_names.append(names)
+            if messages[-1].get("role") == "user":
+                captured_user_prompts.append(str(messages[1]["content"]))
+                return LlmResponse(
+                    content="",
+                    tool_calls=(
+                        LlmToolCall(
+                            call_id="c1",
+                            name="get_nickname_candidates",
+                            arguments={},
+                            raw_arguments="{}",
+                        ),
+                    ),
+                    finish_reason="tool_calls",
+                )
+            # Pick a valid offered word from the tool result message
+            last_tool_msg = json.loads(str(messages[-1]["content"]))
+            chosen = str(last_tool_msg["candidates"][0])
+            args: dict[str, JsonValue] = {
+                "base_word": chosen,
+                "display_word": chosen.capitalize(),
+                "talking_points": "1. Приветствие.",
+            }
+            return LlmResponse(
+                content="",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="c2",
+                        name="submit_plan",
+                        arguments=args,
+                        raw_arguments=json.dumps(args, ensure_ascii=False),
+                    ),
+                ),
+                finish_reason="tool_calls",
+            )
+        return LlmResponse(
+            content="Доброе утро, <b>Word000</b>! Сегодня мягкая зима.",
+            tool_calls=(),
+            finish_reason="stop",
+        )
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=fake_complete)
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock()
+    mock_weather.get_by_city = AsyncMock()
+    mock_weather.get_air_quality = AsyncMock(return_value=None)
+    mock_screen = MagicMock(spec=ScreenManager)
+    mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
+    mock_screen.push_screen = AsyncMock()
+
+    mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
+    mock_orchestrator.prefetch_bundle = AsyncMock(
+        return_value=ModifierBundle(
+            selected_kinds=(ModifierKind.WORLD_CITY,),
+            payloads=(
+                ModifierPayload(
+                    kind=ModifierKind.WORLD_CITY,
+                    heading="Точка мира",
+                    fact_line="Ушуая (AR): +8°C",
+                    summary_label="город мира: Ушуая (AR)",
+                ),
+            ),
+        )
+    )
+
+    service = DigestService(
+        session_factory=db_manager.session_factory,
+        weather_client=mock_weather,
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(prompts_dir),
+        screen_manager=mock_screen,
+        settings=test_settings,
+        nickname_space=space,
+        modifier_orchestrator=mock_orchestrator,
+    )
+
+    stages: list[str] = []
+
+    async def on_progress(msg: str) -> None:
+        stages.append(msg)
+
+    result = await service.generate_and_send_digest(5050, on_progress=on_progress)
+    assert result.used_fallback is False
+    assert all("get_random_world_city_weather" not in names for names in captured_tool_names)
+    assert any("сезон:" in prompt for prompt in captured_user_prompts)
+    assert any("Ушуая" in stage for stage in stages)
+    assert any("Писатель" in stage for stage in stages)
+
+    # Auto-recipient morning cron when target_telegram_id == 0 sends to active invited user 5050
+    await service.run_scheduled_morning_digest()
+    assert mock_screen.push_screen.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_free_location_pin_renders_weather_card(
+    db_manager: DatabaseManager,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Verifies sending a location pin outside FSM renders a preserved weather card."""
+
+    async with db_manager.session_factory() as session:
+        user = await UserRepository(session).create(
+            telegram_id=6060,
+            username="geo_pin",
+            full_name="Geo Pin",
+            role=UserRole.USER,
+            lang="ru",
+            is_authorized=True,
+        )
+        await session.commit()
+
+        mock_owm = MagicMock(spec=OpenWeatherClient)
+        mock_owm.get_by_coords = AsyncMock(
+            return_value=WeatherSnapshot(
+                label="Воробьёвы горы",
+                city_name="Москва",
+                temp_c=1,
+                feels_like_c=-1,
+                description="пасмурно",
+                wind_speed_ms=2,
+                wind_advice_key="calm",
+                humidity_pct=71,
+                pressure_hpa=1012,
+                sunrise_utc=None,
+                sunset_utc=None,
+                daylight_hm="7 ч 01 мин",
+                lat=55.7029,
+                lon=37.5308,
+            )
+        )
+        mock_geo = MagicMock(spec=ReverseGeocoderClient)
+        mock_geo.reverse_levels = AsyncMock(
+            return_value=[PlaceLevel(kind="spot", label="Воробьёвы горы")]
+        )
+        mock_responder = MagicMock(spec=Responder)
+        mock_responder.lang = "ru"
+        mock_responder.l10n = test_lexicon.get("ru")
+        mock_responder.show_screen = AsyncMock()
+
+        msg = MagicMock(spec=Message)
+        msg.location = Location(latitude=55.7029, longitude=37.5308)
+
+        await msg_free_location_weather(
+            msg,
+            session=session,
+            user=user,
+            openweather_client=mock_owm,
+            reverse_geocoder_client=mock_geo,
+            responder=mock_responder,
+        )
+        mock_owm.get_by_coords.assert_awaited_once()
+        assert mock_responder.show_screen.call_args.kwargs.get("preserve_content") is True
+        assert "Воробьёвы горы" in mock_responder.show_screen.call_args.args[0]
