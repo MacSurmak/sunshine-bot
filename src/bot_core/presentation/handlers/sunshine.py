@@ -92,7 +92,8 @@ from bot_core.presentation.states import NoteAddState, PlaceAddState
 
 router: Final[Router] = Router(name="sunshine")
 _COLLECTION_PAGE_SIZE: Final[int] = 4
-_PROGRESS_MAX_LINES: Final[int] = 8
+_PROGRESS_MAX_LINES: Final[int] = 30
+_PROGRESS_MAX_CHARS: Final[int] = 3900
 _PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
 
@@ -267,17 +268,57 @@ async def _render_notes_list(
     )
 
 
+def _build_progress_body(
+    headline: str,
+    progress_lines: list[str],
+    *,
+    max_chars: int = _PROGRESS_MAX_CHARS,
+) -> str:
+    """Formats headline plus as many recent progress lines as fit within Telegram's limit."""
+    recent = progress_lines[-_PROGRESS_MAX_LINES:]
+    kept: list[str] = []
+    used = len(headline)
+    for line in reversed(recent):
+        extra = (2 if not kept else 1) + len(line)
+        if used + extra > max_chars:
+            break
+        kept.append(line)
+        used += extra
+    if not kept:
+        return headline[:max_chars]
+    kept.reverse()
+    return f"{headline}\n\n" + "\n".join(kept)
+
+
+async def _finalize_profiling_message(
+    *,
+    status_msg: Message | None,
+    responder: Responder,
+    chat_id: int,
+    headline: str,
+    progress_lines: list[str],
+) -> None:
+    """Preserves the live profiling trace permanently in place (falling back to a notice)."""
+    final_body = _build_progress_body(headline, progress_lines)
+    if status_msg is not None:
+        try:
+            await status_msg.edit_text(final_body)
+            return
+        except TelegramAPIError as exc:
+            logger.debug("Final profiling edit skipped: {}", exc)
+    await responder.send_to(chat_id=chat_id, text=final_body)
+
+
 async def _run_admin_test_digest(
     *,
     user: User,
     digest_service: DigestService,
     responder: Responder,
-    force_new: bool = False,
 ) -> None:
-    """Generates and sends a test digest to the admin with live concise progress updates."""
+    """Generates and sends a test digest to the admin with a permanent live profiling log."""
     started_at = time.monotonic()
     header = responder.l10n.sunshine.test_digest_generating
-    status_msg = await responder.show_screen(header, force_new=force_new)
+    status_msg = await responder.send_to(chat_id=user.telegram_id, text=header)
     progress_lines: list[str] = []
 
     async def _on_progress(stage: str) -> None:
@@ -290,8 +331,7 @@ async def _run_admin_test_digest(
         )
         if status_msg is None:
             return
-        visible = progress_lines[-_PROGRESS_MAX_LINES:]
-        body = f"{header}\n\n" + "\n".join(visible)
+        body = _build_progress_body(header, progress_lines)
         try:
             await status_msg.edit_text(body)
         except TelegramAPIError as exc:
@@ -304,11 +344,15 @@ async def _run_admin_test_digest(
         )
     except (BotCoreError, SQLAlchemyError, TelegramAPIError, ValueError, OSError) as exc:
         logger.exception("Manual test digest failed")
-        await responder.show_screen(
-            responder.l10n.sunshine.test_digest_failed.format(error=html.escape(str(exc))),
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-            preserve_content=True,
+        failed_headline = responder.l10n.sunshine.test_digest_failed.format(
+            error=html.escape(str(exc)),
+        )
+        await _finalize_profiling_message(
+            status_msg=status_msg,
+            responder=responder,
+            chat_id=user.telegram_id,
+            headline=failed_headline,
+            progress_lines=progress_lines,
         )
         return
 
@@ -319,7 +363,13 @@ async def _run_admin_test_digest(
         source=html.escape(result.word_source),
         elapsed_sec=total_sec,
     )
-    await responder.send_to(chat_id=user.telegram_id, text=summary_text)
+    await _finalize_profiling_message(
+        status_msg=status_msg,
+        responder=responder,
+        chat_id=user.telegram_id,
+        headline=summary_text,
+        progress_lines=progress_lines,
+    )
 
 
 @router.message(Command("weather"))
@@ -1074,7 +1124,6 @@ async def cmd_test_digest(
         user=user,
         digest_service=digest_service,
         responder=responder,
-        force_new=True,
     )
 
 
@@ -1099,7 +1148,6 @@ async def cb_test_digest(
         user=user,
         digest_service=digest_service,
         responder=responder,
-        force_new=False,
     )
 
 

@@ -101,6 +101,26 @@ class ClimateAnomalySnapshot:
 
 
 @dataclass(frozen=True)
+class HistoricalDayWeather:
+    """Historical daily weather summary for a specific past date and coordinate."""
+
+    target_date: date
+    temp_mean_c: float
+    temp_max_c: float | None
+    temp_min_c: float | None
+    precipitation_mm: float | None
+
+    def to_russian_summary(self) -> str:
+        """Formats concise Russian historical weather metrics for LLM context."""
+        parts: list[str] = [f"средняя {self.temp_mean_c:+.1f}°C"]
+        if self.temp_max_c is not None and self.temp_min_c is not None:
+            parts.append(f"от {self.temp_min_c:+.1f}°C до {self.temp_max_c:+.1f}°C")
+        if self.precipitation_mm is not None and self.precipitation_mm > 0.0:
+            parts.append(f"осадки {self.precipitation_mm:.1f} мм")
+        return ", ".join(parts)
+
+
+@dataclass(frozen=True)
 class EarthNewsItem:
     """Single verified scientific news item parsed from an authoritative RSS/Atom feed."""
 
@@ -266,6 +286,77 @@ class ClimateAnomalyClient:
         if len(matching) < _CLIMATE_MIN_SAMPLES:
             return None
         return statistics.fmean(matching), len(matching)
+
+    async def fetch_day_weather(
+        self,
+        *,
+        lat: float,
+        lon: float,
+        target_date: date,
+        today: date,
+    ) -> HistoricalDayWeather | None:
+        """Fetches historical daily weather for a past `target_date` via Open-Meteo Archive."""
+        if target_date >= today:
+            return None
+        iso_day = target_date.isoformat()
+        params: dict[str, str | float] = {
+            "latitude": round(lat, 4),
+            "longitude": round(lon, 4),
+            "start_date": iso_day,
+            "end_date": iso_day,
+            "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,precipitation_sum",
+            "timezone": "auto",
+        }
+        try:
+            response = await self._http.get(
+                _OPEN_METEO_ARCHIVE_URL,
+                params=params,
+                timeout=self._timeout_sec,
+            )
+        except httpx.HTTPError as exc:
+            logger.debug("Open-Meteo historical day fetch skipped: {}", exc)
+            return None
+
+        if response.status_code != HTTPStatus.OK:
+            logger.debug("Open-Meteo historical day returned HTTP {}", response.status_code)
+            return None
+
+        return _extract_historical_day(response, target_date)
+
+
+def _first_daily_float(daily: dict[str, _JsonValue], key: str) -> float | None:
+    raw_list = daily.get(key)
+    if not isinstance(raw_list, list) or not raw_list:
+        return None
+    val = raw_list[0]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val)
+
+
+def _extract_historical_day(
+    response: httpx.Response,
+    target_date: date,
+) -> HistoricalDayWeather | None:
+    try:
+        payload: _JsonValue = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    daily = payload.get("daily")
+    if not isinstance(daily, dict):
+        return None
+    mean_c = _first_daily_float(daily, "temperature_2m_mean")
+    if mean_c is None:
+        return None
+    return HistoricalDayWeather(
+        target_date=target_date,
+        temp_mean_c=round(mean_c, 1),
+        temp_max_c=_first_daily_float(daily, "temperature_2m_max"),
+        temp_min_c=_first_daily_float(daily, "temperature_2m_min"),
+        precipitation_mm=_first_daily_float(daily, "precipitation_sum"),
+    )
 
 
 class EarthNewsClient:

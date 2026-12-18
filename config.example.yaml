@@ -67,6 +67,13 @@ digest:
   explore_count: 15
   history_context_days: 12
 
+immich:
+  # Optional Phase 2A shared-album photo memory modifier (CT 112 Immich :2283)
+  enabled: false
+  base_url: "http://192.168.40.192:2283"
+  album_id: ""
+  timeout_sec: 15
+
 throttling:
   callback_lock_ms: 500
   message_window_sec: 3

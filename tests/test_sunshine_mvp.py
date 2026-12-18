@@ -39,12 +39,15 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Location, Message, TelegramObject
 
 from bot_core.application.digest_service import (
+    DigestDeliveryResult,
     DigestService,
+    ProgressCallback,
     build_sampler_state,
     sanitize_telegram_html,
     strip_rag_citations,
 )
 from bot_core.application.modifier_orchestrator import (
+    DigestPhoto,
     ModifierBundle,
     ModifierKind,
     ModifierOrchestrator,
@@ -53,7 +56,7 @@ from bot_core.application.modifier_orchestrator import (
 from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
-from bot_core.domain.sunshine import DigestReaction, DigestType
+from bot_core.domain.sunshine import DailyDigest, DigestReaction, DigestType
 from bot_core.infrastructure.clients.geo import (
     WorldCityCatalog,
     compute_daylight_delta_minutes,
@@ -83,6 +86,8 @@ from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 from bot_core.lexicon.loader import LexiconRegistry
 from bot_core.presentation.callbacks import PlaceLevelCb
 from bot_core.presentation.handlers.sunshine import (
+    _build_progress_body,
+    _run_admin_test_digest,
     cb_note_add,
     cb_place_confirm_alias,
     cb_place_pick_level,
@@ -1065,6 +1070,7 @@ def test_keyboard_button_placement_for_weather_notes_and_roles(
     ]
     assert any("places_manage" in cb for cb in admin_main_cbs)
     assert any(":notes:" in cb for cb in admin_main_cbs)
+    assert not any("test_digest" in cb for cb in admin_main_cbs)
 
     user_main_cbs = [
         btn.callback_data
@@ -1275,3 +1281,197 @@ async def test_free_location_pin_renders_weather_card(
         mock_owm.get_by_coords.assert_awaited_once()
         assert mock_responder.show_screen.call_args.kwargs.get("preserve_content") is True
         assert "Воробьёвы горы" in mock_responder.show_screen.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in_place(
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Profiling log is created via send_to (never show_screen) and finalized in place."""
+    admin_user = MagicMock()
+    admin_user.telegram_id = 777
+
+    status_msg = MagicMock()
+    status_msg.edit_text = AsyncMock()
+
+    responder = MagicMock()
+    responder.l10n = test_lexicon.get("ru")
+    responder.send_to = AsyncMock(return_value=status_msg)
+    responder.show_screen = AsyncMock()
+
+    async def fake_generate(
+        telegram_id: int,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> DigestDeliveryResult:
+        assert telegram_id == 777
+        if on_progress is not None:
+            await on_progress("Собрал погоду")
+            await on_progress("Модификаторы: фото Immich")
+        return DigestDeliveryResult(
+            digest_id=1,
+            base_word="компас",
+            display_word="Компас мой",
+            word_source="explore",
+            html_text="Доброе утро!",
+            used_fallback=False,
+        )
+
+    digest_service = MagicMock(spec=DigestService)
+    digest_service.generate_and_send_digest = AsyncMock(side_effect=fake_generate)
+
+    await _run_admin_test_digest(
+        user=admin_user,
+        digest_service=digest_service,
+        responder=responder,
+    )
+
+    responder.show_screen.assert_not_awaited()
+    responder.send_to.assert_awaited_once()
+    assert status_msg.edit_text.await_count == 3
+    final_text = str(status_msg.edit_text.await_args_list[-1].args[0])
+    assert "Компас мой" in final_text
+    assert "Собрал погоду" in final_text
+    assert "фото Immich" in final_text
+
+
+@pytest.mark.asyncio
+async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Sends standalone photo notice before push_screen and persists immich_asset_id in weather_json."""
+    prompts_dir = tmp_path / "prompts_c21"
+    prompts_dir.mkdir()
+    (prompts_dir / "digest_planner.md").write_text("Planner prompt", encoding="utf-8")
+    (prompts_dir / "digest_writer.md").write_text("Writer prompt", encoding="utf-8")
+    space = _build_synthetic_space(tmp_path)
+
+    async with db_manager.session_factory() as session:
+        user_repo = UserRepository(session)
+        await user_repo.create(
+            telegram_id=6060,
+            username="partner",
+            full_name="Partner",
+            role=UserRole.USER,
+            lang="ru",
+            is_authorized=True,
+        )
+        await session.commit()
+
+    async def fake_complete(
+        messages: Sequence[ChatMessage],
+        *,
+        tools: Sequence[ToolSchema] | None = None,
+        use_web_search: bool = False,
+        use_knowledge: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+    ) -> LlmResponse:
+        _ = (use_web_search, use_knowledge, reasoning_effort, temperature)
+        if tools is not None:
+            if messages[-1].get("role") == "user":
+                return LlmResponse(
+                    content="",
+                    tool_calls=(
+                        LlmToolCall(
+                            call_id="c1",
+                            name="get_nickname_candidates",
+                            arguments={},
+                            raw_arguments="{}",
+                        ),
+                    ),
+                    finish_reason="tool_calls",
+                )
+            last_tool_msg = json.loads(str(messages[-1]["content"]))
+            chosen = str(last_tool_msg["candidates"][0])
+            args: dict[str, JsonValue] = {
+                "base_word": chosen,
+                "display_word": chosen.capitalize(),
+                "talking_points": "1. Приветствие и фото.",
+            }
+            return LlmResponse(
+                content="",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="c2",
+                        name="submit_plan",
+                        arguments=args,
+                        raw_arguments=json.dumps(args, ensure_ascii=False),
+                    ),
+                ),
+                finish_reason="tool_calls",
+            )
+        return LlmResponse(
+            content="<b>Word000</b>, доброе утро! Вспомнил наш летний снимок.",
+            tool_calls=(),
+            finish_reason="stop",
+        )
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=fake_complete)
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock()
+    mock_weather.get_by_city = AsyncMock()
+    mock_weather.get_air_quality = AsyncMock(return_value=None)
+    mock_screen = MagicMock(spec=ScreenManager)
+    mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
+    mock_screen.send_photo_notice = AsyncMock()
+    mock_screen.push_screen = AsyncMock()
+
+    mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
+    mock_orchestrator.prefetch_bundle = AsyncMock(
+        return_value=ModifierBundle(
+            selected_kinds=(ModifierKind.IMMICH_MEMORY,),
+            payloads=(
+                ModifierPayload(
+                    kind=ModifierKind.IMMICH_MEMORY,
+                    heading="Фотовоспоминание",
+                    fact_line="Дата съёмки: 14 июля 2024",
+                    summary_label="фото Immich (Парк Горького)",
+                ),
+            ),
+            photo=DigestPhoto(
+                asset_id="asset-xyz-123",
+                image_bytes=b"\xff\xd8\xffPHOTO",
+                filename="memory_asset-xy.jpg",
+                caption="📸 14.07.2024 · Парк Горького",
+            ),
+        )
+    )
+
+    service = DigestService(
+        session_factory=db_manager.session_factory,
+        weather_client=mock_weather,
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(prompts_dir),
+        screen_manager=mock_screen,
+        settings=test_settings,
+        nickname_space=space,
+        modifier_orchestrator=mock_orchestrator,
+    )
+
+    result = await service.generate_and_send_digest(6060)
+    assert result.used_fallback is False
+    mock_screen.send_photo_notice.assert_awaited_once()
+    photo_kwargs = mock_screen.send_photo_notice.await_args.kwargs
+    assert photo_kwargs["chat_id"] == 6060
+    assert photo_kwargs["caption"] == "📸 14.07.2024 · Парк Горького"
+    mock_screen.push_screen.assert_awaited_once()
+
+    async with db_manager.session_factory() as session:
+        stored = await session.get(DailyDigest, result.digest_id)
+        assert stored is not None
+        parsed_weather = json.loads(stored.weather_json)
+        assert parsed_weather["immich_asset_id"] == "asset-xyz-123"
+
+
+def test_build_progress_body_respects_telegram_char_limit() -> None:
+    """Truncates oldest progress lines so edit_text never exceeds Telegram's 4096-char limit."""
+    lines = [f"• {idx}с · " + ("x" * 180) for idx in range(30)]
+    body = _build_progress_body("Headline", lines, max_chars=600)
+    assert len(body) <= 600
+    assert body.startswith("Headline")
+    assert "• 29с ·" in body

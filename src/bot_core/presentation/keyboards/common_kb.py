@@ -1,8 +1,8 @@
 """Core user navigation inline keyboard builders.
 
 Responsibility:
-    Builds the main menu (including sunshine-bot feature buttons and 1-click admin
-    test digest button), language selector, and back-to-main inline keyboards
+    Builds the main menu (including sunshine-bot feature buttons), language selector,
+    and back-to-main inline keyboards
     strictly from `LexiconSchema` and typed `CallbackData`.
 
 Invariants:
@@ -63,10 +63,6 @@ def main_menu_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup
         )
         rows.append(
             [
-                InlineKeyboardButton(
-                    text=l10n.sunshine.btn_test_digest,
-                    callback_data=SunshineCb(action="test_digest").pack(),
-                ),
                 InlineKeyboardButton(
                     text=l10n.common.btn_admin,
                     callback_data=AdminCb(action="panel").pack(),

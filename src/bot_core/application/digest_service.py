@@ -49,11 +49,17 @@ from html.parser import HTMLParser
 from typing import Final
 
 from aiogram.exceptions import TelegramAPIError
+from aiogram.types import BufferedInputFile
 from loguru import logger
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from bot_core.application.modifier_orchestrator import ModifierBundle, ModifierOrchestrator
+from bot_core.application.modifier_orchestrator import (
+    MONTHS_GENITIVE_RU,
+    WEEKDAYS_RU,
+    ModifierBundle,
+    ModifierOrchestrator,
+)
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.sunshine import (
@@ -140,30 +146,8 @@ _WRITER_PROMPT_NAME: Final[str] = "digest_writer"
 
 type ProgressCallback = Callable[[str], Awaitable[None]]
 
-_WEEKDAYS_RU: Final[tuple[str, ...]] = (
-    "понедельник",
-    "вторник",
-    "среда",
-    "четверг",
-    "пятница",
-    "суббота",
-    "воскресенье",
-)
-
-_MONTHS_GENITIVE_RU: Final[tuple[str, ...]] = (
-    "января",
-    "февраля",
-    "марта",
-    "апреля",
-    "мая",
-    "июня",
-    "июля",
-    "августа",
-    "сентября",
-    "октября",
-    "ноября",
-    "декабря",
-)
+_WEEKDAYS_RU: Final[tuple[str, ...]] = WEEKDAYS_RU
+_MONTHS_GENITIVE_RU: Final[tuple[str, ...]] = MONTHS_GENITIVE_RU
 
 _SEASONS_RU: Final[tuple[str, ...]] = (
     "зима",
@@ -1044,15 +1028,20 @@ class DigestService:
         modifier_bundle: ModifierBundle | None,
     ) -> DigestDeliveryResult:
         """Persists shortlist log + digest record and pushes the Telegram screen."""
-        weather_json = json.dumps(
-            {
-                "snapshots": [snap.model_dump(mode="json") for snap in weather_ctx.all_snapshots],
-                "modifiers": (
-                    list(modifier_bundle.active_kind_values) if modifier_bundle is not None else []
-                ),
-            },
-            ensure_ascii=False,
+        weather_payload: dict[str, JsonValue] = {
+            "snapshots": [snap.model_dump(mode="json") for snap in weather_ctx.all_snapshots],
+            "modifiers": (
+                list(modifier_bundle.active_kind_values) if modifier_bundle is not None else []
+            ),
+        }
+        deliver_photo = (
+            modifier_bundle.photo
+            if not used_fallback and modifier_bundle is not None
+            else None
         )
+        if deliver_photo is not None:
+            weather_payload["immich_asset_id"] = deliver_photo.asset_id
+        weather_json = json.dumps(weather_payload, ensure_ascii=False)
         async with self._session_factory() as session:
             sunshine_repo = SunshineRepository(session)
             for batch in offered_batches:
@@ -1075,6 +1064,22 @@ class DigestService:
             if used_fallback
             else digest_reaction_kb(l10n, digest_id=digest_id, is_admin=is_admin)
         )
+        if deliver_photo is not None:
+            try:
+                await self._screen_manager.send_photo_notice(
+                    chat_id=telegram_id,
+                    photo=BufferedInputFile(
+                        deliver_photo.image_bytes,
+                        filename=deliver_photo.filename,
+                    ),
+                    caption=deliver_photo.caption if deliver_photo.caption else None,
+                )
+            except TelegramAPIError as exc:
+                logger.warning(
+                    "Immich photo notice skipped for telegram_id={}: {}",
+                    telegram_id,
+                    exc,
+                )
         await self._screen_manager.push_screen(
             chat_id=telegram_id,
             text=html_text,

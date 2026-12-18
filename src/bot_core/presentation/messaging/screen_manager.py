@@ -440,6 +440,27 @@ class ScreenManager:
         """Sends a standalone non-interactive notification (no buttons, does not alter active screen)."""
         return await self._safe_send(chat_id=chat_id, text=text, reply_markup=None)
 
+    async def send_photo_notice(
+        self,
+        *,
+        chat_id: int,
+        photo: str | InputFile,
+        caption: str | None = None,
+    ) -> Message | None:
+        """Sends a standalone permanent photo without altering the chat's active screen."""
+        safe_caption = (
+            caption[:_TELEGRAM_CAPTION_LIMIT]
+            if caption is not None and len(caption) > _TELEGRAM_CAPTION_LIMIT
+            else caption
+        )
+        return await self._send_media_once(
+            chat_id=chat_id,
+            photo=photo,
+            document=None,
+            caption=safe_caption,
+            reply_markup=None,
+        )
+
     def lexicon_for(self, lang: str | None) -> LexiconSchema:
         """Returns the typed LexiconSchema for an explicit language code."""
         return self._lexicon.get(lang)
