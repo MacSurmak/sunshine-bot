@@ -717,6 +717,8 @@ async def cb_digest_reaction(
     await responder.show_screen(
         f"{digest.html_text}\n\n<i>{confirmation}</i>",
         reply_markup=post_reaction_kb(responder.l10n, is_admin=user.is_admin),
+        preserve_content=True,
+        allow_edit_preserved=True,
     )
 
 

@@ -48,11 +48,22 @@ from bot_core.presentation.messaging.splitter import split_html_text
 
 _NOT_MODIFIED_MARKER: Final[str] = "message is not modified"
 _TELEGRAM_CAPTION_LIMIT: Final[int] = 1024
+_KEEP_SUFFIX: Final[str] = ":keep"
 
 
 def _is_media_message(msg: Message) -> bool:
     """Returns True when a Telegram Message carries photo/document/video/audio media."""
     return bool(msg.photo or msg.document or msg.video or msg.audio or msg.animation)
+
+
+def _parse_screen_record(raw: bytes | str | None) -> tuple[int | None, bool]:
+    """Parses `<msg_id>` or `<msg_id>:keep` from Redis, failing fast on invalid values."""
+    if raw is None:
+        return None, False
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    if text.endswith(_KEEP_SUFFIX):
+        return int(text[: -len(_KEEP_SUFFIX)]), True
+    return int(text), False
 
 
 class ScreenManager:
@@ -86,24 +97,51 @@ class ScreenManager:
             await repo.set_active(telegram_id, is_active=False)
             await session.commit()
 
-    async def _load_screen_msg_id(self, chat_id: int) -> int | None:
-        """Reads the active interactive screen message ID from internal Redis."""
+    async def _load_screen_state(self, chat_id: int) -> tuple[int | None, bool]:
+        """Reads the active screen message ID and `preserve_content` flag from Redis."""
         raw: bytes | str | None = await self._redis.get(RedisKeys.active_screen(chat_id))
-        if raw is None:
-            return None
-        return int(raw)
+        return _parse_screen_record(raw)
 
-    async def _save_screen_msg_id(self, chat_id: int, msg_id: int | None) -> None:
-        """Persists the active screen message ID in AOF-backed Redis."""
+    async def _save_screen_state(
+        self,
+        chat_id: int,
+        msg_id: int | None,
+        *,
+        preserve_content: bool = False,
+    ) -> None:
+        """Persists the active screen message ID and optional `:keep` marker in Redis."""
         key = RedisKeys.active_screen(chat_id)
         if msg_id is None:
             await self._redis.delete(key)
             return
-        await self._redis.set(key, str(msg_id))
+        value = f"{msg_id}{_KEEP_SUFFIX}" if preserve_content else str(msg_id)
+        await self._redis.set(key, value)
 
-    async def _retire_previous(self, chat_id: int, previous_msg_id: int | None) -> None:
-        """Deletes the previous screen message; strips buttons if older than 48h."""
+    async def _strip_reply_markup(self, chat_id: int, message_id: int) -> None:
+        """Removes inline keyboard buttons while preserving the message text in history."""
+        try:
+            await self._bot.edit_message_reply_markup(
+                chat_id=chat_id,
+                message_id=message_id,
+                reply_markup=None,
+            )
+        except TelegramForbiddenError:
+            await self._mark_inactive(chat_id)
+        except TelegramBadRequest as exc:
+            logger.debug("Markup strip skipped for {}: {}", message_id, exc)
+
+    async def _retire_previous(
+        self,
+        chat_id: int,
+        previous_msg_id: int | None,
+        *,
+        preserve_content: bool = False,
+    ) -> None:
+        """Retires the prior screen: strips only buttons if preserved, else deletes."""
         if previous_msg_id is None:
+            return
+        if preserve_content:
+            await self._strip_reply_markup(chat_id, previous_msg_id)
             return
         try:
             await self._bot.delete_message(chat_id=chat_id, message_id=previous_msg_id)
@@ -126,14 +164,7 @@ class ScreenManager:
             except TelegramBadRequest as retry_exc:
                 logger.debug("Retry delete failed for {}: {}", previous_msg_id, retry_exc)
 
-        try:
-            await self._bot.edit_message_reply_markup(
-                chat_id=chat_id,
-                message_id=previous_msg_id,
-                reply_markup=None,
-            )
-        except TelegramBadRequest as exc:
-            logger.debug("Fallback markup strip skipped for {}: {}", previous_msg_id, exc)
+        await self._strip_reply_markup(chat_id, previous_msg_id)
 
     async def _safe_send(
         self,
@@ -307,6 +338,8 @@ class ScreenManager:
         force_new: bool = False,
         photo: str | InputFile | None = None,
         document: str | InputFile | None = None,
+        preserve_content: bool = False,
+        allow_edit_preserved: bool = False,
     ) -> Message | None:
         """Renders the single active interactive screen (text, photo, or document) for `chat_id`."""
         if photo is not None and document is not None:
@@ -316,11 +349,12 @@ class ScreenManager:
         has_media = photo is not None or document is not None
 
         async with self._get_lock(chat_id):
-            prev_id = await self._load_screen_msg_id(chat_id)
+            prev_id, prev_keep = await self._load_screen_state(chat_id)
 
             can_edit = (
                 not force_new
                 and not has_media
+                and (not prev_keep or allow_edit_preserved)
                 and source_callback is not None
                 and isinstance(source_callback.message, Message)
                 and not _is_media_message(source_callback.message)
@@ -336,11 +370,16 @@ class ScreenManager:
                     reply_markup=reply_markup,
                 )
                 if edited:
-                    if prev_id != target_msg_id:
-                        await self._save_screen_msg_id(chat_id, target_msg_id)
+                    next_keep = preserve_content or prev_keep
+                    if prev_id != target_msg_id or next_keep != prev_keep:
+                        await self._save_screen_state(
+                            chat_id,
+                            target_msg_id,
+                            preserve_content=next_keep,
+                        )
                     return None
 
-            await self._retire_previous(chat_id, prev_id)
+            await self._retire_previous(chat_id, prev_id, preserve_content=prev_keep)
             if (
                 source_callback is not None
                 and isinstance(source_callback.message, Message)
@@ -364,7 +403,11 @@ class ScreenManager:
                 )
 
             if sent is not None:
-                await self._save_screen_msg_id(chat_id, sent.message_id)
+                await self._save_screen_state(
+                    chat_id,
+                    sent.message_id,
+                    preserve_content=preserve_content,
+                )
             return sent
 
     async def push_screen(
@@ -375,6 +418,7 @@ class ScreenManager:
         reply_markup: InlineKeyboardMarkup | None = None,
         photo: str | InputFile | None = None,
         document: str | InputFile | None = None,
+        preserve_content: bool = False,
     ) -> Message | None:
         """Pushes a background/cron interactive screen, retiring any prior active screen."""
         return await self.show_screen(
@@ -384,6 +428,7 @@ class ScreenManager:
             force_new=True,
             photo=photo,
             document=document,
+            preserve_content=preserve_content,
         )
 
     async def send_notice(
@@ -439,6 +484,8 @@ class Responder:
         force_new: bool = False,
         photo: str | InputFile | None = None,
         document: str | InputFile | None = None,
+        preserve_content: bool = False,
+        allow_edit_preserved: bool = False,
     ) -> Message | None:
         """Renders the active bottom screen (text, photo, or document) for the current chat."""
         return await self._screen_manager.show_screen(
@@ -449,6 +496,8 @@ class Responder:
             force_new=force_new,
             photo=photo,
             document=document,
+            preserve_content=preserve_content,
+            allow_edit_preserved=allow_edit_preserved,
         )
 
     async def send_to(

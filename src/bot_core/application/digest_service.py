@@ -992,6 +992,7 @@ class DigestService:
             chat_id=telegram_id,
             text=html_text,
             reply_markup=reply_markup,
+            preserve_content=True,
         )
         logger.info(
             "Delivered {} digest id={} to telegram_id={} word={} ({}) fallback={}",
