@@ -59,6 +59,7 @@ from bot_core.infrastructure.clients.geo import (
 )
 from bot_core.infrastructure.clients.llm import OpenWebUiClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
+from bot_core.infrastructure.clients.searxng import SearxngClient
 from bot_core.infrastructure.crypto.fernet import FernetVault
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.health.server import HealthServer
@@ -245,6 +246,12 @@ def _build_sunshine_bundle(
     geo_client = GeoTelemetryClient(http_client=http_client)
     nickname_space = _load_optional_nickname_space(settings.digest.space_path)
     world_cities = _load_optional_world_cities(settings.digest.world_cities_path)
+    searxng_url = settings.llm.searxng_url.strip()
+    searxng_client = (
+        SearxngClient(http_client=http_client, base_url=searxng_url)
+        if searxng_url
+        else None
+    )
     digest_service = DigestService(
         session_factory=session_factory,
         weather_client=openweather_client,
@@ -255,6 +262,7 @@ def _build_sunshine_bundle(
         nickname_space=nickname_space,
         geo_client=geo_client,
         world_cities=world_cities,
+        searxng_client=searxng_client,
     )
     return _SunshineBundle(
         openweather_client=openweather_client,

@@ -80,6 +80,7 @@ from bot_core.infrastructure.clients.openweather import (
     WeatherClientError,
     WeatherSnapshot,
 )
+from bot_core.infrastructure.clients.searxng import SearxngClient, SearxngClientError
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
 from bot_core.infrastructure.nicknames.sampler import (
@@ -101,6 +102,7 @@ from bot_core.presentation.keyboards.sunshine_kb import digest_reaction_kb
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 _MAX_RESAMPLE_CALLS: Final[int] = 3
+_MAX_WEB_SEARCH_CALLS: Final[int] = 2
 _MAX_LLM_CALL_ATTEMPTS: Final[int] = 3
 _MAX_WRITER_ATTEMPTS: Final[int] = 3
 _MAX_PLANNER_RUN_ATTEMPTS: Final[int] = 2
@@ -202,6 +204,31 @@ _PLANNER_TOOLS: Final[tuple[ToolSchema, ...]] = (
                     },
                 },
                 "required": ["base_word", "display_word", "talking_points"],
+                "additionalProperties": False,
+            },
+        },
+    },
+)
+
+_SEARCH_WEB_TOOLS: Final[tuple[ToolSchema, ...]] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "search_web",
+            "description": (
+                "Выполняет быстрый веб-поиск через локальный SearXNG и возвращает короткие "
+                "сниппеты (заголовок, ссылка, фрагмент). Используй для проверки свежей новости "
+                "из наук о Земле или космоса."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Короткий точный поисковый запрос.",
+                    },
+                },
+                "required": ["query"],
                 "additionalProperties": False,
             },
         },
@@ -586,6 +613,7 @@ class DigestService:
         nickname_space: NicknameSpace | None,
         geo_client: GeoTelemetryClient | None = None,
         world_cities: WorldCityCatalog | None = None,
+        searxng_client: SearxngClient | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._weather = weather_client
@@ -596,6 +624,7 @@ class DigestService:
         self._space = nickname_space
         self._geo = geo_client
         self._world_cities = world_cities
+        self._searxng = searxng_client
 
     async def _fetch_place_weather(self, place: SavedPlace) -> WeatherSnapshot:
         """Fetches weather for a DB-backed `SavedPlace` by coordinates or city query."""
@@ -798,6 +827,86 @@ class DigestService:
             logger.error("Planner prompt load failed: {}", exc)
             return None
 
+    def _execute_nickname_candidates(
+        self,
+        *,
+        base_state: SamplerState,
+        sampler_cfg: SamplerConfig,
+        session_excluded: set[int],
+        offered_sources: dict[str, str],
+        offered_batches: list[list[str]],
+        candidate_calls: int,
+    ) -> tuple[dict[str, JsonValue] | None, int]:
+        """Samples a blind shortlist batch and updates session tracking state."""
+        if candidate_calls >= _MAX_RESAMPLE_CALLS:
+            return (
+                {
+                    "error": (
+                        "Достигнут лимит перегенераций списка. Выбери одно слово "
+                        "из уже показанных кандидатов и вызови submit_plan."
+                    )
+                },
+                candidate_calls,
+            )
+        if self._space is None:
+            return None, candidate_calls
+        step_state = SamplerState(
+            shown_indices=base_state.shown_indices,
+            shown_age_days=base_state.shown_age_days,
+            likes=base_state.likes,
+            dislikes=base_state.dislikes,
+            session_excluded=frozenset(session_excluded),
+        )
+        try:
+            shortlist = sample_blind_shortlist(
+                self._space,
+                step_state,
+                sampler_cfg,
+                seed=secrets.randbits(63),
+            )
+        except SamplerError as exc:
+            logger.warning("Nickname sampler failed: {}", exc)
+            return None, candidate_calls
+
+        next_calls = candidate_calls + 1
+        for cand in shortlist.candidates:
+            session_excluded.add(cand.index)
+        offered_sources.update(shortlist.source_by_word)
+        batch_words = list(shortlist.blind_words)
+        offered_batches.append(batch_words)
+        blind_json: list[JsonValue] = list(batch_words)
+        return (
+            {
+                "candidates": blind_json,
+                "resamples_remaining": _MAX_RESAMPLE_CALLS - next_calls,
+            },
+            next_calls,
+        )
+
+    async def _execute_search_web(
+        self,
+        arguments: dict[str, JsonValue],
+        search_calls_used: int,
+    ) -> tuple[dict[str, JsonValue], bool]:
+        """Executes native SearXNG `search_web` tool call and returns JSON payload + counted flag."""
+        if self._searxng is None:
+            return {"error": "Веб-поиск через SearXNG не настроен."}, False
+        if search_calls_used >= _MAX_WEB_SEARCH_CALLS:
+            return {"error": "Достигнут лимит поисковых запросов за один запуск."}, False
+        raw_query = arguments.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            return {"error": "Поле query должно быть непустой строкой."}, False
+        try:
+            snippets = await self._searxng.search(raw_query.strip())
+        except SearxngClientError as exc:
+            logger.warning("Native SearXNG search failed: {}", exc)
+            return {"error": "Поиск временно недоступен, продолжи без него."}, True
+        results: list[JsonValue] = [
+            {"title": item.title, "url": item.url, "snippet": item.snippet}
+            for item in snippets
+        ]
+        return {"results": results}, True
+
     async def _run_agent_loop(
         self,
         *,
@@ -832,18 +941,27 @@ class DigestService:
             {"role": "user", "content": user_prompt},
         ]
 
+        use_native_search = self._searxng is not None and self._settings.llm.enable_web_search
+        planner_tools: tuple[ToolSchema, ...] = (
+            (*_PLANNER_TOOLS, *_SEARCH_WEB_TOOLS) if use_native_search else _PLANNER_TOOLS
+        )
         session_excluded: set[int] = set(base_state.session_excluded)
         offered_sources: dict[str, str] = {}
         offered_batches: list[list[str]] = []
         candidate_calls = 0
+        search_calls = 0
         world_city_fact: str | None = None
 
         for step in range(1, self._settings.llm.max_tool_steps + 1):
-            use_web = step == 1 and self._settings.llm.enable_web_search
+            use_web = (
+                step == 1
+                and self._settings.llm.enable_web_search
+                and not use_native_search
+            )
             use_kb = step == 1 and bool(self._settings.llm.knowledge_collection_id.strip())
             response = await self._complete_with_retry(
                 messages,
-                tools=_PLANNER_TOOLS,
+                tools=planner_tools,
                 use_web_search=use_web,
                 use_knowledge=use_kb,
             )
@@ -862,55 +980,17 @@ class DigestService:
 
             for call in response.tool_calls:
                 if call.name == "get_nickname_candidates":
-                    if candidate_calls >= _MAX_RESAMPLE_CALLS:
-                        messages.append(
-                            make_tool_result_message(
-                                call.call_id,
-                                {
-                                    "error": (
-                                        "Достигнут лимит перегенераций списка. Выбери одно слово "
-                                        "из уже показанных кандидатов и вызови submit_plan."
-                                    )
-                                },
-                            )
-                        )
-                        continue
-
-                    step_state = SamplerState(
-                        shown_indices=base_state.shown_indices,
-                        shown_age_days=base_state.shown_age_days,
-                        likes=base_state.likes,
-                        dislikes=base_state.dislikes,
-                        session_excluded=frozenset(session_excluded),
+                    nick_payload, candidate_calls = self._execute_nickname_candidates(
+                        base_state=base_state,
+                        sampler_cfg=sampler_cfg,
+                        session_excluded=session_excluded,
+                        offered_sources=offered_sources,
+                        offered_batches=offered_batches,
+                        candidate_calls=candidate_calls,
                     )
-                    try:
-                        shortlist = sample_blind_shortlist(
-                            self._space,
-                            step_state,
-                            sampler_cfg,
-                            seed=secrets.randbits(63),
-                        )
-                    except SamplerError as exc:
-                        logger.warning("Nickname sampler failed: {}", exc)
+                    if nick_payload is None:
                         return None, offered_batches, offered_sources
-
-                    candidate_calls += 1
-                    for cand in shortlist.candidates:
-                        session_excluded.add(cand.index)
-                    offered_sources.update(shortlist.source_by_word)
-                    batch_words = list(shortlist.blind_words)
-                    offered_batches.append(batch_words)
-
-                    blind_json: list[JsonValue] = list(batch_words)
-                    messages.append(
-                        make_tool_result_message(
-                            call.call_id,
-                            {
-                                "candidates": blind_json,
-                                "resamples_remaining": _MAX_RESAMPLE_CALLS - candidate_calls,
-                            },
-                        )
-                    )
+                    messages.append(make_tool_result_message(call.call_id, nick_payload))
                     continue
 
                 if call.name == "get_random_world_city_weather":
@@ -918,6 +998,16 @@ class DigestService:
                     if city_fact is not None:
                         world_city_fact = city_fact
                     messages.append(make_tool_result_message(call.call_id, city_payload))
+                    continue
+
+                if call.name == "search_web":
+                    search_payload, counted = await self._execute_search_web(
+                        call.arguments,
+                        search_calls,
+                    )
+                    if counted:
+                        search_calls += 1
+                    messages.append(make_tool_result_message(call.call_id, search_payload))
                     continue
 
                 if call.name == "submit_plan":

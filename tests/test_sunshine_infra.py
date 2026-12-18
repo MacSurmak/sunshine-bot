@@ -30,6 +30,7 @@ from bot_core.infrastructure.clients.openweather import (
     WeatherNotFoundError,
     classify_wind_advice_key,
 )
+from bot_core.infrastructure.clients.searxng import SearxngClient, SearxngClientError
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
@@ -252,3 +253,37 @@ def test_nickname_sampler_blind_shortlist(tmp_path: Path) -> None:
     explore_n = sum(1 for src in batch.source_by_word.values() if src == SOURCE_EXPLORE)
     assert taste_n == 15
     assert explore_n == 15
+
+
+@pytest.mark.asyncio
+async def test_searxng_client_parses_snippets_and_raises_on_http_error() -> None:
+    """SearxngClient parses compact JSON snippets and fails fast on HTTP errors."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("q") == "fail":
+            return httpx.Response(503, text="backend unavailable")
+        assert request.url.path == "/search"
+        assert request.url.params.get("format") == "json"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "ESA CryoSat update",
+                        "url": "https://example.org/cryosat",
+                        "content": "  Antarctic ice sheet mapping   milestone.  ",
+                    },
+                    {"title": "", "url": "https://example.org/empty", "content": ""},
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = SearxngClient(http_client=http_client, base_url="http://searxng.local:8080/")
+        hits = await client.search("cryosat antarctica", limit=3)
+        assert len(hits) == 1
+        assert hits[0].title == "ESA CryoSat update"
+        assert hits[0].snippet == "Antarctic ice sheet mapping milestone."
+
+        with pytest.raises(SearxngClientError):
+            await client.search("fail")

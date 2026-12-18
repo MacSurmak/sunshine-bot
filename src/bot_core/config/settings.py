@@ -155,6 +155,7 @@ class LlmSettings(_StrictModel):
     timeout_sec: int = Field(ge=10, le=300)
     max_tool_steps: int = Field(ge=2, le=12)
     enable_web_search: bool
+    searxng_url: str = ""
     knowledge_collection_id: str
     writer_reasoning_effort: str = "none"
     writer_temperature: float | None = Field(default=None, ge=0.0, le=2.0)

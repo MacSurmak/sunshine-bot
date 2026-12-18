@@ -62,6 +62,7 @@ from bot_core.infrastructure.clients.llm import (
     ToolSchema,
 )
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
+from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
@@ -159,7 +160,7 @@ def test_sanitize_telegram_html_handles_fences_markdown_and_broken_tags() -> Non
 
 def test_default_llm_settings_use_gemma4_and_none_effort(test_settings: Settings) -> None:
     """Default example config targets gemma4-thinking with canonical reasoning_effort='none'."""
-    assert test_settings.llm.model == "gemma4-thinking"
+    assert test_settings.llm.model == "gemma4"
     assert test_settings.llm.writer_reasoning_effort == "none"
     assert test_settings.llm.writer_temperature is None
 
@@ -701,3 +702,133 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
     assert len(state.likes) == 1
     assert len(state.dislikes) == 1
     assert space.word_to_index["word003"] in state.session_excluded
+
+
+@pytest.mark.asyncio
+async def test_digest_service_uses_native_searxng_tool_without_legacy_web_search(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """When SearxngClient is configured, Planner uses native `search_web` and disables legacy web_search."""
+    space = _build_synthetic_space(tmp_path)
+
+    async with db_manager.session_factory() as session:
+        user_repo = UserRepository(session)
+        await user_repo.create(
+            telegram_id=890,
+            username="native_search_user",
+            full_name="Native Search User",
+            role=UserRole.USER,
+            lang="ru",
+            is_authorized=True,
+        )
+        await session.commit()
+
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("Воробьёвы горы", -1))
+    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -8))
+    mock_weather.get_air_quality = AsyncMock(return_value=None)
+
+    mock_searxng = MagicMock(spec=SearxngClient)
+    mock_searxng.search = AsyncMock(
+        return_value=(
+            SearchSnippet(
+                title="Sentinel-2C launch",
+                url="https://example.org/sentinel",
+                snippet="Fresh optical imagery for global land mapping.",
+            ),
+        )
+    )
+
+    seen_candidates: list[str] = []
+    call_log: list[int] = []
+
+    async def native_complete(
+        messages: list[ChatMessage],
+        *,
+        tools: Sequence[ToolSchema] | None = None,
+        use_web_search: bool = False,
+        use_knowledge: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+    ) -> LlmResponse:
+        _ = (use_knowledge, reasoning_effort, temperature)
+        assert use_web_search is False
+        call_log.append(1)
+        step = len(call_log)
+        if step == 1:
+            assert tools is not None
+            tool_names = [
+                fn["name"]
+                for t in tools
+                if isinstance((fn := t.get("function")), dict)
+            ]
+            assert "search_web" in tool_names
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="ns_1",
+                        name="get_nickname_candidates",
+                        arguments={},
+                        raw_arguments="{}",
+                    ),
+                    LlmToolCall(
+                        call_id="ns_2",
+                        name="search_web",
+                        arguments={"query": "earth observation satellite news"},
+                        raw_arguments='{"query": "earth observation satellite news"}',
+                    ),
+                ),
+            )
+        if step == 2:
+            cand_payload = json.loads(str(messages[-2]["content"]))
+            search_payload = json.loads(str(messages[-1]["content"]))
+            assert search_payload["results"][0]["title"] == "Sentinel-2C launch"
+            seen_candidates.extend(cand_payload["candidates"])
+            chosen = seen_candidates[0]
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="ns_3",
+                        name="submit_plan",
+                        arguments={
+                            "base_word": chosen,
+                            "display_word": chosen,
+                            "talking_points": "1. Погода.\n2. Новость про Sentinel-2C.",
+                        },
+                        raw_arguments="{}",
+                    ),
+                ),
+            )
+        return LlmResponse(
+            content=f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\nНа Воробьёвых горах -1°C.",
+            finish_reason="stop",
+            tool_calls=(),
+        )
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=native_complete)
+
+    mock_screen = MagicMock(spec=ScreenManager)
+    mock_screen.lexicon_for.side_effect = test_lexicon.get
+    mock_screen.push_screen = AsyncMock(return_value=None)
+
+    service = DigestService(
+        session_factory=db_manager.session_factory,
+        weather_client=mock_weather,
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(_PROMPTS_DIR),
+        screen_manager=mock_screen,
+        settings=test_settings,
+        nickname_space=space,
+        searxng_client=mock_searxng,
+    )
+    result = await service.generate_and_send_digest(890)
+    assert result.used_fallback is False
+    mock_searxng.search.assert_awaited_once_with("earth observation satellite news")
