@@ -445,7 +445,8 @@ def _format_notes_lines(notes: list[ContextNote]) -> list[str]:
     for note in notes:
         when_parts: list[str] = []
         if note.event_date is not None:
-            when_parts.append(note.event_date.strftime("%d.%m.%Y"))
+            note_weekday = _WEEKDAYS_RU[note.event_date.weekday()]
+            when_parts.append(f"{note.event_date.strftime('%d.%m.%Y')} ({note_weekday})")
         if note.event_time is not None:
             when_parts.append(note.event_time.strftime("%H:%M"))
         when_str = " ".join(when_parts) if when_parts else "актуально сейчас"

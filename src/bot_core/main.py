@@ -59,7 +59,11 @@ from bot_core.infrastructure.clients.geo import (
     load_world_city_catalog,
 )
 from bot_core.infrastructure.clients.llm import OpenWebUiClient
-from bot_core.infrastructure.clients.modifiers import ClimateAnomalyClient, EarthNewsClient
+from bot_core.infrastructure.clients.modifiers import (
+    ClimateAnomalyClient,
+    EarthNewsClient,
+    WikiSummaryClient,
+)
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.clients.searxng import SearxngClient
 from bot_core.infrastructure.crypto.fernet import FernetVault
@@ -256,11 +260,13 @@ def _build_sunshine_bundle(
     )
     climate_client = ClimateAnomalyClient(http_client=http_client)
     earth_news_client = EarthNewsClient(http_client=http_client)
+    wiki_client = WikiSummaryClient(http_client=http_client)
     modifier_orchestrator = ModifierOrchestrator(
         weather_client=openweather_client,
         world_cities=world_cities,
         climate_client=climate_client,
         earth_news_client=earth_news_client,
+        wiki_client=wiki_client,
     )
     digest_service = DigestService(
         session_factory=session_factory,

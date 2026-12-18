@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from http import HTTPStatus
 from typing import Final
+from urllib.parse import quote
 
 import httpx
 from loguru import logger
@@ -55,6 +56,9 @@ _HTML_TAG_RE: Final[re.Pattern[str]] = re.compile(r"<[^>]+>")
 _WHITESPACE_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
 _MAX_SUMMARY_CHARS: Final[int] = 260
 _ATOM_NS: Final[str] = "{http://www.w3.org/2005/Atom}"
+_WIKI_SUMMARY_URL: Final[str] = "https://en.wikipedia.org/api/rest_v1/page/summary/{title}"
+_WIKI_USER_AGENT: Final[str] = "sunshine-bot/1.0 (personal weather digest)"
+_WIKI_MAX_CHARS: Final[int] = 240
 
 DEFAULT_EARTH_NEWS_FEEDS: Final[tuple[tuple[str, str], ...]] = (
     ("NASA Earth Observatory", "https://earthobservatory.nasa.gov/feeds/earth-observatory.rss"),
@@ -338,3 +342,50 @@ def _extract_matching_temps(response: httpx.Response, target_date: date) -> list
             and _date_within_calendar_window(iso_day, target_date)
         )
     ]
+
+
+class WikiSummaryClient:
+    """Fail-safe Wikipedia REST API client fetching concise geographic summaries for world cities."""
+
+    def __init__(
+        self,
+        http_client: httpx.AsyncClient,
+        *,
+        timeout_sec: float = 5.0,
+    ) -> None:
+        self._http = http_client
+        self._timeout_sec = timeout_sec
+
+    async def get_summary(self, title: str) -> str | None:
+        """Returns a clean 1-2 sentence geographic summary or `None` on miss/disambiguation."""
+        cleaned = title.strip()
+        if not cleaned:
+            return None
+        url = _WIKI_SUMMARY_URL.format(title=quote(cleaned.replace(" ", "_"), safe=""))
+        try:
+            response = await self._http.get(
+                url,
+                headers={"User-Agent": _WIKI_USER_AGENT},
+                timeout=self._timeout_sec,
+                follow_redirects=True,
+            )
+        except httpx.HTTPError as exc:
+            logger.debug("Wiki summary fetch skipped for '{}': {}", cleaned, exc)
+            return None
+
+        return _extract_wiki_summary(response)
+
+
+def _extract_wiki_summary(response: httpx.Response) -> str | None:
+    if response.status_code != HTTPStatus.OK:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("type") == "disambiguation":
+        return None
+    extract = payload.get("extract")
+    if not isinstance(extract, str) or not extract.strip():
+        return None
+    return _clean_feed_text(extract, max_len=_WIKI_MAX_CHARS)

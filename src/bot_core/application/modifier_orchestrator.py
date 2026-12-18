@@ -43,6 +43,7 @@ from bot_core.infrastructure.clients.geo import (
 from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalyClient,
     EarthNewsClient,
+    WikiSummaryClient,
 )
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
@@ -136,6 +137,7 @@ class ModifierOrchestrator:
         world_cities: WorldCityCatalog | None = None,
         climate_client: ClimateAnomalyClient | None = None,
         earth_news_client: EarthNewsClient | None = None,
+        wiki_client: WikiSummaryClient | None = None,
         min_modifiers: int = _MIN_MODIFIERS_PER_DIGEST,
         max_modifiers: int = _MAX_MODIFIERS_PER_DIGEST,
     ) -> None:
@@ -143,6 +145,7 @@ class ModifierOrchestrator:
         self._world_cities = world_cities
         self._climate = climate_client
         self._earth_news = earth_news_client
+        self._wiki = wiki_client
         self._min_modifiers = max(1, min_modifiers)
         self._max_modifiers = max(self._min_modifiers, max_modifiers)
         self._recent_zones: deque[ClimateZone] = deque(maxlen=_RECENT_ZONES_WINDOW)
@@ -200,16 +203,33 @@ class ModifierOrchestrator:
         self._recent_zones.append(zone)
         self._recent_countries.append(city.country_code)
 
-        try:
-            snap = await self._weather.get_by_coords(
-                lat=city.lat,
-                lon=city.lon,
-                label=city.name,
-            )
-            weather_line = snap.to_prompt_line()
-        except WeatherClientError as exc:
-            logger.debug("Modifier world_city weather skipped for '{}': {}", city.name, exc)
+        weather_task = self._weather.get_by_coords(
+            lat=city.lat,
+            lon=city.lon,
+            label=city.name,
+        )
+        wiki_task = (
+            self._wiki.get_summary(city.name)
+            if self._wiki is not None
+            else asyncio.sleep(0, result=None)
+        )
+        weather_res, wiki_res = await asyncio.gather(
+            weather_task,
+            wiki_task,
+            return_exceptions=True,
+        )
+        if isinstance(weather_res, WeatherSnapshot):
+            weather_line = weather_res.to_prompt_line()
+        else:
+            if isinstance(weather_res, WeatherClientError):
+                logger.debug("Modifier world_city weather skipped for '{}': {}", city.name, weather_res)
             weather_line = "данные погоды временно недоступны"
+
+        wiki_part = (
+            f" | Справка о месте: {wiki_res}"
+            if isinstance(wiki_res, str) and wiki_res.strip()
+            else ""
+        )
 
         elev_part = ""
         if city.elevation_m is not None and (
@@ -220,7 +240,7 @@ class ModifierOrchestrator:
         fact_line = (
             f"{city.name} ({city.country_code}, зона {zone.value}, "
             f"{round(city.lat, 2)}°, {round(city.lon, 2)}°, "
-            f"население {city.population}{elev_part}): {weather_line}"
+            f"население {city.population}{elev_part}): {weather_line}{wiki_part}"
         )
         return ModifierPayload(
             kind=ModifierKind.WORLD_CITY,
