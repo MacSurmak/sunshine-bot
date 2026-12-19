@@ -52,13 +52,7 @@ from bot_core.infrastructure.clients.llm import LlmClientError, detect_image_mim
 from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalyClient,
     ClimateAnomalySnapshot,
-    EarthNewsClient,
-    EarthNewsItem,
     HistoricalDayWeather,
-    OnThisDayClient,
-    OnThisDayEvent,
-    WikiSummaryClient,
-    parse_earth_news_feed,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
@@ -86,37 +80,6 @@ def test_climate_zone_v2_separates_polar_cold_from_nordic_and_injects_antarctica
     catalog = load_world_city_catalog(tsv_gz, include_polar_stations=True)
     assert catalog.country_count == 3
     assert catalog.total_cities > 2
-
-
-def test_parse_earth_news_feed_handles_rss_atom_and_invalid_xml() -> None:
-    """Parses both RSS 2.0 and Atom feeds, stripping HTML tags cleanly."""
-    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <rss version="2.0"><channel>
-      <item>
-        <title>Sentinel-2C &amp; Arctic Sea Ice</title>
-        <description>&lt;p&gt;New &lt;b&gt;optical&lt;/b&gt; imagery from Svalbard.&lt;/p&gt;</description>
-        <link>https://example.org/rss1</link>
-      </item>
-    </channel></rss>"""
-    rss_items = parse_earth_news_feed(rss_xml, source="ESA")
-    assert len(rss_items) == 1
-    assert rss_items[0].title == "Sentinel-2C & Arctic Sea Ice"
-    assert rss_items[0].summary == "New optical imagery from Svalbard."
-
-    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <feed xmlns="http://www.w3.org/2005/Atom">
-      <entry>
-        <title>Antarctic Ozone Recovery</title>
-        <summary>Measured over Halley Bay.</summary>
-        <link href="https://example.org/atom1" />
-      </entry>
-    </feed>"""
-    atom_items = parse_earth_news_feed(atom_xml, source="NASA")
-    assert len(atom_items) == 1
-    assert atom_items[0].title == "Antarctic Ozone Recovery"
-    assert atom_items[0].link == "https://example.org/atom1"
-
-    assert parse_earth_news_feed("<broken><xml", source="Bad") == []
 
 
 @pytest.mark.asyncio
@@ -197,21 +160,11 @@ async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat
             period_label="1991–2020",
         )
     )
-    mock_news = MagicMock(spec=EarthNewsClient)
-    mock_news.pick_recent_item = AsyncMock(
-        return_value=EarthNewsItem(
-            source="NASA Earth Observatory",
-            title="Glacier Retreat Mapped in High Resolution",
-            summary="New interferometric radar data.",
-            link="https://earthobservatory.nasa.gov/example",
-        )
-    )
-
     orchestrator = ModifierOrchestrator(
         weather_client=mock_weather,
         world_cities=catalog,
         climate_client=mock_climate,
-        earth_news_client=mock_news,
+        search_enabled=True,
     )
     current_snap = WeatherSnapshot(
         label="Воробьёвы горы",
@@ -243,162 +196,7 @@ async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat
     assert len(bundle.payloads) == len(bundle.selected_kinds)
     assert frozenset(bundle.selected_kinds) != parsed_history[0]
     prompt_lines = "\n".join(bundle.to_prompt_lines())
-    assert "Предзагруженные тематические модификаторы" in prompt_lines
-
-
-@pytest.mark.asyncio
-async def test_wiki_summary_client_extracts_summary_and_skips_disambiguation() -> None:
-    """Returns clean geographic summary for real articles and None for disambiguation/404."""
-    def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path.endswith("/Yellowknife"):
-            return httpx.Response(
-                200,
-                json={
-                    "type": "standard",
-                    "extract": "Yellowknife is the capital and largest city of the Northwest Territories in Canada, located on the northern shore of Great Slave Lake.",
-                },
-            )
-        if path.endswith("/Mercury"):
-            return httpx.Response(200, json={"type": "disambiguation", "extract": "May refer to..."})
-        return httpx.Response(404)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        client = WikiSummaryClient(http_client=http_client)
-        summary = await client.get_summary("Yellowknife")
-        assert summary is not None
-        assert "Great Slave Lake" in summary
-        assert await client.get_summary("Mercury") is None
-        assert await client.get_summary("NoSuchPlaceXYZ") is None
-
-
-@pytest.mark.asyncio
-async def test_wiki_summary_client_prefers_ru_and_falls_back_to_en() -> None:
-    """Queries ru.wikipedia.org first and falls back to en.wikipedia.org on 404."""
-    seen_hosts: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_hosts.append(request.url.host)
-        if request.url.host == "ru.wikipedia.org" and request.url.path.endswith("/Ushuaia"):
-            return httpx.Response(
-                200,
-                json={"type": "standard", "extract": "Ушуая — самый южный город на Земле."},
-            )
-        if request.url.host == "en.wikipedia.org" and request.url.path.endswith("/Plumtree"):
-            return httpx.Response(
-                200,
-                json={"type": "standard", "extract": "Plumtree is a border town in Zimbabwe."},
-            )
-        return httpx.Response(404)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        client = WikiSummaryClient(http_client=http_client)
-        ru_res = await client.get_summary("Ushuaia")
-        assert ru_res is not None
-        assert "Ушуая" in ru_res
-        assert seen_hosts == ["ru.wikipedia.org"]
-
-        seen_hosts.clear()
-        en_res = await client.get_summary("Plumtree")
-        assert en_res is not None
-        assert "Zimbabwe" in en_res
-        assert seen_hosts == ["ru.wikipedia.org", "en.wikipedia.org"]
-
-
-@pytest.mark.asyncio
-async def test_on_this_day_client_samples_verified_events_and_caches() -> None:
-    """Samples verified Wikipedia events without string heuristics and caches per day."""
-    calls: list[int] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        _ = request
-        calls.append(1)
-        return httpx.Response(
-            200,
-            json={
-                "events": [
-                    {"year": 1820, "text": "Русская экспедиция открыла побережье Антарктиды."},
-                    {"year": 1995, "text": "Открыт небольшой городской парк."},
-                    {"year": 0, "text": "Invalid year skipped."},
-                ]
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        client = OnThisDayClient(http_client=http_client)
-        batch = await client.sample_events(date(2026, 12, 18), count=1)
-        assert len(batch) == 1
-        assert batch[0].year in {1820, 1995}
-        assert len(calls) == 1
-
-        # Second call for same day hits cache and respects exclude_keys.
-        batch2 = await client.sample_events(
-            date(2026, 12, 18),
-            count=2,
-            exclude_keys=frozenset({batch[0].dedup_key}),
-        )
-        assert len(batch2) == 1
-        assert batch2[0].dedup_key != batch[0].dedup_key
-        assert len(calls) == 1
-
-
-@pytest.mark.asyncio
-async def test_modifier_orchestrator_enriches_world_city_with_wiki_and_history() -> None:
-    """Enriches world_city with exact Wikipedia summary and runs THIS_DAY_IN_HISTORY."""
-    catalog = WorldCityCatalog(
-        {"NO": (WorldCity(1, "Tromso", "NO", 69.65, 18.96, 77000, 10),)}
-    )
-    mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(
-        return_value=WeatherSnapshot(
-            label="Tromso",
-            city_name="Tromso",
-            temp_c=-2,
-            feels_like_c=-6,
-            description="снег",
-            wind_speed_ms=4,
-            wind_advice_key="calm",
-            humidity_pct=80,
-            pressure_hpa=1008,
-            sunrise_utc=None,
-            sunset_utc=None,
-            daylight_hm="0 ч 00 мин",
-            lat=69.65,
-            lon=18.96,
-        )
-    )
-    mock_wiki = MagicMock(spec=WikiSummaryClient)
-    mock_wiki.get_summary = AsyncMock(return_value="Тромсё — город за Полярным кругом в Норвегии.")
-    mock_otd = MagicMock(spec=OnThisDayClient)
-    mock_otd.sample_events = AsyncMock(
-        return_value=(
-            OnThisDayEvent(
-                year=1957,
-                text="Запущена первая полярная метеостанция.",
-            ),
-        )
-    )
-
-    orchestrator = ModifierOrchestrator(
-        weather_client=mock_weather,
-        world_cities=catalog,
-        wiki_client=mock_wiki,
-        on_this_day_client=mock_otd,
-        min_modifiers=2,
-        max_modifiers=2,
-    )
-    bundle = await orchestrator.prefetch_bundle(
-        current_snap=None,
-        target_date=date(2026, 12, 18),
-        recent_weather_json=[],
-    )
-    assert set(bundle.active_kind_values) == {"world_city", "this_day_in_history"}
-    joined = "\n".join(bundle.to_prompt_lines())
-    assert "Тромсё — город за Полярным кругом" in joined
-    assert "1957 год" in joined
-    progress_desc = bundle.describe_for_progress()
-    assert "Tromso" in progress_desc
-    assert "день в истории" in progress_desc
+    assert "Выбранные тематические модификаторы" in prompt_lines
 
 
 @pytest.mark.asyncio
@@ -686,6 +484,7 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
         immich_client=mock_immich,
         immich_album_id="alb-1",
         reverse_geocoder=mock_geo,
+        search_enabled=False,
         min_modifiers=1,
         max_modifiers=1,
     )
@@ -741,6 +540,7 @@ async def test_world_city_modifier_passes_low_elevation_without_threshold() -> N
     orchestrator = ModifierOrchestrator(
         weather_client=weather_client,
         world_cities=catalog,
+        search_enabled=False,
         min_modifiers=1,
         max_modifiers=1,
     )
@@ -751,3 +551,81 @@ async def test_world_city_modifier_passes_low_elevation_without_threshold() -> N
     )
     assert len(bundle.payloads) == 1
     assert "высота 150 м" in bundle.payloads[0].fact_line
+
+
+@pytest.mark.asyncio
+async def test_modifier_orchestrator_backfills_failed_modifier_to_preserve_target_count() -> None:
+    """When one selected modifier fails, orchestrator backfills from remaining available modifiers."""
+    city = WorldCity(
+        geoname_id=548408,
+        name="Kirov",
+        country_code="RU",
+        lat=58.60,
+        lon=49.66,
+        population=470000,
+        elevation_m=150,
+    )
+    catalog = WorldCityCatalog({"RU": (city,)})
+    weather_client = MagicMock(spec=OpenWeatherClient)
+    weather_client.get_by_coords = AsyncMock(
+        return_value=WeatherSnapshot(
+            label="Kirov",
+            city_name="Kirov",
+            temp_c=-3,
+            feels_like_c=-8,
+            description="снег",
+            wind_speed_ms=4,
+            wind_advice_key="calm",
+            humidity_pct=80,
+            pressure_hpa=1008,
+            sunrise_utc=None,
+            sunset_utc=None,
+            daylight_hm="6 ч 30 мин",
+            lat=58.60,
+            lon=49.66,
+        )
+    )
+    failing_climate = MagicMock(spec=ClimateAnomalyClient)
+    failing_climate.get_temperature_anomaly = AsyncMock(return_value=None)
+
+    orchestrator = ModifierOrchestrator(
+        weather_client=weather_client,
+        world_cities=catalog,
+        climate_client=failing_climate,
+        search_enabled=True,
+        min_modifiers=3,
+        max_modifiers=3,
+    )
+    current_snap = WeatherSnapshot(
+        label="Москва",
+        city_name="Москва",
+        temp_c=1,
+        feels_like_c=-1,
+        description="пасмурно",
+        wind_speed_ms=2,
+        wind_advice_key="calm",
+        humidity_pct=70,
+        pressure_hpa=1012,
+        sunrise_utc=None,
+        sunset_utc=None,
+        daylight_hm="7 ч 00 мин",
+        lat=55.75,
+        lon=37.61,
+    )
+    bundle = await orchestrator.prefetch_bundle(
+        current_snap=current_snap,
+        target_date=date(2026, 12, 19),
+        recent_weather_json=[],
+    )
+    # 4 available modifiers (world_city, climate_anomaly[fails], earth_news, this_day_in_history):
+    # even when climate_anomaly returns None, backfill guarantees exactly 3 active payloads.
+    assert len(bundle.payloads) == 3
+    kinds = {p.kind for p in bundle.payloads}
+    assert kinds == {
+        ModifierKind.WORLD_CITY,
+        ModifierKind.EARTH_NEWS,
+        ModifierKind.THIS_DAY_IN_HISTORY,
+    }
+    history_payload = next(p for p in bundle.payloads if p.kind is ModifierKind.THIS_DAY_IN_HISTORY)
+    assert "19 декабря" in history_payload.fact_line
+    assert "search_web" in history_payload.fact_line

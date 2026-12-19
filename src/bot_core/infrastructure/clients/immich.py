@@ -43,7 +43,7 @@ from urllib.parse import quote
 
 import httpx
 from loguru import logger
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 from pillow_jxl import JpegXLImagePlugin
 from pydantic import SecretStr
@@ -199,7 +199,7 @@ def transcode_to_jpeg(raw_bytes: bytes) -> bytes:
             rgb = oriented.convert("RGB")
             output = io.BytesIO()
             rgb.save(output, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         msg = f"Failed to decode Immich image (plugin={_REGISTERED_JXL_PLUGIN}): {exc}"
         raise ImmichClientError(msg) from exc
 

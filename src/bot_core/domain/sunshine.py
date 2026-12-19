@@ -92,6 +92,24 @@ class DailyDigest(TimestampMixin, Base):
     reacted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class DigestDelivery(TimestampMixin, Base):
+    """Tracks each delivered Telegram message for a shared `DailyDigest` to sync reactions."""
+
+    __tablename__ = "digest_deliveries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    digest_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("daily_digests.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    lang: Mapped[str] = mapped_column(String(16), default="ru", nullable=False)
+
+
 class ShortlistLog(TimestampMixin, Base):
     """Rolling log of offered nickname shortlists to enforce a 3-day cooldown."""
 

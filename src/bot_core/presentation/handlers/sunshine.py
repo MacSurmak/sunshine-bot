@@ -339,8 +339,34 @@ async def _run_admin_test_digest(
             user.telegram_id,
             on_progress=_on_progress,
         )
-    except (BotCoreError, SQLAlchemyError, TelegramAPIError, ValueError, OSError) as exc:
+    except (BotCoreError, SQLAlchemyError) as exc:
         logger.exception("Manual test digest failed")
+        failed_headline = responder.l10n.sunshine.test_digest_failed.format(
+            error=html.escape(str(exc)),
+        )
+        await _finalize_profiling_message(
+            status_msg=status_msg,
+            responder=responder,
+            chat_id=user.telegram_id,
+            headline=failed_headline,
+            progress_lines=progress_lines,
+        )
+        return
+    except (TelegramAPIError, OSError) as exc:
+        logger.exception("Manual test digest delivery failed")
+        failed_headline = responder.l10n.sunshine.test_digest_failed.format(
+            error=html.escape(str(exc)),
+        )
+        await _finalize_profiling_message(
+            status_msg=status_msg,
+            responder=responder,
+            chat_id=user.telegram_id,
+            headline=failed_headline,
+            progress_lines=progress_lines,
+        )
+        return
+    except ValueError as exc:
+        logger.exception("Manual test digest input failed")
         failed_headline = responder.l10n.sunshine.test_digest_failed.format(
             error=html.escape(str(exc)),
         )
@@ -695,11 +721,15 @@ async def cb_place_pick_level(
 
     picked = raw_levels[callback_data.idx]
     selected_name = str(picked.get("label", "")).strip() if isinstance(picked, dict) else ""
+    selected_kind = str(picked.get("kind", "")).strip() if isinstance(picked, dict) else ""
     if not selected_name:
         await state.clear()
         return
 
-    await state.update_data(place_selected_name=selected_name)
+    await state.update_data(
+        place_selected_name=selected_name,
+        place_selected_kind=selected_kind,
+    )
     await state.set_state(PlaceAddState.waiting_alias)
     await responder.show_screen(
         responder.l10n.sunshine.places_alias_prompt.format(name=html.escape(selected_name)),
@@ -726,12 +756,16 @@ async def _persist_pin_place(
     if not cleaned_name:
         return
 
+    selected_kind = data.get("place_selected_kind")
+    stored_lat = round(float(raw_lat), 2) if selected_kind == "city" else float(raw_lat)
+    stored_lon = round(float(raw_lon), 2) if selected_kind == "city" else float(raw_lon)
+
     repo = SunshineRepository(session)
     place = await repo.add_place(
         name=cleaned_name,
         query_city=None,
-        lat=float(raw_lat),
-        lon=float(raw_lon),
+        lat=stored_lat,
+        lon=stored_lon,
     )
     await session.commit()
     await state.clear()
@@ -896,19 +930,36 @@ async def cb_digest_reaction(
         )
         return
 
+    deliveries = await repo.list_deliveries(digest.id)
     await session.commit()
     logger.info(
-        "Digest reaction saved: digest_id={}, word={}, reaction={}",
+        "Digest reaction saved: digest_id={}, word={}, reaction={}, actor={}",
         digest.id,
         digest.base_word,
         reaction_enum.value,
+        user.telegram_id,
     )
+    actor_raw = user.full_name.strip() if user.full_name.strip() else (
+        f"@{user.username}" if user.username else str(user.telegram_id)
+    )
+    actor_label = html.escape(actor_raw)
+    updated_text = f"{digest.html_text}\n\n<i>{confirmation} ({actor_label})</i>"
     await responder.show_screen(
-        f"{digest.html_text}\n\n<i>{confirmation}</i>",
+        updated_text,
         reply_markup=post_reaction_kb(responder.l10n, is_admin=user.is_admin),
         preserve_content=True,
         allow_edit_preserved=True,
     )
+    for delivery in deliveries:
+        if delivery.chat_id == user.telegram_id:
+            continue
+        peer_l10n = responder.l10n_for(delivery.lang)
+        await responder.edit_message(
+            chat_id=delivery.chat_id,
+            message_id=delivery.message_id,
+            text=updated_text,
+            reply_markup=post_reaction_kb(peer_l10n, is_admin=delivery.is_admin),
+        )
 
 
 @router.message(Command("note"))

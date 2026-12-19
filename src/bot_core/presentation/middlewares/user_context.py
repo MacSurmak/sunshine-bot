@@ -57,7 +57,8 @@ def _describe_event(event: TelegramObject) -> str:
             return "update"
 
     if isinstance(inner, CallbackQuery):
-        return f"cb {inner.data or '-'}"
+        cb_data = inner.data if inner.data else "-"
+        return f"cb {cb_data}"
     if isinstance(inner, Message):
         text = inner.text
         if text is not None:
@@ -214,7 +215,7 @@ class UserContextMiddleware(BaseMiddleware):
         logger.info(
             "User {} (@{}) -> {} ({:.1f} ms)",
             db_user.telegram_id,
-            db_user.username or "-",
+            db_user.username if db_user.username else "-",
             _describe_event(event),
             elapsed_ms,
         )

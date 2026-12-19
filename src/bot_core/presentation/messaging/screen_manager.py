@@ -461,6 +461,33 @@ class ScreenManager:
             reply_markup=None,
         )
 
+    async def edit_preserved_message(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        """Edits a specific preserved message in place (e.g. syncing shared digest reactions)."""
+        try:
+            await self._bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                reply_markup=reply_markup,
+            )
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                logger.warning(
+                    "Preserved message edit failed for chat_id={} message_id={}: {}",
+                    chat_id,
+                    message_id,
+                    exc,
+                )
+        except TelegramForbiddenError:
+            await self._mark_inactive(chat_id)
+
     def lexicon_for(self, lang: str | None) -> LexiconSchema:
         """Returns the typed LexiconSchema for an explicit language code."""
         return self._lexicon.get(lang)
@@ -529,3 +556,19 @@ class Responder:
     ) -> Message | None:
         """Sends a non-interactive notice to another chat (e.g. admin alert or peer notification)."""
         return await self._screen_manager.send_notice(chat_id=chat_id, text=text)
+
+    async def edit_message(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        """Edits an existing preserved message in any chat (e.g. syncing shared reactions)."""
+        await self._screen_manager.edit_preserved_message(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            reply_markup=reply_markup,
+        )
