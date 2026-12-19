@@ -273,7 +273,7 @@ class ScreenManager:
                 chat_id=chat_id,
                 photo=photo,
                 document=document,
-                caption=text or None,
+                caption=text if text else None,
                 reply_markup=reply_markup,
             )
         media_msg = await self._send_media_once(

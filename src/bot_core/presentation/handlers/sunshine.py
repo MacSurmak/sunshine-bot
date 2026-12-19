@@ -173,17 +173,15 @@ async def _render_places_manage(
 async def _render_collection_page(
     *,
     session: AsyncSession,
-    user: User,
     settings: Settings,
     responder: Responder,
     page: int,
     force_new: bool = False,
 ) -> None:
-    """Renders a paginated screen of favorite (`heart`/`laugh`) digests."""
+    """Renders a paginated screen of shared favorite (`heart`/`laugh`) digests."""
     repo = SunshineRepository(session)
     offset = max(0, page - 1) * _COLLECTION_PAGE_SIZE
     items, total = await repo.list_favorites_page(
-        user.id,
         offset=offset,
         limit=_COLLECTION_PAGE_SIZE,
     )
@@ -199,7 +197,6 @@ async def _render_collection_page(
     clamped_page = min(max(1, page), total_pages)
     if clamped_page != page:
         items, total = await repo.list_favorites_page(
-            user.id,
             offset=(clamped_page - 1) * _COLLECTION_PAGE_SIZE,
             limit=_COLLECTION_PAGE_SIZE,
         )
@@ -806,15 +803,13 @@ async def cmd_collection(
     message: Message,
     *,
     session: AsyncSession,
-    user: User,
     settings: Settings,
     responder: Responder,
 ) -> None:
-    """Opens page 1 of the user's favorite digests collection."""
+    """Opens page 1 of the shared favorite digests collection."""
     _ = message
     await _render_collection_page(
         session=session,
-        user=user,
         settings=settings,
         responder=responder,
         page=1,
@@ -827,15 +822,13 @@ async def cb_collection_open(
     callback: CallbackQuery,
     *,
     session: AsyncSession,
-    user: User,
     settings: Settings,
     responder: Responder,
 ) -> None:
-    """Opens page 1 of the favorite digests collection in place."""
+    """Opens page 1 of the shared favorite digests collection in place."""
     _ = callback
     await _render_collection_page(
         session=session,
-        user=user,
         settings=settings,
         responder=responder,
         page=1,
@@ -848,15 +841,13 @@ async def cb_collection_page(
     callback_data: PageCb,
     *,
     session: AsyncSession,
-    user: User,
     settings: Settings,
     responder: Responder,
 ) -> None:
-    """Navigates between pages of the favorite digests collection."""
+    """Navigates between pages of the shared favorite digests collection."""
     _ = callback
     await _render_collection_page(
         session=session,
-        user=user,
         settings=settings,
         responder=responder,
         page=callback_data.page,
@@ -940,7 +931,7 @@ async def cmd_note(
         )
         return
 
-    raw_text = (command.args or "").strip()
+    raw_text = command.args.strip() if command.args else ""
     if not raw_text:
         await responder.show_screen(
             responder.l10n.sunshine.note_usage,
@@ -1046,7 +1037,7 @@ async def msg_note_add_input(
         await state.clear()
         return
 
-    raw_text = (message.text or "").strip()
+    raw_text = message.text.strip() if message.text else ""
     if not raw_text:
         await responder.show_screen(
             responder.l10n.sunshine.note_add_prompt,

@@ -704,3 +704,50 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
     assert "14 июля 2024" in prompt_text
     assert "Парк Горького & Набережная, Якиманка" in prompt_text
     assert "+21.4°C" in prompt_text
+
+
+@pytest.mark.asyncio
+async def test_world_city_modifier_passes_low_elevation_without_threshold() -> None:
+    """Verifies elevation is always passed verbatim to the LLM without threshold filtering."""
+    city = WorldCity(
+        geoname_id=548408,
+        name="Kirov",
+        country_code="RU",
+        lat=58.60,
+        lon=49.66,
+        population=470000,
+        elevation_m=150,
+    )
+    catalog = WorldCityCatalog({"RU": (city,)})
+    weather_client = MagicMock(spec=OpenWeatherClient)
+    weather_client.get_by_coords = AsyncMock(
+        return_value=WeatherSnapshot(
+            label="Kirov",
+            city_name="Kirov",
+            temp_c=-3,
+            feels_like_c=-8,
+            description="снег",
+            wind_speed_ms=4,
+            wind_advice_key="calm",
+            humidity_pct=80,
+            pressure_hpa=1008,
+            sunrise_utc=None,
+            sunset_utc=None,
+            daylight_hm="6 ч 30 мин",
+            lat=58.60,
+            lon=49.66,
+        )
+    )
+    orchestrator = ModifierOrchestrator(
+        weather_client=weather_client,
+        world_cities=catalog,
+        min_modifiers=1,
+        max_modifiers=1,
+    )
+    bundle = await orchestrator.prefetch_bundle(
+        current_snap=None,
+        target_date=date(2026, 12, 19),
+        recent_weather_json=[],
+    )
+    assert len(bundle.payloads) == 1
+    assert "высота 150 м" in bundle.payloads[0].fact_line

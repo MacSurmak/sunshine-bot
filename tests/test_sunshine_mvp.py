@@ -728,7 +728,7 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
         await repo.set_reaction(d2.id, DigestReaction.DISLIKE, 1.0)
         await session.commit()
 
-        digests = await repo.list_recent_digests(user.id, limit=10)
+        digests = await repo.list_recent_digests(limit=10)
 
     state = build_sampler_state(
         digests=digests,
@@ -1216,7 +1216,7 @@ async def test_digest_omits_duplicate_world_city_tool_reports_progress_and_seaso
     assert any("Ушуая" in stage for stage in stages)
     assert any("Писатель" in stage for stage in stages)
 
-    # Auto-recipient morning cron when target_telegram_id == 0 sends to active invited user 5050
+    # Scheduled morning cron broadcasts to all active authorized users (including user 5050)
     await service.run_scheduled_morning_digest()
     assert mock_screen.push_screen.await_count == 2
 
@@ -1485,3 +1485,198 @@ def test_build_progress_body_respects_telegram_char_limit() -> None:
     assert len(body) <= 600
     assert body.startswith("Headline")
     assert "• 29с ·" in body
+
+
+@pytest.mark.asyncio
+async def test_scheduled_morning_digest_broadcasts_identical_content_to_admin_and_user(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Verifies morning cron generates ONE digest (text + photo) and delivers it to both admin and user."""
+    space = _build_synthetic_space(tmp_path)
+    prompts_dir = tmp_path / "prompts_shared"
+    prompts_dir.mkdir()
+    (prompts_dir / "digest_planner.md").write_text("План.", encoding="utf-8")
+    (prompts_dir / "digest_writer.md").write_text("Писатель.", encoding="utf-8")
+
+    async with db_manager.session_factory() as session:
+        user_repo = UserRepository(session)
+        admin_user = await user_repo.create(
+            telegram_id=7001,
+            username="admin_shared",
+            full_name="Admin Shared",
+            role=UserRole.ADMIN,
+            lang="ru",
+            is_authorized=True,
+        )
+        regular_user = await user_repo.create(
+            telegram_id=7002,
+            username="gf_shared",
+            full_name="GF Shared",
+            role=UserRole.USER,
+            lang="ru",
+            is_authorized=True,
+        )
+        await SunshineRepository(session).add_place(
+            name="Москва",
+            lat=55.7558,
+            lon=37.6173,
+            is_current=True,
+        )
+        _ = (admin_user, regular_user)
+        await session.commit()
+
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock(
+        return_value=WeatherSnapshot(
+            label="Москва",
+            city_name="Москва",
+            temp_c=4,
+            feels_like_c=2,
+            description="ясно",
+            wind_speed_ms=2,
+            wind_advice_key="calm",
+            humidity_pct=60,
+            pressure_hpa=1018,
+            sunrise_utc=None,
+            sunset_utc=None,
+            daylight_hm="8 ч 00 мин",
+            lat=55.7558,
+            lon=37.6173,
+        )
+    )
+    mock_weather.get_air_quality = AsyncMock(return_value="1/5 (хороший)")
+
+    async def fake_complete(
+        messages: Sequence[ChatMessage],
+        *,
+        tools: Sequence[ToolSchema] | None = None,
+        use_web_search: bool = False,
+        use_knowledge: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+    ) -> LlmResponse:
+        _ = (use_web_search, use_knowledge, reasoning_effort, temperature)
+        if tools is not None:
+            if messages[-1].get("role") == "user":
+                return LlmResponse(
+                    content="",
+                    tool_calls=(
+                        LlmToolCall(
+                            call_id="c1",
+                            name="get_nickname_candidates",
+                            arguments={},
+                            raw_arguments="{}",
+                        ),
+                    ),
+                    finish_reason="tool_calls",
+                )
+            last_tool_msg = json.loads(str(messages[-1]["content"]))
+            chosen = str(last_tool_msg["candidates"][0])
+            args: dict[str, JsonValue] = {
+                "base_word": chosen,
+                "display_word": chosen.capitalize(),
+                "talking_points": "- Один общий утренний выпуск для двоих.",
+            }
+            return LlmResponse(
+                content="",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="c2",
+                        name="submit_plan",
+                        arguments=args,
+                        raw_arguments=json.dumps(args, ensure_ascii=False),
+                    ),
+                ),
+                finish_reason="tool_calls",
+            )
+        return LlmResponse(
+            content="<b>Word000</b>, доброе утро! В Москве +4°C и ясно.",
+            tool_calls=(),
+            finish_reason="stop",
+        )
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=fake_complete)
+
+    mock_screen = MagicMock(spec=ScreenManager)
+    mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
+    mock_screen.send_photo_notice = AsyncMock()
+    mock_screen.push_screen = AsyncMock()
+
+    mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
+    mock_orchestrator.prefetch_bundle = AsyncMock(
+        return_value=ModifierBundle(
+            selected_kinds=(ModifierKind.IMMICH_MEMORY,),
+            payloads=(
+                ModifierPayload(
+                    kind=ModifierKind.IMMICH_MEMORY,
+                    heading="Фотовоспоминание",
+                    fact_line="Дата съёмки: 14 июля 2024",
+                    summary_label="фото Immich (Парк)",
+                ),
+            ),
+            photo=DigestPhoto(
+                asset_id="shared-asset-1",
+                image_bytes=b"\xff\xd8\xffSHARED",
+                filename="memory_shared.jpg",
+                caption="📸 14.07.2024",
+            ),
+        )
+    )
+
+    service = DigestService(
+        session_factory=db_manager.session_factory,
+        weather_client=mock_weather,
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(prompts_dir),
+        screen_manager=mock_screen,
+        settings=test_settings,
+        nickname_space=space,
+        modifier_orchestrator=mock_orchestrator,
+    )
+
+    await service.run_scheduled_morning_digest()
+
+    # LLM and modifier pre-fetch must run strictly ONCE for both recipients.
+    assert mock_llm.complete.await_count == 3
+    assert mock_orchestrator.prefetch_bundle.await_count == 1
+    assert mock_screen.send_photo_notice.await_count == 2
+    assert mock_screen.push_screen.await_count == 2
+
+    sent_by_chat = {
+        call.kwargs["chat_id"]: call.kwargs
+        for call in mock_screen.push_screen.await_args_list
+    }
+    assert set(sent_by_chat.keys()) == {7001, 7002}
+    assert sent_by_chat[7001]["text"] == sent_by_chat[7002]["text"]
+    assert "Word000" in sent_by_chat[7001]["text"]
+
+    # Admin keyboard has test_digest button; regular user keyboard does not.
+    admin_cbs = [
+        btn.callback_data or ""
+        for row in sent_by_chat[7001]["reply_markup"].inline_keyboard
+        for btn in row
+    ]
+    user_cbs = [
+        btn.callback_data or ""
+        for row in sent_by_chat[7002]["reply_markup"].inline_keyboard
+        for btn in row
+    ]
+    assert any("test_digest" in cb for cb in admin_cbs)
+    assert not any("test_digest" in cb for cb in user_cbs)
+
+    async with db_manager.session_factory() as session:
+        repo = SunshineRepository(session)
+        shared_rows = await repo.list_recent_digests(limit=5)
+        assert len(shared_rows) == 1
+        shared_id = shared_rows[0].id
+        assert any(f":{shared_id}:heart" in cb for cb in admin_cbs)
+        assert any(f":{shared_id}:heart" in cb for cb in user_cbs)
+        await repo.set_reaction(shared_id, DigestReaction.HEART, 1.0)
+        await session.commit()
+        favs, total_favs = await repo.list_favorites_page(offset=0, limit=5)
+        assert total_favs == 1
+        assert favs[0].id == shared_id

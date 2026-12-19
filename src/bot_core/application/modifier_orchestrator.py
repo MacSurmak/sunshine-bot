@@ -59,15 +59,11 @@ from bot_core.infrastructure.clients.openweather import (
 
 _MIN_MODIFIERS_PER_DIGEST: Final[int] = 2
 _MAX_MODIFIERS_PER_DIGEST: Final[int] = 3
-_NOTABLE_ELEVATION_M: Final[int] = 1500
 _RECENT_ZONES_WINDOW: Final[int] = 2
 _RECENT_COUNTRIES_WINDOW: Final[int] = 5
 _RECENT_NEWS_TITLES_WINDOW: Final[int] = 12
 _RECENT_HISTORY_KEYS_WINDOW: Final[int] = 12
 _RECENT_IMMICH_IDS_WINDOW: Final[int] = 30
-_CITY_SEARCH_LIMIT: Final[int] = 3
-_CITY_FACT_SNIPPET_MAX_CHARS: Final[int] = 150
-_MAX_CITY_WEB_FACTS: Final[int] = 2
 WEEKDAYS_RU: Final[tuple[str, ...]] = (
     "понедельник",
     "вторник",
@@ -338,11 +334,7 @@ class ModifierOrchestrator:
             else ""
         )
 
-        elev_part = ""
-        if city.elevation_m is not None and (
-            city.elevation_m >= _NOTABLE_ELEVATION_M or city.elevation_m < 0
-        ):
-            elev_part = f", высота {city.elevation_m} м"
+        elev_part = f", высота {city.elevation_m} м" if city.elevation_m is not None else ""
 
         fact_line = (
             f"{city.name} ({city.country_code}, зона {zone.value}, "
