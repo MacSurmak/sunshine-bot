@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot_core.domain.sunshine import (
     ContextNote,
     DailyDigest,
+    DigestDelivery,
     DigestReaction,
     DigestType,
     SavedPlace,
@@ -74,6 +75,37 @@ class SunshineRepository:
     async def get_digest_by_id(self, digest_id: int) -> DailyDigest | None:
         """Fetches a digest by primary key."""
         return await self._session.get(DailyDigest, digest_id)
+
+    async def record_delivery(
+        self,
+        *,
+        digest_id: int,
+        chat_id: int,
+        message_id: int,
+        is_admin: bool,
+        lang: str,
+    ) -> DigestDelivery:
+        """Records a delivered Telegram message so shared reactions can update all chats."""
+        delivery = DigestDelivery(
+            digest_id=digest_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            is_admin=is_admin,
+            lang=lang,
+        )
+        self._session.add(delivery)
+        await self._session.flush()
+        return delivery
+
+    async def list_deliveries(self, digest_id: int) -> list[DigestDelivery]:
+        """Returns all delivered Telegram messages associated with `digest_id`."""
+        stmt = (
+            select(DigestDelivery)
+            .where(DigestDelivery.digest_id == digest_id)
+            .order_by(DigestDelivery.id.asc())
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
 
     async def set_reaction(
         self,

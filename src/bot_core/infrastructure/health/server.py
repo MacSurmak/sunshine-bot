@@ -62,7 +62,10 @@ class HealthServer:
             await self._bot.get_me()
             await self._db_manager.verify_connectivity()
             await self._redis_manager.verify_connectivity()
-        except (TelegramAPIError, StartupValidationError, SQLAlchemyError, RedisError) as exc:
+        except (TelegramAPIError, StartupValidationError) as exc:
+            logger.warning("Readiness probe failed: {}", exc)
+            return web.Response(text=f"UNAVAILABLE: {type(exc).__name__}", status=503)
+        except (SQLAlchemyError, RedisError) as exc:
             logger.warning("Readiness probe failed: {}", exc)
             return web.Response(text=f"UNAVAILABLE: {type(exc).__name__}", status=503)
         return web.Response(text="OK", status=200)

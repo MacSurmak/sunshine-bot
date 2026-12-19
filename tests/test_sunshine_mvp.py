@@ -58,7 +58,6 @@ from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
 from bot_core.domain.sunshine import DailyDigest, DigestReaction, DigestType
 from bot_core.infrastructure.clients.geo import (
-    WorldCityCatalog,
     compute_daylight_delta_minutes,
     describe_kp_index,
     load_world_city_catalog,
@@ -88,6 +87,7 @@ from bot_core.presentation.callbacks import PlaceLevelCb
 from bot_core.presentation.handlers.sunshine import (
     _build_progress_body,
     _run_admin_test_digest,
+    cb_digest_reaction,
     cb_note_add,
     cb_place_confirm_alias,
     cb_place_pick_level,
@@ -96,7 +96,7 @@ from bot_core.presentation.handlers.sunshine import (
     msg_place_add_location,
 )
 from bot_core.presentation.keyboards.common_kb import main_menu_kb
-from bot_core.presentation.keyboards.sunshine_kb import notes_kb, weather_menu_kb
+from bot_core.presentation.keyboards.sunshine_kb import DigestReactCb, notes_kb, weather_menu_kb
 from bot_core.presentation.messaging.screen_manager import Responder, ScreenManager
 from bot_core.presentation.middlewares.callback_ack import InstantCallbackAckMiddleware
 from bot_core.presentation.middlewares.db import HandlerResult, MiddlewareData
@@ -295,10 +295,7 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
     mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -12))
     mock_weather.get_air_quality = AsyncMock(return_value="хороший (AQI 2/5)")
 
-    tsv_gz = tmp_path / "world_cities.tsv.gz"
-    with gzip.open(tsv_gz, "wt", encoding="utf-8") as fh:
-        fh.write("2427123\tAbeche\tTD\t13.8292\t20.8324\t76492\t542\n")
-    world_cities: WorldCityCatalog = load_world_city_catalog(tsv_gz)
+
 
     recorded_flags: list[tuple[bool, bool, str | None]] = []
     seen_candidates: list[str] = []
@@ -328,16 +325,11 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
                         arguments={},
                         raw_arguments="{}",
                     ),
-                    LlmToolCall(
-                        call_id="call_city",
-                        name="get_random_world_city_weather",
-                        arguments={},
-                        raw_arguments="{}",
-                    ),
+
                 ),
             )
         if call_num == 2:
-            cand_payload = json.loads(str(messages[-2]["content"]))
+            cand_payload = json.loads(str(messages[-1]["content"]))
             assert "source" not in cand_payload
             seen_candidates.extend(cand_payload["candidates"])
             return LlmResponse(
@@ -379,7 +371,7 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
         # Call 4 is Step 2 Writer (thinking OFF via reasoning_effort="none", tools=None)
         writer_user_msg = str(messages[1]["content"])
         assert tools is None and reasoning_effort is None
-        assert "get_nickname_candidates" not in writer_user_msg and "Abeche" in writer_user_msg
+        assert "get_nickname_candidates" not in writer_user_msg
         return LlmResponse(
             content=(
                 f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\n"
@@ -404,7 +396,6 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
         screen_manager=mock_screen,
         settings=test_settings,
         nickname_space=space,
-        world_cities=world_cities,
     )
     result = await service.generate_and_send_digest(777, digest_type=DigestType.MORNING)
 
@@ -1176,7 +1167,7 @@ async def test_digest_omits_duplicate_world_city_tool_reports_progress_and_seaso
     mock_weather.get_air_quality = AsyncMock(return_value=None)
     mock_screen = MagicMock(spec=ScreenManager)
     mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
-    mock_screen.push_screen = AsyncMock()
+    mock_screen.push_screen = AsyncMock(return_value=MagicMock(message_id=101))
 
     mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
     mock_orchestrator.prefetch_bundle = AsyncMock(
@@ -1419,7 +1410,7 @@ async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id
     mock_screen = MagicMock(spec=ScreenManager)
     mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
     mock_screen.send_photo_notice = AsyncMock()
-    mock_screen.push_screen = AsyncMock()
+    mock_screen.push_screen = AsyncMock(return_value=MagicMock(message_id=101))
 
     mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
     mock_orchestrator.prefetch_bundle = AsyncMock(
@@ -1604,7 +1595,7 @@ async def test_scheduled_morning_digest_broadcasts_identical_content_to_admin_an
     mock_screen = MagicMock(spec=ScreenManager)
     mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
     mock_screen.send_photo_notice = AsyncMock()
-    mock_screen.push_screen = AsyncMock()
+    mock_screen.push_screen = AsyncMock(return_value=MagicMock(message_id=101))
 
     mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
     mock_orchestrator.prefetch_bundle = AsyncMock(
@@ -1680,3 +1671,83 @@ async def test_scheduled_morning_digest_broadcasts_identical_content_to_admin_an
         favs, total_favs = await repo.list_favorites_page(offset=0, limit=5)
         assert total_favs == 1
         assert favs[0].id == shared_id
+
+
+@pytest.mark.asyncio
+async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
+    db_manager: DatabaseManager,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """When one user reacts to a shared digest, peer chats are edited in place with the actor's reaction."""
+    async with db_manager.session_factory() as session:
+        user_repo = UserRepository(session)
+        admin_user = await user_repo.create(
+            telegram_id=8001,
+            username="admin_sync",
+            full_name="Макар",
+            role=UserRole.ADMIN,
+            lang="ru",
+            is_authorized=True,
+        )
+        partner_user = await user_repo.create(
+            telegram_id=8002,
+            username="partner_sync",
+            full_name="Арина",
+            role=UserRole.USER,
+            lang="ru",
+            is_authorized=True,
+        )
+        repo = SunshineRepository(session)
+        digest = await repo.create_digest(
+            user_id=admin_user.id,
+            digest_type=DigestType.MORNING,
+            base_word="облако",
+            display_word="Облако",
+            word_source="explore",
+            html_text="<b>Облако</b>, доброе утро!",
+            weather_json="{}",
+        )
+        await repo.record_delivery(
+            digest_id=digest.id,
+            chat_id=admin_user.telegram_id,
+            message_id=501,
+            is_admin=True,
+            lang="ru",
+        )
+        await repo.record_delivery(
+            digest_id=digest.id,
+            chat_id=partner_user.telegram_id,
+            message_id=502,
+            is_admin=False,
+            lang="ru",
+        )
+        await session.commit()
+
+        mock_responder = MagicMock(spec=Responder)
+        mock_responder.l10n = test_lexicon.get("ru")
+        mock_responder.l10n_for.return_value = test_lexicon.get("ru")
+        mock_responder.show_screen = AsyncMock()
+        mock_responder.edit_message = AsyncMock()
+
+        await cb_digest_reaction(
+            MagicMock(),
+            DigestReactCb(digest_id=digest.id, reaction=DigestReaction.HEART.value),
+            session=session,
+            user=partner_user,
+            responder=mock_responder,
+        )
+
+        # Partner's own message updated via show_screen; Admin's message updated via edit_message
+        mock_responder.show_screen.assert_awaited_once()
+        mock_responder.edit_message.assert_awaited_once()
+        edit_kwargs = mock_responder.edit_message.await_args.kwargs
+        assert edit_kwargs["chat_id"] == 8001
+        assert edit_kwargs["message_id"] == 501
+        assert "Арина" in edit_kwargs["text"]
+        admin_cbs = [
+            btn.callback_data or ""
+            for row in edit_kwargs["reply_markup"].inline_keyboard
+            for btn in row
+        ]
+        assert any("test_digest" in cb for cb in admin_cbs)
+        assert not any(":heart" in cb for cb in admin_cbs)

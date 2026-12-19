@@ -41,7 +41,6 @@ import html
 import json
 import re
 import secrets
-from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -71,10 +70,7 @@ from bot_core.domain.sunshine import (
     SavedPlace,
 )
 from bot_core.infrastructure.clients.geo import (
-    ClimateZone,
     GeoTelemetryClient,
-    WorldCityCatalog,
-    classify_climate_zone,
     compute_daylight_delta_minutes,
     describe_kp_index,
 )
@@ -115,7 +111,7 @@ from bot_core.presentation.keyboards.sunshine_kb import digest_reaction_kb
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 _MAX_RESAMPLE_CALLS: Final[int] = 3
-_MAX_WEB_SEARCH_CALLS: Final[int] = 2
+_MAX_WEB_SEARCH_CALLS: Final[int] = 6
 _MAX_LLM_CALL_ATTEMPTS: Final[int] = 3
 _MAX_WRITER_ATTEMPTS: Final[int] = 3
 _MAX_PLANNER_RUN_ATTEMPTS: Final[int] = 2
@@ -126,8 +122,6 @@ _MISSING_TOOL_NUDGE: Final[str] = (
 _SAMPLER_HISTORY_DAYS: Final[int] = 180
 _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _SECONDS_PER_DAY: Final[float] = 86400.0
-_RECENT_ZONES_WINDOW: Final[int] = 2
-_RECENT_COUNTRIES_WINDOW: Final[int] = 5
 _RAG_CITATION_RE: Final[re.Pattern[str]] = re.compile(r"\s*\[\d+\]")
 _CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*```(?:html)?\s*\n(.*?)\s*```\s*$",
@@ -221,29 +215,7 @@ _CORE_PLANNER_TOOLS: Final[tuple[ToolSchema, ...]] = (
     },
 )
 
-_WORLD_CITY_TOOLS: Final[tuple[ToolSchema, ...]] = (
-    {
-        "type": "function",
-        "function": {
-            "name": "get_random_world_city_weather",
-            "description": (
-                "Выбирает случайный населённый пункт Земли из полной базы GeoNames (237k+ точек "
-                "в 246 странах), возвращает его координаты, высоту, население и живую погоду сейчас."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            },
-        },
-    },
-)
 
-_PLANNER_TOOLS: Final[tuple[ToolSchema, ...]] = (
-    _CORE_PLANNER_TOOLS[0],
-    *_WORLD_CITY_TOOLS,
-    _CORE_PLANNER_TOOLS[1],
-)
 
 _SEARCH_WEB_TOOLS: Final[tuple[ToolSchema, ...]] = (
     {
@@ -575,28 +547,21 @@ def _format_planner_prompt(
     *,
     factual_context: str,
     web_search_enabled: bool,
-    world_city_tool_enabled: bool = True,
 ) -> str:
     """Wraps factual context with Step 1 (Planner) tool-calling instructions."""
     lines: list[str] = [factual_context]
     if web_search_enabled:
         lines.append("")
         lines.append(
-            "Опционально: если для предзагруженного сюжета не хватает факта, "
-            "можно сделать один точный запрос через `search_web` без ссылок и сносок в плане."
+            "Используй `search_web` для поиска и проверки фактов по выбранным модификаторам "
+            "(точка мира, наука о Земле, этот день в истории) — без ссылок и сносок в плане."
         )
 
     lines.append("")
-    if world_city_tool_enabled:
-        lines.append(
-            "Вызови `get_nickname_candidates`, при отсутствии срочных заметок — "
-            "`get_random_world_city_weather`, и зафиксируй план через `submit_plan`."
-        )
-    else:
-        lines.append(
-            "Вызови `get_nickname_candidates`, используй предзагруженные модификаторы "
-            "из сводки и зафиксируй план через `submit_plan`."
-        )
+    lines.append(
+        "Вызови `get_nickname_candidates`, при необходимости найди факты через `search_web` "
+        "и зафиксируй план через `submit_plan`."
+    )
     return "\n".join(lines)
 
 
@@ -710,7 +675,6 @@ class DigestService:
         settings: Settings,
         nickname_space: NicknameSpace | None,
         geo_client: GeoTelemetryClient | None = None,
-        world_cities: WorldCityCatalog | None = None,
         searxng_client: SearxngClient | None = None,
         modifier_orchestrator: ModifierOrchestrator | None = None,
     ) -> None:
@@ -722,11 +686,8 @@ class DigestService:
         self._settings = settings
         self._space = nickname_space
         self._geo = geo_client
-        self._world_cities = world_cities
         self._searxng = searxng_client
         self._modifiers = modifier_orchestrator
-        self._recent_world_zones: deque[ClimateZone] = deque(maxlen=_RECENT_ZONES_WINDOW)
-        self._recent_world_countries: deque[str] = deque(maxlen=_RECENT_COUNTRIES_WINDOW)
 
     async def _fetch_place_weather(self, place: SavedPlace) -> WeatherSnapshot:
         """Fetches weather for a DB-backed `SavedPlace` by coordinates or city query."""
@@ -795,53 +756,6 @@ class DigestService:
             kp_index=kp_index,
         )
 
-    async def _fetch_random_world_city_payload(self) -> tuple[dict[str, JsonValue], str | None]:
-        """Picks a country-stratified random GeoNames settlement and fetches live weather."""
-        if self._world_cities is None:
-            return {
-                "error": (
-                    "База городов GeoNames не загружена (выполните `make fetch-cities`). "
-                    "Пропусти случайный город и переходи к submit_plan."
-                )
-            }, None
-
-        city = self._world_cities.pick_random_city(
-            exclude_zones=frozenset(self._recent_world_zones),
-            exclude_countries=frozenset(self._recent_world_countries),
-        )
-        zone = classify_climate_zone(city)
-        self._recent_world_zones.append(zone)
-        self._recent_world_countries.append(city.country_code)
-        try:
-            snap = await self._weather.get_by_coords(
-                lat=city.lat,
-                lon=city.lon,
-                label=city.name,
-            )
-            weather_line = snap.to_prompt_line()
-        except WeatherClientError as exc:
-            logger.debug("World city weather unavailable for '{}' ({}): {}", city.name, city.country_code, exc)
-            weather_line = "данные погоды временно недоступны"
-
-        payload: dict[str, JsonValue] = {
-            "name": city.name,
-            "country_code": city.country_code,
-            "climate_zone": zone.value,
-            "lat": round(city.lat, 2),
-            "lon": round(city.lon, 2),
-            "population": city.population,
-            "weather": weather_line,
-        }
-        elev_part = ""
-        if city.elevation_m is not None:
-            payload["elevation_m"] = city.elevation_m
-            elev_part = f", высота {city.elevation_m} м"
-        fact_line = (
-            f"{city.name} ({city.country_code}, {round(city.lat, 2)}°, {round(city.lon, 2)}°, "
-            f"население {city.population}{elev_part}): {weather_line}"
-        )
-        return payload, fact_line
-
     async def _complete_with_retry(
         self,
         messages: list[ChatMessage],
@@ -891,7 +805,6 @@ class DigestService:
         *,
         plan: _DigestPlan,
         context_summary: str,
-        world_city_fact: str | None,
         l10n: LexiconSchema,
         photo_bytes: bytes | None = None,
         on_progress: ProgressCallback | None = None,
@@ -912,8 +825,6 @@ class DigestService:
             "Исходная фактическая сводка (опирайся только на эти цифры):",
             context_summary,
         ]
-        if world_city_fact is not None:
-            writer_parts.extend(["", f"Случайный населённый пункт мира (GeoNames): {world_city_fact}"])
 
         messages: list[ChatMessage] = [
             {"role": "system", "content": writer_prompt},
@@ -1044,12 +955,10 @@ class DigestService:
     def _resolve_planner_tools(
         self,
         *,
-        world_city_tool_enabled: bool,
         use_native_search: bool,
     ) -> tuple[ToolSchema, ...]:
-        """Selects the active planner toolset (omitting duplicate world-city tool when pre-fetched)."""
-        base_tools = _PLANNER_TOOLS if world_city_tool_enabled else _CORE_PLANNER_TOOLS
-        return (*base_tools, *_SEARCH_WEB_TOOLS) if use_native_search else base_tools
+        """Selects the active planner toolset (`get_nickname_candidates`, `submit_plan`, optional `search_web`)."""
+        return (*_CORE_PLANNER_TOOLS, *_SEARCH_WEB_TOOLS) if use_native_search else _CORE_PLANNER_TOOLS
 
     async def _persist_digest_record(
         self,
@@ -1107,12 +1016,22 @@ class DigestService:
                     recipient.telegram_id,
                     exc,
                 )
-        await self._screen_manager.push_screen(
+        sent_msg = await self._screen_manager.push_screen(
             chat_id=recipient.telegram_id,
             text=generated.html_text,
             reply_markup=reply_markup,
             preserve_content=True,
         )
+        if sent_msg is not None and not generated.used_fallback:
+            async with self._session_factory() as session:
+                await SunshineRepository(session).record_delivery(
+                    digest_id=digest_id,
+                    chat_id=recipient.telegram_id,
+                    message_id=sent_msg.message_id,
+                    is_admin=recipient.is_admin,
+                    lang=recipient.lang,
+                )
+                await session.commit()
         logger.info(
             "Delivered {} digest id={} to telegram_id={} word={} ({}) fallback={}",
             digest_type.value,
@@ -1148,7 +1067,6 @@ class DigestService:
         if self._space is None or planner_prompt is None:
             return None, [], {}
 
-        world_city_tool_enabled = self._modifiers is None
         factual_context = _format_factual_context(
             local_now=local_now,
             weather_ctx=weather_ctx,
@@ -1159,7 +1077,6 @@ class DigestService:
         user_prompt = _format_planner_prompt(
             factual_context=factual_context,
             web_search_enabled=self._settings.llm.enable_web_search,
-            world_city_tool_enabled=world_city_tool_enabled,
         )
 
         sampler_cfg = make_sampler_config(
@@ -1173,16 +1090,12 @@ class DigestService:
         ]
 
         use_native_search = self._searxng is not None and self._settings.llm.enable_web_search
-        planner_tools = self._resolve_planner_tools(
-            world_city_tool_enabled=world_city_tool_enabled,
-            use_native_search=use_native_search,
-        )
+        planner_tools = self._resolve_planner_tools(use_native_search=use_native_search)
         session_excluded: set[int] = set(base_state.session_excluded)
         offered_sources: dict[str, str] = {}
         offered_batches: list[list[str]] = []
         candidate_calls = 0
         search_calls = 0
-        world_city_fact: str | None = None
 
         for step in range(1, self._settings.llm.max_tool_steps + 1):
             await _emit_progress(
@@ -1236,13 +1149,6 @@ class DigestService:
                     messages.append(make_tool_result_message(call.call_id, nick_payload))
                     continue
 
-                if call.name == "get_random_world_city_weather":
-                    city_payload, city_fact = await self._fetch_random_world_city_payload()
-                    if city_fact is not None:
-                        world_city_fact = city_fact
-                    messages.append(make_tool_result_message(call.call_id, city_payload))
-                    continue
-
                 if call.name == "search_web":
                     await _emit_progress(
                         on_progress,
@@ -1274,7 +1180,6 @@ class DigestService:
                     final_html = await self._run_writer_pass(
                         plan=plan,
                         context_summary=factual_context,
-                        world_city_fact=world_city_fact,
                         l10n=l10n,
                         photo_bytes=photo_bytes,
                         on_progress=on_progress,
@@ -1518,8 +1423,11 @@ class DigestService:
                 generated=generated,
                 digest_type=DigestType.MORNING,
             )
-        except (BotCoreError, SQLAlchemyError, ValueError, OSError):
+        except (BotCoreError, SQLAlchemyError):
             logger.exception("Scheduled morning digest generation or persistence failed")
+            return
+        except (ValueError, OSError):
+            logger.exception("Scheduled morning digest runtime preparation failed")
             return
 
         for recipient in recipients:
@@ -1530,8 +1438,13 @@ class DigestService:
                     generated=generated,
                     digest_type=DigestType.MORNING,
                 )
-            except (BotCoreError, TelegramAPIError, OSError):
+            except (BotCoreError, TelegramAPIError):
                 logger.exception(
                     "Scheduled morning digest delivery failed for telegram_id={}",
+                    recipient.telegram_id,
+                )
+            except OSError:
+                logger.exception(
+                    "Scheduled morning digest I/O delivery failed for telegram_id={}",
                     recipient.telegram_id,
                 )

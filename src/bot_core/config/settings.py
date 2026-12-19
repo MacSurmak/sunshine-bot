@@ -136,7 +136,7 @@ class LlmSettings(_StrictModel):
     base_url: str = Field(min_length=1)
     model: str = Field(min_length=1)
     timeout_sec: int = Field(ge=10, le=300)
-    max_tool_steps: int = Field(ge=2, le=12)
+    max_tool_steps: int = Field(ge=2, le=16)
     enable_web_search: bool
     searxng_url: str = ""
     knowledge_collection_id: str
