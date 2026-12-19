@@ -140,8 +140,6 @@ class LlmSettings(_StrictModel):
     enable_web_search: bool
     searxng_url: str = ""
     knowledge_collection_id: str
-    writer_reasoning_effort: str = ""
-    writer_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
 
 
 class DigestSettings(_StrictModel):

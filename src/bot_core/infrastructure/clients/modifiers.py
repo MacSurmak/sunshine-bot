@@ -180,7 +180,7 @@ class ClimateAnomalyClient:
                 timeout=self._timeout_sec,
             )
         except httpx.HTTPError as exc:
-            logger.warning("Open-Meteo climate archive fetch failed: {}", exc)
+            logger.warning("Open-Meteo climate archive fetch failed: {}: {}", type(exc).__name__, exc)
             return None
 
         if response.status_code != HTTPStatus.OK:
@@ -224,7 +224,7 @@ class ClimateAnomalyClient:
                 timeout=self._timeout_sec,
             )
         except httpx.HTTPError as exc:
-            logger.warning("Open-Meteo historical day fetch failed for {}: {}", iso_day, exc)
+            logger.warning("Open-Meteo historical day fetch failed for {}: {}: {}", iso_day, type(exc).__name__, exc)
             return None
 
         if response.status_code != HTTPStatus.OK:

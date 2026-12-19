@@ -21,6 +21,8 @@ Extension Point:
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -43,6 +45,8 @@ _WIND_BREEZY_MAX: Final[int] = 10
 _WIND_STRONG_MAX: Final[int] = 20
 _SECONDS_PER_HOUR: Final[int] = 3600
 _SECONDS_PER_MINUTE: Final[int] = 60
+_MAX_HTTP_ATTEMPTS: Final[int] = 3
+_RETRY_BASE_DELAY_SEC: Final[float] = 0.5
 
 _AQI_LABELS_RU: Final[MappingProxyType[int, str]] = MappingProxyType(
     {
@@ -304,13 +308,14 @@ class OpenWeatherClient:
             "appid": self._api_key.get_secret_value(),
         }
         try:
-            response = await self._http.get(
-                _OWM_GEO_DIRECT_URL,
-                params=params,
-                timeout=self._timeout_sec,
-            )
+            response = await self._get_with_retry(_OWM_GEO_DIRECT_URL, params=params)
         except httpx.HTTPError as exc:
-            logger.debug("OpenWeatherMap direct geocoding skipped for '{}': {}", cleaned, exc)
+            logger.warning(
+                "OpenWeatherMap direct geocoding failed for '{}': {}: {}",
+                cleaned,
+                type(exc).__name__,
+                exc,
+            )
             return []
 
         if response.status_code != HTTPStatus.OK:
@@ -332,13 +337,13 @@ class OpenWeatherClient:
             "appid": self._api_key.get_secret_value(),
         }
         try:
-            response = await self._http.get(
-                _OWM_AIR_POLLUTION_URL,
-                params=params,
-                timeout=self._timeout_sec,
-            )
+            response = await self._get_with_retry(_OWM_AIR_POLLUTION_URL, params=params)
         except httpx.HTTPError as exc:
-            logger.debug("OpenWeatherMap AQI fetch skipped: {}", exc)
+            logger.warning(
+                "OpenWeatherMap AQI fetch failed: {}: {}",
+                type(exc).__name__,
+                exc,
+            )
             return None
 
         if response.status_code != HTTPStatus.OK:
@@ -361,6 +366,34 @@ class OpenWeatherClient:
                         aqi_label = _AQI_LABELS_RU.get(raw_aqi)
         return aqi_label
 
+    async def _get_with_retry(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, str | int | float],
+    ) -> httpx.Response:
+        """Executes an OpenWeatherMap GET request with retry on transient timeouts/connect errors."""
+        for attempt in range(1, _MAX_HTTP_ATTEMPTS + 1):
+            try:
+                return await self._http.get(
+                    url,
+                    params=params,
+                    timeout=self._timeout_sec,
+                )
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                if attempt >= _MAX_HTTP_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "OpenWeatherMap transient {} (attempt {}/{}), retrying: {}",
+                    type(exc).__name__,
+                    attempt,
+                    _MAX_HTTP_ATTEMPTS,
+                    exc,
+                )
+                await asyncio.sleep(_RETRY_BASE_DELAY_SEC * attempt)
+        msg = "Unreachable retry loop exit in OpenWeatherClient._get_with_retry"
+        raise WeatherClientError(msg)
+
     async def _fetch(
         self,
         *,
@@ -369,13 +402,9 @@ class OpenWeatherClient:
         fallback_coords: tuple[float, float] | None,
     ) -> WeatherSnapshot:
         try:
-            response = await self._http.get(
-                _OWM_CURRENT_URL,
-                params=params,
-                timeout=self._timeout_sec,
-            )
+            response = await self._get_with_retry(_OWM_CURRENT_URL, params=params)
         except httpx.HTTPError as exc:
-            msg = f"OpenWeatherMap request failed: {exc}"
+            msg = f"OpenWeatherMap request failed ({type(exc).__name__}): {exc}"
             raise WeatherClientError(msg) from exc
 
         if response.status_code == HTTPStatus.NOT_FOUND:

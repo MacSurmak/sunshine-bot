@@ -1,4 +1,4 @@
-"""Two-step Planner-Writer agentic digest service with external Russian prompts, DB places, and geo telemetry.
+"""Single-agent digest service with KV-cache-friendly tool loop, DB places, and geo telemetry.
 
 Responsibility:
     Coordinates:
@@ -6,23 +6,20 @@ Responsibility:
     2. Concurrent live weather fetching, current-location Air Quality (AQI), exact
        astronomical daylight delta vs yesterday, and NOAA planetary Kp-index.
     3. Recent digest history & active `ContextNote` loading (omitted from prompt when empty).
-    4. Step 1 (Planner, thinking ON): external `prompts/digest_planner.md`, blind nickname
-       sampling (`get_nickname_candidates` up to 3x), country-stratified GeoNames random
-       city weather (`get_random_world_city_weather`), and `submit_plan`.
-    5. Step 2 (Writer, thinking OFF via `writer_reasoning_effort`): external
-       `prompts/digest_writer.md` rendering clean, natural Russian Telegram HTML from the
-       validated plan and clean factual context (without planner tool instructions).
-    6. Telegram HTML sanitization, persistence of `DailyDigest` & `ShortlistLog`, and
-       delivery via `ScreenManager.push_screen`.
+    4. Single-pass agent loop over ONE static system prompt (`prompts/digest_agent.md`)
+       so every tool-calling step reuses the KV-cache prefix: blind nickname sampling
+       (`get_nickname_candidates` up to 3x), SearXNG web search (`search_web` up to 6x),
+       and final delivery via `submit_digest(base_word, display_word, html_text)`.
+    5. Telegram HTML sanitization, persistence of `DailyDigest`, `DigestDelivery`, and
+       `ShortlistLog`, and broadcast delivery via `ScreenManager.push_screen`.
 
 Invariants:
-    - Zero hardcoded prompts in Python; all system prompts live in `prompts/*.md`.
-    - Preserves OpenWebUI preset defaults unless `writer_temperature` is explicitly set.
-    - Enables `use_web_search` and `use_knowledge` strictly on step 1 of Planner.
+    - Zero hardcoded prompts in Python; the single system prompt lives in `prompts/digest_agent.md`.
+    - Never substitutes another saved city when the `is_current=True` place fails weather fetch.
     - Sanitizes Telegram HTML (strips RAG `[15]` citations, code fences, unsupported tags,
       and auto-closes unbalanced inline tags) before persisting or sending.
     - Validates `base_word` strictly against words offered by `get_nickname_candidates`.
-    - Falls back cleanly to localized weather digest if Planner, Writer, or `.npz` fails.
+    - Fails fast with `DigestGenerationError` if the agent or prompt loader fails.
 
 Dependencies:
     asyncio, dataclasses, datetime, html, html.parser, json, re, secrets, typing, loguru,
@@ -30,8 +27,7 @@ Dependencies:
     bot_core.infrastructure.*, bot_core.presentation.*.
 
 Extension Point:
-    Add Phase 2 Immich photo memory or cartographic map attachments directly in
-    `generate_and_send_digest`.
+    Add new agent tools directly to `_resolve_agent_tools` and `_run_agent_loop`.
 """
 
 from __future__ import annotations
@@ -104,20 +100,18 @@ from bot_core.infrastructure.nicknames.sampler import (
     make_sampler_config,
     sample_blind_shortlist,
 )
-from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
+from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.schema import LexiconSchema
-from bot_core.presentation.keyboards.common_kb import main_menu_kb
 from bot_core.presentation.keyboards.sunshine_kb import digest_reaction_kb
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 _MAX_RESAMPLE_CALLS: Final[int] = 3
 _MAX_WEB_SEARCH_CALLS: Final[int] = 6
 _MAX_LLM_CALL_ATTEMPTS: Final[int] = 3
-_MAX_WRITER_ATTEMPTS: Final[int] = 3
-_MAX_PLANNER_RUN_ATTEMPTS: Final[int] = 2
+_MAX_AGENT_RUN_ATTEMPTS: Final[int] = 2
 _RETRY_BACKOFF_BASE_SEC: Final[float] = 1.5
 _MISSING_TOOL_NUDGE: Final[str] = (
-    "Не пиши финальный текст на этом шаге: вызови нужный инструмент и заверши план вызовом submit_plan."
+    "Не отвечай обычным текстом: вызови нужный инструмент и передай готовый дайджест через submit_digest."
 )
 _SAMPLER_HISTORY_DAYS: Final[int] = 180
 _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
@@ -135,9 +129,7 @@ _MULTI_NEWLINE_RE: Final[re.Pattern[str]] = re.compile(r"\n{3,}")
 _ALLOWED_TG_TAGS: Final[frozenset[str]] = frozenset(
     {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre"}
 )
-_FALLBACK_WORD: Final[str] = "fallback"
-_PLANNER_PROMPT_NAME: Final[str] = "digest_planner"
-_WRITER_PROMPT_NAME: Final[str] = "digest_writer"
+_AGENT_PROMPT_NAME: Final[str] = "digest_agent"
 
 type ProgressCallback = Callable[[str], Awaitable[None]]
 
@@ -161,7 +153,7 @@ _SEASONS_RU: Final[tuple[str, ...]] = (
 
 _SEARCH_QUERY_PREVIEW_CHARS: Final[int] = 45
 
-_CORE_PLANNER_TOOLS: Final[tuple[ToolSchema, ...]] = (
+_CORE_AGENT_TOOLS: Final[tuple[ToolSchema, ...]] = (
     {
         "type": "function",
         "function": {
@@ -180,10 +172,10 @@ _CORE_PLANNER_TOOLS: Final[tuple[ToolSchema, ...]] = (
     {
         "type": "function",
         "function": {
-            "name": "submit_plan",
+            "name": "submit_digest",
             "description": (
-                "Фиксирует выбранное прозвище и короткий структурированный план (4-5 тезисов) "
-                "для финального писателя дайджеста."
+                "Передаёт выбранное прозвище и готовый финальный текст утреннего дайджеста "
+                "в формате Telegram HTML."
             ),
             "parameters": {
                 "type": "object",
@@ -200,15 +192,15 @@ _CORE_PLANNER_TOOLS: Final[tuple[ToolSchema, ...]] = (
                             "Форма прозвища для обращения (естественно адаптированная по-русски)."
                         ),
                     },
-                    "talking_points": {
+                    "html_text": {
                         "type": "string",
                         "description": (
-                            "Короткий структурированный план на русском (4-5 тезисов: погода/одежда, "
-                            "контраст, предзагруженные модификаторы, интонация) без готового художественного текста."
+                            "Готовый текст утреннего сообщения на русском (140-210 слов, 4-5 абзацев) "
+                            "с базовой строчной разметкой Telegram HTML."
                         ),
                     },
                 },
-                "required": ["base_word", "display_word", "talking_points"],
+                "required": ["base_word", "display_word", "html_text"],
                 "additionalProperties": False,
             },
         },
@@ -244,6 +236,10 @@ _SEARCH_WEB_TOOLS: Final[tuple[ToolSchema, ...]] = (
 )
 
 
+class DigestGenerationError(BotCoreError):
+    """Raised when the single-agent digest loop fails to produce a valid digest."""
+
+
 @dataclass(frozen=True)
 class DigestDeliveryResult:
     """Structured outcome of generating, persisting, and sending a digest."""
@@ -253,22 +249,11 @@ class DigestDeliveryResult:
     display_word: str
     word_source: str
     html_text: str
-    used_fallback: bool
-
-
-@dataclass(frozen=True)
-class _DigestPlan:
-    """Validated plan returned by Step 1 (Planner, thinking ON) via `submit_plan`."""
-
-    base_word: str
-    display_word: str
-    word_source: str
-    talking_points: str
 
 
 @dataclass(frozen=True)
 class _SubmittedDigest:
-    """Final digest produced by Step 2 (Writer, thinking OFF)."""
+    """Validated digest returned by the single-agent loop via `submit_digest`."""
 
     base_word: str
     display_word: str
@@ -307,7 +292,6 @@ class _GeneratedDigest:
     display_word: str
     word_source: str
     html_text: str
-    used_fallback: bool
     offered_batches: tuple[tuple[str, ...], ...]
     weather_json: str
     deliver_photo: DigestPhoto | None
@@ -543,43 +527,43 @@ def _format_factual_context(
     return "\n".join(lines)
 
 
-def _format_planner_prompt(
+def _format_agent_user_prompt(
     *,
     factual_context: str,
     web_search_enabled: bool,
 ) -> str:
-    """Wraps factual context with Step 1 (Planner) tool-calling instructions."""
+    """Wraps factual context with concise single-agent tool-calling instructions."""
     lines: list[str] = [factual_context]
     if web_search_enabled:
         lines.append("")
         lines.append(
             "Используй `search_web` для поиска и проверки фактов по выбранным модификаторам "
-            "(точка мира, наука о Земле, этот день в истории) — без ссылок и сносок в плане."
+            "(точка мира, наука о Земле, этот день в истории) — без ссылок и сносок в тексте."
         )
 
     lines.append("")
     lines.append(
         "Вызови `get_nickname_candidates`, при необходимости найди факты через `search_web` "
-        "и зафиксируй план через `submit_plan`."
+        "и передай готовый дайджест вызовом `submit_digest`."
     )
     return "\n".join(lines)
 
 
-def _validate_submitted_plan(
+def _validate_submitted_digest(
     arguments: dict[str, JsonValue],
     offered_sources: dict[str, str],
-) -> tuple[_DigestPlan | None, str | None]:
-    """Validates `submit_plan` tool arguments against the blind shortlist."""
+) -> tuple[_SubmittedDigest | None, str | None]:
+    """Validates `submit_digest` tool arguments against the blind shortlist and Telegram HTML rules."""
     raw_base = arguments.get("base_word")
     raw_display = arguments.get("display_word")
-    raw_points = arguments.get("talking_points")
+    raw_html = arguments.get("html_text")
     if (
         not isinstance(raw_base, str)
         or not isinstance(raw_display, str)
-        or not isinstance(raw_points, str)
-        or not raw_points.strip()
+        or not isinstance(raw_html, str)
+        or not raw_html.strip()
     ):
-        return None, "base_word, display_word и talking_points должны быть непустыми строками"
+        return None, "base_word, display_word и html_text должны быть непустыми строками"
 
     base_word = raw_base.strip()
     stripped_display = raw_display.strip()
@@ -590,75 +574,18 @@ def _validate_submitted_plan(
             f"Слово '{base_word}' отсутствует в списке get_nickname_candidates. "
             "Возьми точное слово из списка.",
         )
+    cleaned_html = sanitize_telegram_html(raw_html)
+    if not cleaned_html:
+        return None, "Поле html_text оказалось пустым после очистки HTML. Передай готовый текст дайджеста."
     return (
-        _DigestPlan(
+        _SubmittedDigest(
             base_word=base_word,
             display_word=display_word,
             word_source=offered_sources[base_word],
-            talking_points=strip_rag_citations(raw_points),
+            html_text=cleaned_html,
         ),
         None,
     )
-
-
-def _pick_random_fallback_word(
-    *,
-    space: NicknameSpace | None,
-    base_state: SamplerState,
-    sampler_cfg: SamplerConfig,
-    offered_sources: dict[str, str],
-) -> tuple[str, str, str]:
-    """Selects a random nickname word even when the LLM is completely unavailable."""
-    if offered_sources:
-        word, source = secrets.choice(list(offered_sources.items()))
-        return word, word, source
-    if space is None:
-        return _FALLBACK_WORD, _FALLBACK_WORD, _FALLBACK_WORD
-    try:
-        shortlist = sample_blind_shortlist(
-            space,
-            base_state,
-            sampler_cfg,
-            seed=secrets.randbits(63),
-        )
-    except SamplerError as exc:
-        logger.warning("Fallback random word sampling failed: {}", exc)
-        return _FALLBACK_WORD, _FALLBACK_WORD, _FALLBACK_WORD
-    if not shortlist.candidates:
-        return _FALLBACK_WORD, _FALLBACK_WORD, _FALLBACK_WORD
-    chosen = secrets.choice(list(shortlist.candidates))
-    return chosen.word, chosen.word, chosen.source
-
-
-def _build_fallback_digest(
-    *,
-    l10n: LexiconSchema,
-    weather_snapshots: tuple[WeatherSnapshot, ...],
-    notes: list[ContextNote],
-    display_word: str | None = None,
-) -> str:
-    """Builds a clean localized fallback morning digest when the LLM is unavailable."""
-    header = l10n.sunshine.digest_fallback_header
-    if display_word is not None and display_word != _FALLBACK_WORD:
-        header = f"{header} ({html.escape(display_word)})"
-    parts: list[str] = [header]
-    if weather_snapshots:
-        weather_lines = [
-            l10n.sunshine.digest_fallback_weather_line.format(
-                label=html.escape(snap.label),
-                temp=f"{snap.temp_c:+d}",
-                feels_like=f"{snap.feels_like_c:+d}",
-                description=html.escape(snap.description),
-                wind=snap.wind_speed_ms,
-            )
-            for snap in weather_snapshots
-        ]
-        parts.append("\n".join(weather_lines))
-    if notes:
-        note_lines = [f"• {html.escape(note.summary)}" for note in notes]
-        parts.append("\n".join(note_lines))
-    parts.append(l10n.sunshine.digest_fallback_footer)
-    return "\n\n".join(parts)
 
 
 class DigestService:
@@ -731,10 +658,6 @@ class DigestService:
             elif isinstance(item, BaseException):
                 logger.warning("Unexpected weather error for '{}': {}", place.name, item)
 
-        if current_snap is None and all_snaps:
-            current_snap = all_snaps[0]
-            contrast_snaps = all_snaps[1:]
-
         aqi_label: str | None = None
         daylight_delta_min: int | None = None
         if current_snap is not None and current_snap.lat is not None and current_snap.lon is not None:
@@ -800,77 +723,12 @@ class DigestService:
                     await _emit_progress(on_progress, l10n.sunshine.progress_llm_failed)
         return None
 
-    async def _run_writer_pass(
-        self,
-        *,
-        plan: _DigestPlan,
-        context_summary: str,
-        l10n: LexiconSchema,
-        photo_bytes: bytes | None = None,
-        on_progress: ProgressCallback | None = None,
-    ) -> str | None:
-        """Runs Step 2 (Writer) with thinking disabled and retries empty/transient responses."""
-        try:
-            writer_prompt = await self._prompts.read(_WRITER_PROMPT_NAME)
-        except PromptLoadError as exc:
-            logger.error("Writer prompt load failed: {}", exc)
-            return None
-
-        writer_parts: list[str] = [
-            f"Выбранное прозвище: {plan.display_word} (словарная форма: {plan.base_word})",
-            "",
-            "Утверждённый план (тезисы):",
-            plan.talking_points,
-            "",
-            "Исходная фактическая сводка (опирайся только на эти цифры):",
-            context_summary,
-        ]
-
-        messages: list[ChatMessage] = [
-            {"role": "system", "content": writer_prompt},
-            make_user_message("\n".join(writer_parts), image_bytes=photo_bytes),
-        ]
-        effort_raw = self._settings.llm.writer_reasoning_effort.strip()
-        effort_arg = effort_raw if effort_raw else None
-        await _emit_progress(on_progress, l10n.sunshine.progress_writer_start)
-        for attempt in range(1, _MAX_WRITER_ATTEMPTS + 1):
-            response = await self._complete_with_retry(
-                messages,
-                tools=None,
-                use_web_search=False,
-                use_knowledge=False,
-                reasoning_effort=effort_arg,
-                temperature=self._settings.llm.writer_temperature,
-                l10n=l10n,
-                on_progress=on_progress,
-            )
-            if response is None:
-                return None
-            cleaned = sanitize_telegram_html(response.content)
-            if cleaned:
-                return cleaned
-            logger.warning("Digest writer returned empty text (attempt {}/{})", attempt, _MAX_WRITER_ATTEMPTS)
-            if attempt < _MAX_WRITER_ATTEMPTS:
-                await _emit_progress(
-                    on_progress,
-                    l10n.sunshine.progress_writer_empty.format(
-                        attempt=attempt,
-                        max_attempts=_MAX_WRITER_ATTEMPTS,
-                    ),
-                )
-                await asyncio.sleep(_RETRY_BACKOFF_BASE_SEC * attempt)
-        return None
-
-    async def _load_planner_prompt(self) -> str | None:
-        """Loads the external planner system prompt, logging cleanly on failure."""
+    async def _load_agent_prompt(self) -> str:
+        """Loads the single external agent system prompt, failing fast if missing."""
         if self._space is None:
-            logger.warning("NicknameSpace is not loaded; falling back to weather-only digest")
-            return None
-        try:
-            return await self._prompts.read(_PLANNER_PROMPT_NAME)
-        except PromptLoadError as exc:
-            logger.error("Planner prompt load failed: {}", exc)
-            return None
+            msg = "NicknameSpace is not loaded; cannot run digest agent"
+            raise DigestGenerationError(msg)
+        return await self._prompts.read(_AGENT_PROMPT_NAME)
 
     def _execute_nickname_candidates(
         self,
@@ -888,7 +746,7 @@ class DigestService:
                 {
                     "error": (
                         "Достигнут лимит перегенераций списка. Выбери одно слово "
-                        "из уже показанных кандидатов и вызови submit_plan."
+                        "из уже показанных кандидатов и вызови submit_digest."
                     )
                 },
                 candidate_calls,
@@ -952,13 +810,13 @@ class DigestService:
         ]
         return {"results": results}, True
 
-    def _resolve_planner_tools(
+    def _resolve_agent_tools(
         self,
         *,
         use_native_search: bool,
     ) -> tuple[ToolSchema, ...]:
-        """Selects the active planner toolset (`get_nickname_candidates`, `submit_plan`, optional `search_web`)."""
-        return (*_CORE_PLANNER_TOOLS, *_SEARCH_WEB_TOOLS) if use_native_search else _CORE_PLANNER_TOOLS
+        """Selects the active agent toolset (`get_nickname_candidates`, `submit_digest`, optional `search_web`)."""
+        return (*_CORE_AGENT_TOOLS, *_SEARCH_WEB_TOOLS) if use_native_search else _CORE_AGENT_TOOLS
 
     async def _persist_digest_record(
         self,
@@ -994,11 +852,7 @@ class DigestService:
     ) -> DigestDeliveryResult:
         """Pushes the optional photo notice and digest screen to one recipient."""
         l10n = self._screen_manager.lexicon_for(recipient.lang)
-        reply_markup = (
-            main_menu_kb(l10n, is_admin=recipient.is_admin)
-            if generated.used_fallback
-            else digest_reaction_kb(l10n, digest_id=digest_id, is_admin=recipient.is_admin)
-        )
+        reply_markup = digest_reaction_kb(l10n, digest_id=digest_id, is_admin=recipient.is_admin)
         deliver_photo = generated.deliver_photo
         if deliver_photo is not None:
             try:
@@ -1022,7 +876,7 @@ class DigestService:
             reply_markup=reply_markup,
             preserve_content=True,
         )
-        if sent_msg is not None and not generated.used_fallback:
+        if sent_msg is not None:
             async with self._session_factory() as session:
                 await SunshineRepository(session).record_delivery(
                     digest_id=digest_id,
@@ -1033,13 +887,12 @@ class DigestService:
                 )
                 await session.commit()
         logger.info(
-            "Delivered {} digest id={} to telegram_id={} word={} ({}) fallback={}",
+            "Delivered {} digest id={} to telegram_id={} word={} ({})",
             digest_type.value,
             digest_id,
             recipient.telegram_id,
             generated.base_word,
             generated.word_source,
-            generated.used_fallback,
         )
         return DigestDeliveryResult(
             digest_id=digest_id,
@@ -1047,7 +900,6 @@ class DigestService:
             display_word=generated.display_word,
             word_source=generated.word_source,
             html_text=generated.html_text,
-            used_fallback=generated.used_fallback,
         )
 
     async def _run_agent_loop(
@@ -1062,10 +914,8 @@ class DigestService:
         modifier_bundle: ModifierBundle | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> tuple[_SubmittedDigest | None, list[list[str]], dict[str, str]]:
-        """Executes Step 1 (Planner) followed by Step 2 (Writer) over pre-fetched context."""
-        planner_prompt = await self._load_planner_prompt()
-        if self._space is None or planner_prompt is None:
-            return None, [], {}
+        """Executes the single-pass KV-cache-friendly agent loop ending with `submit_digest`."""
+        agent_prompt = await self._load_agent_prompt()
 
         factual_context = _format_factual_context(
             local_now=local_now,
@@ -1074,7 +924,7 @@ class DigestService:
             recent_digests=recent_digests,
             modifier_bundle=modifier_bundle,
         )
-        user_prompt = _format_planner_prompt(
+        user_prompt = _format_agent_user_prompt(
             factual_context=factual_context,
             web_search_enabled=self._settings.llm.enable_web_search,
         )
@@ -1085,12 +935,12 @@ class DigestService:
         )
         photo_bytes = _extract_photo_bytes(modifier_bundle)
         messages: list[ChatMessage] = [
-            {"role": "system", "content": planner_prompt},
+            {"role": "system", "content": agent_prompt},
             make_user_message(user_prompt, image_bytes=photo_bytes),
         ]
 
         use_native_search = self._searxng is not None and self._settings.llm.enable_web_search
-        planner_tools = self._resolve_planner_tools(use_native_search=use_native_search)
+        agent_tools = self._resolve_agent_tools(use_native_search=use_native_search)
         session_excluded: set[int] = set(base_state.session_excluded)
         offered_sources: dict[str, str] = {}
         offered_batches: list[list[str]] = []
@@ -1100,7 +950,7 @@ class DigestService:
         for step in range(1, self._settings.llm.max_tool_steps + 1):
             await _emit_progress(
                 on_progress,
-                l10n.sunshine.progress_planner_step.format(step=step),
+                l10n.sunshine.progress_agent_step.format(step=step),
             )
             use_web = (
                 step == 1
@@ -1110,23 +960,23 @@ class DigestService:
             use_kb = step == 1 and bool(self._settings.llm.knowledge_collection_id.strip())
             response = await self._complete_with_retry(
                 messages,
-                tools=planner_tools,
+                tools=agent_tools,
                 use_web_search=use_web,
                 use_knowledge=use_kb,
                 l10n=l10n,
                 on_progress=on_progress,
             )
             if response is None:
-                logger.warning("Digest planner step {} failed after retries", step)
+                logger.warning("Digest agent step {} failed after retries", step)
                 return None, offered_batches, offered_sources
 
             messages.append(response.to_assistant_message())
             if not response.tool_calls:
                 logger.warning(
-                    "Digest planner step {} returned no tool calls; nudging to continue",
+                    "Digest agent step {} returned no tool calls; nudging to continue",
                     step,
                 )
-                await _emit_progress(on_progress, l10n.sunshine.progress_planner_nudge)
+                await _emit_progress(on_progress, l10n.sunshine.progress_agent_nudge)
                 messages.append({"role": "user", "content": _MISSING_TOOL_NUDGE})
                 continue
 
@@ -1144,7 +994,7 @@ class DigestService:
                         return None, offered_batches, offered_sources
                     await _emit_progress(
                         on_progress,
-                        l10n.sunshine.progress_planner_nicknames.format(batch=candidate_calls),
+                        l10n.sunshine.progress_agent_nicknames.format(batch=candidate_calls),
                     )
                     messages.append(make_tool_result_message(call.call_id, nick_payload))
                     continue
@@ -1152,7 +1002,7 @@ class DigestService:
                 if call.name == "search_web":
                     await _emit_progress(
                         on_progress,
-                        l10n.sunshine.progress_planner_search.format(
+                        l10n.sunshine.progress_agent_search.format(
                             query=_format_search_query_preview(call.arguments)
                         ),
                     )
@@ -1165,34 +1015,20 @@ class DigestService:
                     messages.append(make_tool_result_message(call.call_id, search_payload))
                     continue
 
-                if call.name == "submit_plan":
-                    plan, plan_err = _validate_submitted_plan(call.arguments, offered_sources)
-                    if plan is None:
-                        await _emit_progress(on_progress, l10n.sunshine.progress_planner_word_fix)
+                if call.name == "submit_digest":
+                    submitted, submit_err = _validate_submitted_digest(call.arguments, offered_sources)
+                    if submitted is None:
+                        await _emit_progress(on_progress, l10n.sunshine.progress_agent_fix)
                         messages.append(
-                            make_tool_result_message(call.call_id, {"error": plan_err if plan_err is not None else "Invalid plan"})
+                            make_tool_result_message(
+                                call.call_id,
+                                {"error": submit_err if submit_err is not None else "Invalid digest"},
+                            )
                         )
                         continue
                     await _emit_progress(
                         on_progress,
-                        l10n.sunshine.progress_plan_ready.format(word=plan.display_word),
-                    )
-                    final_html = await self._run_writer_pass(
-                        plan=plan,
-                        context_summary=factual_context,
-                        l10n=l10n,
-                        photo_bytes=photo_bytes,
-                        on_progress=on_progress,
-                    )
-                    submitted = (
-                        _SubmittedDigest(
-                            base_word=plan.base_word,
-                            display_word=plan.display_word,
-                            word_source=plan.word_source,
-                            html_text=final_html,
-                        )
-                        if final_html is not None
-                        else None
+                        l10n.sunshine.progress_digest_ready.format(word=submitted.display_word),
                     )
                     return submitted, offered_batches, offered_sources
 
@@ -1204,7 +1040,7 @@ class DigestService:
                 )
 
         logger.warning(
-            "Digest planner exceeded max_tool_steps={} without submit_plan",
+            "Digest agent exceeded max_tool_steps={} without submit_digest",
             self._settings.llm.max_tool_steps,
         )
         return None, offered_batches, offered_sources
@@ -1275,9 +1111,8 @@ class DigestService:
 
         submitted: _SubmittedDigest | None = None
         offered_batches: list[list[str]] = []
-        offered_sources: dict[str, str] = {}
-        for run_idx in range(1, _MAX_PLANNER_RUN_ATTEMPTS + 1):
-            submitted, run_batches, run_sources = await self._run_agent_loop(
+        for run_idx in range(1, _MAX_AGENT_RUN_ATTEMPTS + 1):
+            submitted, run_batches, _run_sources = await self._run_agent_loop(
                 local_now=local_now,
                 weather_ctx=weather_ctx,
                 notes=notes,
@@ -1288,54 +1123,28 @@ class DigestService:
                 on_progress=on_progress,
             )
             offered_batches.extend(run_batches)
-            offered_sources.update(run_sources)
             if submitted is not None:
                 break
-            if run_idx < _MAX_PLANNER_RUN_ATTEMPTS:
+            if run_idx < _MAX_AGENT_RUN_ATTEMPTS:
                 logger.warning(
                     "Digest generation run {}/{} failed; retrying full pass",
                     run_idx,
-                    _MAX_PLANNER_RUN_ATTEMPTS,
+                    _MAX_AGENT_RUN_ATTEMPTS,
                 )
                 await _emit_progress(
                     on_progress,
                     l10n.sunshine.progress_pass_retry.format(
                         run=run_idx,
-                        max_runs=_MAX_PLANNER_RUN_ATTEMPTS,
+                        max_runs=_MAX_AGENT_RUN_ATTEMPTS,
                     ),
                 )
                 await asyncio.sleep(_RETRY_BACKOFF_BASE_SEC * run_idx)
 
-        used_fallback = submitted is None
-        if submitted is not None:
-            base_word = submitted.base_word
-            display_word = submitted.display_word
-            word_source = submitted.word_source
-            html_text = submitted.html_text
-        else:
-            await _emit_progress(on_progress, l10n.sunshine.progress_fallback)
-            sampler_cfg = make_sampler_config(
-                taste_count=self._settings.digest.taste_count,
-                explore_count=self._settings.digest.explore_count,
-            )
-            base_word, display_word, word_source = _pick_random_fallback_word(
-                space=self._space,
-                base_state=base_state,
-                sampler_cfg=sampler_cfg,
-                offered_sources=offered_sources,
-            )
-            html_text = _build_fallback_digest(
-                l10n=l10n,
-                weather_snapshots=weather_ctx.all_snapshots,
-                notes=notes,
-                display_word=display_word,
-            )
+        if submitted is None:
+            msg = f"Digest agent failed to submit a valid digest after {_MAX_AGENT_RUN_ATTEMPTS} attempts"
+            raise DigestGenerationError(msg)
 
-        deliver_photo = (
-            modifier_bundle.photo
-            if not used_fallback and modifier_bundle is not None
-            else None
-        )
+        deliver_photo = modifier_bundle.photo if modifier_bundle is not None else None
         weather_payload: dict[str, JsonValue] = {
             "snapshots": [snap.model_dump(mode="json") for snap in weather_ctx.all_snapshots],
             "modifiers": (
@@ -1347,11 +1156,10 @@ class DigestService:
 
         return _GeneratedDigest(
             local_now=local_now,
-            base_word=base_word,
-            display_word=display_word,
-            word_source=word_source,
-            html_text=html_text,
-            used_fallback=used_fallback,
+            base_word=submitted.base_word,
+            display_word=submitted.display_word,
+            word_source=submitted.word_source,
+            html_text=submitted.html_text,
             offered_batches=tuple(tuple(batch) for batch in offered_batches),
             weather_json=json.dumps(weather_payload, ensure_ascii=False),
             deliver_photo=deliver_photo,
