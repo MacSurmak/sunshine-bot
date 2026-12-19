@@ -100,6 +100,15 @@ def _parse_iso_date(raw: _JsonValue) -> date | None:
             return None
 
 
+def _first_iso_date(*values: _JsonValue) -> date | None:
+    """Returns the first valid ISO calendar date from candidate metadata fields."""
+    for value in values:
+        parsed = _parse_iso_date(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _parse_float(raw: _JsonValue) -> float | None:
     """Safely extracts a finite float coordinate from a JSON field."""
     if isinstance(raw, bool):
@@ -159,10 +168,10 @@ def _parse_asset(raw: _JsonValue) -> ImmichAsset | None:
     exif_raw = raw.get("exifInfo")
     exif: dict[str, _JsonValue] = exif_raw if isinstance(exif_raw, dict) else {}
 
-    shot_date = (
-        _parse_iso_date(exif.get("dateTimeOriginal"))
-        or _parse_iso_date(raw.get("localDateTime"))
-        or _parse_iso_date(raw.get("fileCreatedAt"))
+    shot_date = _first_iso_date(
+        exif.get("dateTimeOriginal"),
+        raw.get("localDateTime"),
+        raw.get("fileCreatedAt"),
     )
     lat = _parse_float(exif.get("latitude"))
     lon = _parse_float(exif.get("longitude"))

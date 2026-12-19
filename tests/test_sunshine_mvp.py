@@ -33,13 +33,16 @@ from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import numpy as np
 import pytest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Location, Message, TelegramObject
+from pydantic import SecretStr
 
 from bot_core.application.digest_service import (
     DigestDeliveryResult,
+    DigestGenerationError,
     DigestService,
     ProgressCallback,
     build_sampler_state,
@@ -72,7 +75,11 @@ from bot_core.infrastructure.clients.llm import (
     ToolSchema,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
-from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
+from bot_core.infrastructure.clients.openweather import (
+    OpenWeatherClient,
+    WeatherClientError,
+    WeatherSnapshot,
+)
 from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
@@ -184,27 +191,23 @@ def test_sanitize_telegram_html_handles_fences_markdown_and_broken_tags() -> Non
     assert sanitized.count("<b>") == sanitized.count("</b>")
 
 
-def test_default_llm_settings_use_gemma4_and_none_effort(test_settings: Settings) -> None:
-    """Default example config targets gemma4-thinking with canonical reasoning_effort='none'."""
+def test_default_llm_settings_use_gemma4(test_settings: Settings) -> None:
+    """Default example config targets gemma4 with single-agent tool budget."""
     assert test_settings.llm.model == "gemma4"
-    assert test_settings.llm.writer_reasoning_effort == ""
-    assert test_settings.llm.writer_temperature is None
+    assert test_settings.llm.max_tool_steps >= 8
 
 
 @pytest.mark.asyncio
 async def test_prompt_loader_reads_repo_prompts_and_blocks_traversal() -> None:
     """PromptLoader reads all external Russian prompts and rejects path traversal."""
     loader = PromptLoader(_PROMPTS_DIR)
-    planner = await loader.read("digest_planner")
-    writer = await loader.read("digest_writer")
+    agent = await loader.read("digest_agent")
     note = await loader.read("note_parser")
-    assert "get_nickname_candidates" in planner
-    assert "submit_plan" in planner
-    assert "на «ты»" in planner
-    assert "мужского рода" in planner
-    assert "Telegram HTML" in writer
-    assert "Строго на «ты»" in writer
-    assert "мужского рода" in writer
+    assert "get_nickname_candidates" in agent
+    assert "submit_digest" in agent
+    assert "Telegram HTML" in agent
+    assert "Строго на «ты»" in agent
+    assert "мужского рода" in agent
     assert "save_note" in note
 
     with pytest.raises(PromptLoadError):
@@ -338,47 +341,37 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
                 tool_calls=(
                     LlmToolCall(
                         call_id="call_2",
-                        name="submit_plan",
+                        name="submit_digest",
                         arguments={
                             "base_word": "invented_word",
                             "display_word": "invented_word",
-                            "talking_points": "1. Погода",
+                            "html_text": "<b>Доброе утро!</b>",
                         },
                         raw_arguments="{}",
                     ),
                 ),
             )
-        if call_num == 3:
-            err_payload = json.loads(str(messages[-1]["content"]))
-            assert "error" in err_payload
-            chosen = seen_candidates[0]
-            return LlmResponse(
-                content="",
-                finish_reason="tool_calls",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="call_3",
-                        name="submit_plan",
-                        arguments={
-                            "base_word": chosen,
-                            "display_word": f"{chosen}!",
-                            "talking_points": "1. На Воробьёвых горах -5°C.\n2. В Кирове -12°C.\n3. В Абеше (Чад) жара.",
-                        },
-                        raw_arguments="{}",
-                    ),
-                ),
-            )
-        # Call 4 is Step 2 Writer (thinking OFF via reasoning_effort="none", tools=None)
-        writer_user_msg = str(messages[1]["content"])
-        assert tools is None and reasoning_effort is None
-        assert "get_nickname_candidates" not in writer_user_msg
+        err_payload = json.loads(str(messages[-1]["content"]))
+        assert "error" in err_payload
+        chosen = seen_candidates[0]
         return LlmResponse(
-            content=(
-                f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\n"
-                "На Воробьёвых горах -5°C, зато в Кирове -12°C [7]."
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=(
+                LlmToolCall(
+                    call_id="call_3",
+                    name="submit_digest",
+                    arguments={
+                        "base_word": chosen,
+                        "display_word": f"{chosen}!",
+                        "html_text": (
+                            f"<b>Доброе утро, {chosen}!</b>\n\n"
+                            "На Воробьёвых горах -5°C, зато в Кирове -12°C [7]."
+                        ),
+                    },
+                    raw_arguments="{}",
+                ),
             ),
-            finish_reason="stop",
-            tool_calls=(),
         )
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
@@ -399,7 +392,6 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
     )
     result = await service.generate_and_send_digest(777, digest_type=DigestType.MORNING)
 
-    assert not result.used_fallback
     assert result.base_word == seen_candidates[0]
     assert result.display_word == f"{seen_candidates[0]}!"
     assert "Воробьёвых горах" in result.html_text
@@ -407,10 +399,10 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
     # Empty notes section MUST be omitted from the prompt
     assert "Активные заметки" not in first_user_prompt[0]
     assert "Текущее местонахождение" in first_user_prompt[0]
+    assert len(recorded_flags) == 3
     assert recorded_flags[0] == (test_settings.llm.enable_web_search, False, None)
     assert recorded_flags[1] == (False, False, None)
     assert recorded_flags[2] == (False, False, None)
-    assert recorded_flags[3] == (False, False, None)
     mock_screen.push_screen.assert_awaited_once()
 
     async with db_manager.session_factory() as session:
@@ -426,14 +418,14 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
 
 
 @pytest.mark.asyncio
-async def test_digest_service_falls_back_on_llm_error(
+async def test_digest_service_fails_fast_on_llm_error(
     tmp_path: Path,
     db_manager: DatabaseManager,
     test_settings: Settings,
     test_lexicon: LexiconRegistry,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Retries LLM gateway errors and still picks a random nickname word on total outage."""
+    """Retries LLM gateway errors and fails fast with DigestGenerationError without sending fake fallback."""
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     space = _build_synthetic_space(tmp_path)
 
@@ -441,8 +433,8 @@ async def test_digest_service_falls_back_on_llm_error(
         user_repo = UserRepository(session)
         await user_repo.create(
             telegram_id=888,
-            username="fallback_user",
-            full_name="Fallback User",
+            username="failfast_user",
+            full_name="Failfast User",
             role=UserRole.USER,
             lang="en",
             is_authorized=True,
@@ -475,15 +467,11 @@ async def test_digest_service_falls_back_on_llm_error(
         settings=test_settings,
         nickname_space=space,
     )
-    result = await service.generate_and_send_digest(888)
+    with pytest.raises(DigestGenerationError):
+        await service.generate_and_send_digest(888)
 
-    assert result.used_fallback is True
     assert mock_llm.complete.await_count >= 3
-    assert result.base_word in space.word_to_index
-    assert result.word_source in {"taste", "explore"}
-    assert result.display_word in result.html_text
-    assert "Воробьёвы горы" in result.html_text
-    mock_screen.push_screen.assert_awaited_once()
+    mock_screen.push_screen.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -562,24 +550,33 @@ async def test_digest_service_retries_transient_llm_missing_tool_and_empty_write
                 tool_calls=(
                     LlmToolCall(
                         call_id="c_retry_2",
-                        name="submit_plan",
+                        name="submit_digest",
                         arguments={
                             "base_word": chosen,
                             "display_word": chosen,
-                            "talking_points": "1. Погода на Воробьёвых горах.",
+                            "html_text": "",
                         },
                         raw_arguments="{}",
                     ),
                 ),
             )
-        if call_counter == 5:
-            assert tools is None
-            return LlmResponse(content="", finish_reason="stop", tool_calls=())
-        assert tools is None
+        assert tools is not None
+        chosen = seen_candidates[0]
         return LlmResponse(
-            content=f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\nНа Воробьёвых горах -2°C.",
-            finish_reason="stop",
-            tool_calls=(),
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=(
+                LlmToolCall(
+                    call_id="c_retry_3",
+                    name="submit_digest",
+                    arguments={
+                        "base_word": chosen,
+                        "display_word": chosen,
+                        "html_text": f"<b>Доброе утро, {chosen}!</b>\n\nНа Воробьёвых горах -2°C.",
+                    },
+                    raw_arguments="{}",
+                ),
+            ),
         )
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
@@ -600,7 +597,6 @@ async def test_digest_service_retries_transient_llm_missing_tool_and_empty_write
     )
     result = await service.generate_and_send_digest(889)
 
-    assert result.used_fallback is False
     assert result.base_word == seen_candidates[0]
     assert "Воробьёвых горах" in result.html_text
 
@@ -824,21 +820,18 @@ async def test_digest_service_uses_native_searxng_tool_without_legacy_web_search
                 tool_calls=(
                     LlmToolCall(
                         call_id="ns_3",
-                        name="submit_plan",
+                        name="submit_digest",
                         arguments={
                             "base_word": chosen,
                             "display_word": chosen,
-                            "talking_points": "1. Погода.\n2. Новость про Sentinel-2C.",
+                            "html_text": f"<b>Доброе утро, {chosen}!</b>\n\nНа Воробьёвых горах -1°C.",
                         },
                         raw_arguments="{}",
                     ),
                 ),
             )
-        return LlmResponse(
-            content=f"<b>Доброе утро, {seen_candidates[0]}!</b>\n\nНа Воробьёвых горах -1°C.",
-            finish_reason="stop",
-            tool_calls=(),
-        )
+        msg = "Unexpected extra LLM call after submit_digest"
+        raise AssertionError(msg)
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
     mock_llm.complete = AsyncMock(side_effect=native_complete)
@@ -858,7 +851,7 @@ async def test_digest_service_uses_native_searxng_tool_without_legacy_web_search
         searxng_client=mock_searxng,
     )
     result = await service.generate_and_send_digest(890)
-    assert result.used_fallback is False
+    assert "Воробьёвых горах" in result.html_text
     mock_searxng.search.assert_awaited_once_with("earth observation satellite news")
 
 
@@ -1083,8 +1076,7 @@ async def test_digest_omits_duplicate_world_city_tool_reports_progress_and_seaso
     """Verifies orchestrator omits legacy world-city tool, injects season, and emits progress."""
     prompts_dir = tmp_path / "prompts_c20"
     prompts_dir.mkdir()
-    (prompts_dir / "digest_planner.md").write_text("Planner prompt", encoding="utf-8")
-    (prompts_dir / "digest_writer.md").write_text("Writer prompt", encoding="utf-8")
+    (prompts_dir / "digest_agent.md").write_text("Agent prompt", encoding="utf-8")
     space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
@@ -1139,25 +1131,22 @@ async def test_digest_omits_duplicate_world_city_tool_reports_progress_and_seaso
             args: dict[str, JsonValue] = {
                 "base_word": chosen,
                 "display_word": chosen.capitalize(),
-                "talking_points": "1. Приветствие.",
+                "html_text": f"Доброе утро, <b>{chosen.capitalize()}</b>! Сегодня мягкая зима.",
             }
             return LlmResponse(
                 content="",
                 tool_calls=(
                     LlmToolCall(
                         call_id="c2",
-                        name="submit_plan",
+                        name="submit_digest",
                         arguments=args,
                         raw_arguments=json.dumps(args, ensure_ascii=False),
                     ),
                 ),
                 finish_reason="tool_calls",
             )
-        return LlmResponse(
-            content="Доброе утро, <b>Word000</b>! Сегодня мягкая зима.",
-            tool_calls=(),
-            finish_reason="stop",
-        )
+        msg = "Unexpected call without tools"
+        raise AssertionError(msg)
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
     mock_llm.complete = AsyncMock(side_effect=fake_complete)
@@ -1201,11 +1190,11 @@ async def test_digest_omits_duplicate_world_city_tool_reports_progress_and_seaso
         stages.append(msg)
 
     result = await service.generate_and_send_digest(5050, on_progress=on_progress)
-    assert result.used_fallback is False
+    assert result.display_word in result.html_text
     assert all("get_random_world_city_weather" not in names for names in captured_tool_names)
     assert any("сезон:" in prompt for prompt in captured_user_prompts)
     assert any("Ушуая" in stage for stage in stages)
-    assert any("Писатель" in stage for stage in stages)
+    assert any("Дайджест готов" in stage for stage in stages)
 
     # Scheduled morning cron broadcasts to all active authorized users (including user 5050)
     await service.run_scheduled_morning_digest()
@@ -1305,7 +1294,6 @@ async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in
             display_word="Компас мой",
             word_source="explore",
             html_text="Доброе утро!",
-            used_fallback=False,
         )
 
     digest_service = MagicMock(spec=DigestService)
@@ -1336,8 +1324,7 @@ async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id
     """Sends standalone photo notice before push_screen and persists immich_asset_id in weather_json."""
     prompts_dir = tmp_path / "prompts_c21"
     prompts_dir.mkdir()
-    (prompts_dir / "digest_planner.md").write_text("Planner prompt", encoding="utf-8")
-    (prompts_dir / "digest_writer.md").write_text("Writer prompt", encoding="utf-8")
+    (prompts_dir / "digest_agent.md").write_text("Agent prompt", encoding="utf-8")
     space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
@@ -1381,25 +1368,22 @@ async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id
             args: dict[str, JsonValue] = {
                 "base_word": chosen,
                 "display_word": chosen.capitalize(),
-                "talking_points": "1. Приветствие и фото.",
+                "html_text": f"<b>{chosen.capitalize()}</b>, доброе утро! Вспомнил наш летний снимок.",
             }
             return LlmResponse(
                 content="",
                 tool_calls=(
                     LlmToolCall(
                         call_id="c2",
-                        name="submit_plan",
+                        name="submit_digest",
                         arguments=args,
                         raw_arguments=json.dumps(args, ensure_ascii=False),
                     ),
                 ),
                 finish_reason="tool_calls",
             )
-        return LlmResponse(
-            content="<b>Word000</b>, доброе утро! Вспомнил наш летний снимок.",
-            tool_calls=(),
-            finish_reason="stop",
-        )
+        msg = "Unexpected call without tools"
+        raise AssertionError(msg)
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
     mock_llm.complete = AsyncMock(side_effect=fake_complete)
@@ -1445,17 +1429,14 @@ async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id
     )
 
     result = await service.generate_and_send_digest(6060)
-    assert result.used_fallback is False
+    assert "летний снимок" in result.html_text
     expected_image_part = {
         "type": "image_url",
         "image_url": {"url": "data:image/jpeg;base64,/9j/UEhPVE8="},
     }
-    planner_messages = mock_llm.complete.await_args_list[0].args[0]
-    writer_messages = mock_llm.complete.await_args_list[-1].args[0]
-    assert isinstance(planner_messages[1]["content"], list)
-    assert expected_image_part in planner_messages[1]["content"]
-    assert isinstance(writer_messages[1]["content"], list)
-    assert expected_image_part in writer_messages[1]["content"]
+    agent_messages = mock_llm.complete.await_args_list[0].args[0]
+    assert isinstance(agent_messages[1]["content"], list)
+    assert expected_image_part in agent_messages[1]["content"]
     mock_screen.send_photo_notice.assert_awaited_once()
     photo_kwargs = mock_screen.send_photo_notice.await_args.kwargs
     assert photo_kwargs["chat_id"] == 6060
@@ -1489,8 +1470,7 @@ async def test_scheduled_morning_digest_broadcasts_identical_content_to_admin_an
     space = _build_synthetic_space(tmp_path)
     prompts_dir = tmp_path / "prompts_shared"
     prompts_dir.mkdir()
-    (prompts_dir / "digest_planner.md").write_text("План.", encoding="utf-8")
-    (prompts_dir / "digest_writer.md").write_text("Писатель.", encoding="utf-8")
+    (prompts_dir / "digest_agent.md").write_text("Агент.", encoding="utf-8")
 
     async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
@@ -1569,25 +1549,22 @@ async def test_scheduled_morning_digest_broadcasts_identical_content_to_admin_an
             args: dict[str, JsonValue] = {
                 "base_word": chosen,
                 "display_word": chosen.capitalize(),
-                "talking_points": "- Один общий утренний выпуск для двоих.",
+                "html_text": f"<b>{chosen.capitalize()}</b>, доброе утро! В Москве +4°C и ясно.",
             }
             return LlmResponse(
                 content="",
                 tool_calls=(
                     LlmToolCall(
                         call_id="c2",
-                        name="submit_plan",
+                        name="submit_digest",
                         arguments=args,
                         raw_arguments=json.dumps(args, ensure_ascii=False),
                     ),
                 ),
                 finish_reason="tool_calls",
             )
-        return LlmResponse(
-            content="<b>Word000</b>, доброе утро! В Москве +4°C и ясно.",
-            tool_calls=(),
-            finish_reason="stop",
-        )
+        msg = "Unexpected call without tools"
+        raise AssertionError(msg)
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
     mock_llm.complete = AsyncMock(side_effect=fake_complete)
@@ -1632,7 +1609,7 @@ async def test_scheduled_morning_digest_broadcasts_identical_content_to_admin_an
     await service.run_scheduled_morning_digest()
 
     # LLM and modifier pre-fetch must run strictly ONCE for both recipients.
-    assert mock_llm.complete.await_count == 3
+    assert mock_llm.complete.await_count == 2
     assert mock_orchestrator.prefetch_bundle.await_count == 1
     assert mock_screen.send_photo_notice.await_count == 2
     assert mock_screen.push_screen.await_count == 2
@@ -1643,7 +1620,7 @@ async def test_scheduled_morning_digest_broadcasts_identical_content_to_admin_an
     }
     assert set(sent_by_chat.keys()) == {7001, 7002}
     assert sent_by_chat[7001]["text"] == sent_by_chat[7002]["text"]
-    assert "Word000" in sent_by_chat[7001]["text"]
+    assert "В Москве +4°C" in sent_by_chat[7001]["text"]
 
     # Admin keyboard has test_digest button; regular user keyboard does not.
     admin_cbs = [
@@ -1751,3 +1728,162 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
         ]
         assert any("test_digest" in cb for cb in admin_cbs)
         assert not any(":heart" in cb for cb in admin_cbs)
+
+
+@pytest.mark.asyncio
+async def test_openweather_retries_transient_timeout_and_includes_exception_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenWeatherClient retries transient ReadTimeout and logs exception class on exhaustion."""
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    attempts: list[int] = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise httpx.ReadTimeout("")
+        return httpx.Response(
+            200,
+            json={
+                "name": "Москва",
+                "coord": {"lat": 55.70, "lon": 37.53},
+                "main": {"temp": 1.2, "feels_like": -1.4, "humidity": 72, "pressure": 1012},
+                "wind": {"speed": 2.1},
+                "weather": [{"description": "пасмурно"}],
+                "sys": {"sunrise": 1734588000, "sunset": 1734613200},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = OpenWeatherClient(http_client=http, api_key=SecretStr("test-key"))
+        snap = await client.get_by_coords(lat=55.70, lon=37.53, label="МГУ")
+        assert snap.label == "МГУ"
+        assert attempts[0] == 2
+
+    def always_timeout(request: httpx.Request) -> httpx.Response:
+        _ = request
+        raise httpx.ReadTimeout("")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(always_timeout)) as http:
+        client = OpenWeatherClient(http_client=http, api_key=SecretStr("test-key"))
+        with pytest.raises(WeatherClientError, match="ReadTimeout"):
+            await client.get_by_coords(lat=55.70, lon=37.53, label="МГУ")
+
+
+@pytest.mark.asyncio
+async def test_digest_service_never_substitutes_other_city_when_current_place_fails(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """When the is_current=True place fails weather fetch, current_snapshot stays None (never promoted to another city)."""
+    prompts_dir = tmp_path / "prompts_nocurrent"
+    prompts_dir.mkdir()
+    (prompts_dir / "digest_agent.md").write_text("Агент.", encoding="utf-8")
+    space = _build_synthetic_space(tmp_path)
+
+    async with db_manager.session_factory() as session:
+        await UserRepository(session).create(
+            telegram_id=9090,
+            username="u9090",
+            full_name="U9090",
+            role=UserRole.USER,
+            lang="ru",
+            is_authorized=True,
+        )
+        repo = SunshineRepository(session)
+        await repo.add_place(name="МГУ", lat=55.70, lon=37.53, is_current=True)
+        await repo.add_place(name="Ноябрьск", lat=63.20, lon=75.45, is_current=False)
+        await session.commit()
+
+    async def fake_by_coords(
+        *,
+        lat: float,
+        lon: float,
+        label: str | None = None,
+    ) -> WeatherSnapshot:
+        _ = (lat, lon)
+        if label == "МГУ":
+            msg = "OpenWeatherMap request failed (ReadTimeout): "
+            raise WeatherClientError(msg)
+        return _sample_weather("Ноябрьск", -13)
+
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock(side_effect=fake_by_coords)
+    mock_weather.get_air_quality = AsyncMock(return_value="1/5 (хороший)")
+
+    seen_user_prompts: list[str] = []
+
+    async def fake_complete(
+        messages: Sequence[ChatMessage],
+        *,
+        tools: Sequence[ToolSchema] | None = None,
+        use_web_search: bool = False,
+        use_knowledge: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+    ) -> LlmResponse:
+        _ = (tools, use_web_search, use_knowledge, reasoning_effort, temperature)
+        if messages[-1].get("role") == "user":
+            seen_user_prompts.append(str(messages[1]["content"]))
+            return LlmResponse(
+                content="",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="nc1",
+                        name="get_nickname_candidates",
+                        arguments={},
+                        raw_arguments="{}",
+                    ),
+                ),
+                finish_reason="tool_calls",
+            )
+        cand = json.loads(str(messages[-1]["content"]))["candidates"][0]
+        return LlmResponse(
+            content="",
+            tool_calls=(
+                LlmToolCall(
+                    call_id="nc2",
+                    name="submit_digest",
+                    arguments={
+                        "base_word": cand,
+                        "display_word": cand,
+                        "html_text": f"<b>{cand}</b>, доброе утро! В Ноябрьске -13°C.",
+                    },
+                    raw_arguments="{}",
+                ),
+            ),
+            finish_reason="tool_calls",
+        )
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=fake_complete)
+    mock_screen = MagicMock(spec=ScreenManager)
+    mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
+    mock_screen.push_screen = AsyncMock(return_value=MagicMock(message_id=202))
+    mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
+    mock_orchestrator.prefetch_bundle = AsyncMock(
+        return_value=ModifierBundle(selected_kinds=(), payloads=())
+    )
+
+    service = DigestService(
+        session_factory=db_manager.session_factory,
+        weather_client=mock_weather,
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(prompts_dir),
+        screen_manager=mock_screen,
+        settings=test_settings,
+        nickname_space=space,
+        modifier_orchestrator=mock_orchestrator,
+    )
+    await service.generate_and_send_digest(9090)
+
+    # AQI must NOT be fetched for Noyabrsk, and orchestrator must receive current_snap=None
+    mock_weather.get_air_quality.assert_not_awaited()
+    assert mock_orchestrator.prefetch_bundle.await_args is not None
+    assert mock_orchestrator.prefetch_bundle.await_args.kwargs["current_snap"] is None
+    assert "Текущее местонахождение: погода временно недоступна." in seen_user_prompts[0]
+    assert "Ноябрьск" in seen_user_prompts[0]

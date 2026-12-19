@@ -161,10 +161,6 @@ class SunshineLexicon(_LexiconSection):
     reaction_saved_dislike: str = Field(min_length=1)
     reaction_missing: str = Field(min_length=1)
 
-    digest_fallback_header: str = Field(min_length=1)
-    digest_fallback_weather_line: str = Field(min_length=1)
-    digest_fallback_footer: str = Field(min_length=1)
-
     collection_title: str = Field(min_length=1)
     collection_empty: str = Field(min_length=1)
     collection_item: str = Field(min_length=1)
@@ -186,18 +182,15 @@ class SunshineLexicon(_LexiconSection):
     progress_weather: str = Field(min_length=1)
     progress_modifiers_loading: str = Field(min_length=1)
     progress_modifiers_ready: str = Field(min_length=1)
-    progress_planner_step: str = Field(min_length=1)
-    progress_planner_nudge: str = Field(min_length=1)
-    progress_planner_nicknames: str = Field(min_length=1)
-    progress_planner_search: str = Field(min_length=1)
-    progress_planner_word_fix: str = Field(min_length=1)
-    progress_plan_ready: str = Field(min_length=1)
-    progress_writer_start: str = Field(min_length=1)
-    progress_writer_empty: str = Field(min_length=1)
+    progress_agent_step: str = Field(min_length=1)
+    progress_agent_nudge: str = Field(min_length=1)
+    progress_agent_nicknames: str = Field(min_length=1)
+    progress_agent_search: str = Field(min_length=1)
+    progress_agent_fix: str = Field(min_length=1)
+    progress_digest_ready: str = Field(min_length=1)
     progress_llm_retry: str = Field(min_length=1)
     progress_llm_failed: str = Field(min_length=1)
     progress_pass_retry: str = Field(min_length=1)
-    progress_fallback: str = Field(min_length=1)
 
 
 class LexiconSchema(_LexiconSection):
