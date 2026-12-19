@@ -83,10 +83,10 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
         await repo.set_reaction(d1.id, DigestReaction.HEART, HEART_WEIGHT)
         await repo.set_reaction(d2.id, DigestReaction.DISLIKE, -1.0)
 
-        recent = await repo.list_recent_digests(user.id, limit=5)
+        recent = await repo.list_recent_digests(limit=5)
         assert len(recent) == 2
 
-        favs, total_favs = await repo.list_favorites_page(user.id, offset=0, limit=5)
+        favs, total_favs = await repo.list_favorites_page(offset=0, limit=5)
         assert total_favs == 1
         assert favs[0].base_word == "черника"
 

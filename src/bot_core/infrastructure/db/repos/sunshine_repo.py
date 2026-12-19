@@ -91,29 +91,21 @@ class SunshineRepository:
         await self._session.flush()
         return digest
 
-    async def list_recent_digests(self, user_id: int, limit: int) -> list[DailyDigest]:
-        """Returns the most recent digests for a user ordered newest-first."""
+    async def list_recent_digests(self, limit: int) -> list[DailyDigest]:
+        """Returns the most recent shared digests ordered newest-first."""
         stmt = (
             select(DailyDigest)
-            .where(DailyDigest.user_id == user_id)
             .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
             .limit(limit)
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def list_digests_since(
-        self,
-        user_id: int,
-        since_utc: datetime,
-    ) -> list[DailyDigest]:
-        """Returns all digests for a user since a UTC cutoff for sampler state."""
+    async def list_digests_since(self, since_utc: datetime) -> list[DailyDigest]:
+        """Returns all shared digests since a UTC cutoff for sampler state."""
         stmt = (
             select(DailyDigest)
-            .where(
-                DailyDigest.user_id == user_id,
-                DailyDigest.created_at >= since_utc,
-            )
+            .where(DailyDigest.created_at >= since_utc)
             .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
         )
         result = await self._session.execute(stmt)
@@ -121,22 +113,18 @@ class SunshineRepository:
 
     async def list_favorites_page(
         self,
-        user_id: int,
         *,
         offset: int,
         limit: int,
     ) -> tuple[list[DailyDigest], int]:
-        """Returns paginated favorite digests (`heart` or `laugh`) and total count."""
-        base_filter = (
-            DailyDigest.user_id == user_id,
-            DailyDigest.reaction.in_(_FAVORITE_REACTIONS),
-        )
-        count_stmt = select(func.count()).select_from(DailyDigest).where(*base_filter)
+        """Returns paginated shared favorite digests (`heart` or `laugh`) and total count."""
+        reaction_filter = DailyDigest.reaction.in_(_FAVORITE_REACTIONS)
+        count_stmt = select(func.count()).select_from(DailyDigest).where(reaction_filter)
         total = int((await self._session.execute(count_stmt)).scalar_one())
 
         rows_stmt = (
             select(DailyDigest)
-            .where(*base_filter)
+            .where(reaction_filter)
             .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
             .offset(offset)
             .limit(limit)

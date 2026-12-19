@@ -57,6 +57,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from bot_core.application.modifier_orchestrator import (
     MONTHS_GENITIVE_RU,
     WEEKDAYS_RU,
+    DigestPhoto,
     ModifierBundle,
     ModifierOrchestrator,
 )
@@ -125,7 +126,6 @@ _MISSING_TOOL_NUDGE: Final[str] = (
 _SAMPLER_HISTORY_DAYS: Final[int] = 180
 _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _SECONDS_PER_DAY: Final[float] = 86400.0
-_NOTABLE_ELEVATION_M: Final[int] = 1500
 _RECENT_ZONES_WINDOW: Final[int] = 2
 _RECENT_COUNTRIES_WINDOW: Final[int] = 5
 _RAG_CITATION_RE: Final[re.Pattern[str]] = re.compile(r"\s*\[\d+\]")
@@ -314,6 +314,31 @@ class _WeatherContext:
     aqi_label: str | None
     daylight_delta_min: int | None
     kp_index: float | None
+
+
+@dataclass(frozen=True)
+class _DigestRecipient:
+    """Detached snapshot of an active user receiving a generated digest."""
+
+    user_id: int
+    telegram_id: int
+    lang: str
+    is_admin: bool
+
+
+@dataclass(frozen=True)
+class _GeneratedDigest:
+    """Generated digest content ready for DB persistence and delivery to one or more users."""
+
+    local_now: datetime
+    base_word: str
+    display_word: str
+    word_source: str
+    html_text: str
+    used_fallback: bool
+    offered_batches: tuple[tuple[str, ...], ...]
+    weather_json: str
+    deliver_photo: DigestPhoto | None
 
 
 class _TelegramHtmlSanitizer(HTMLParser):
@@ -810,8 +835,7 @@ class DigestService:
         elev_part = ""
         if city.elevation_m is not None:
             payload["elevation_m"] = city.elevation_m
-            if city.elevation_m >= _NOTABLE_ELEVATION_M or city.elevation_m < 0:
-                elev_part = f", высота {city.elevation_m} м"
+            elev_part = f", высота {city.elevation_m} м"
         fact_line = (
             f"{city.name} ({city.country_code}, {round(city.lat, 2)}°, {round(city.lon, 2)}°, "
             f"население {city.population}{elev_part}): {weather_line}"
@@ -1027,65 +1051,50 @@ class DigestService:
         base_tools = _PLANNER_TOOLS if world_city_tool_enabled else _CORE_PLANNER_TOOLS
         return (*base_tools, *_SEARCH_WEB_TOOLS) if use_native_search else base_tools
 
-    async def _persist_and_deliver_digest(
+    async def _persist_digest_record(
         self,
         *,
-        telegram_id: int,
-        user_id: int,
-        user_lang: str,
-        is_admin: bool,
-        local_now: datetime,
+        owner_user_id: int,
+        generated: _GeneratedDigest,
         digest_type: DigestType,
-        base_word: str,
-        display_word: str,
-        word_source: str,
-        html_text: str,
-        used_fallback: bool,
-        offered_batches: list[list[str]],
-        weather_ctx: _WeatherContext,
-        modifier_bundle: ModifierBundle | None,
-    ) -> DigestDeliveryResult:
-        """Persists shortlist log + digest record and pushes the Telegram screen."""
-        weather_payload: dict[str, JsonValue] = {
-            "snapshots": [snap.model_dump(mode="json") for snap in weather_ctx.all_snapshots],
-            "modifiers": (
-                list(modifier_bundle.active_kind_values) if modifier_bundle is not None else []
-            ),
-        }
-        deliver_photo = (
-            modifier_bundle.photo
-            if not used_fallback and modifier_bundle is not None
-            else None
-        )
-        if deliver_photo is not None:
-            weather_payload["immich_asset_id"] = deliver_photo.asset_id
-        weather_json = json.dumps(weather_payload, ensure_ascii=False)
+    ) -> int:
+        """Persists shortlist logs and a single shared `DailyDigest` row, returning its ID."""
         async with self._session_factory() as session:
             sunshine_repo = SunshineRepository(session)
-            for batch in offered_batches:
-                await sunshine_repo.log_shortlist(local_now.date(), batch)
+            for batch in generated.offered_batches:
+                await sunshine_repo.log_shortlist(generated.local_now.date(), list(batch))
             record = await sunshine_repo.create_digest(
-                user_id=user_id,
+                user_id=owner_user_id,
                 digest_type=digest_type,
-                base_word=base_word,
-                display_word=display_word,
-                word_source=word_source,
-                html_text=html_text,
-                weather_json=weather_json,
+                base_word=generated.base_word,
+                display_word=generated.display_word,
+                word_source=generated.word_source,
+                html_text=generated.html_text,
+                weather_json=generated.weather_json,
             )
             await session.commit()
-            digest_id = record.id
+            return record.id
 
-        l10n = self._screen_manager.lexicon_for(user_lang)
+    async def _deliver_to_recipient(
+        self,
+        *,
+        recipient: _DigestRecipient,
+        digest_id: int,
+        generated: _GeneratedDigest,
+        digest_type: DigestType,
+    ) -> DigestDeliveryResult:
+        """Pushes the optional photo notice and digest screen to one recipient."""
+        l10n = self._screen_manager.lexicon_for(recipient.lang)
         reply_markup = (
-            main_menu_kb(l10n, is_admin=is_admin)
-            if used_fallback
-            else digest_reaction_kb(l10n, digest_id=digest_id, is_admin=is_admin)
+            main_menu_kb(l10n, is_admin=recipient.is_admin)
+            if generated.used_fallback
+            else digest_reaction_kb(l10n, digest_id=digest_id, is_admin=recipient.is_admin)
         )
+        deliver_photo = generated.deliver_photo
         if deliver_photo is not None:
             try:
                 await self._screen_manager.send_photo_notice(
-                    chat_id=telegram_id,
+                    chat_id=recipient.telegram_id,
                     photo=BufferedInputFile(
                         deliver_photo.image_bytes,
                         filename=deliver_photo.filename,
@@ -1095,12 +1104,12 @@ class DigestService:
             except TelegramAPIError as exc:
                 logger.warning(
                     "Immich photo notice skipped for telegram_id={}: {}",
-                    telegram_id,
+                    recipient.telegram_id,
                     exc,
                 )
         await self._screen_manager.push_screen(
-            chat_id=telegram_id,
-            text=html_text,
+            chat_id=recipient.telegram_id,
+            text=generated.html_text,
             reply_markup=reply_markup,
             preserve_content=True,
         )
@@ -1108,18 +1117,18 @@ class DigestService:
             "Delivered {} digest id={} to telegram_id={} word={} ({}) fallback={}",
             digest_type.value,
             digest_id,
-            telegram_id,
-            base_word,
-            word_source,
-            used_fallback,
+            recipient.telegram_id,
+            generated.base_word,
+            generated.word_source,
+            generated.used_fallback,
         )
         return DigestDeliveryResult(
             digest_id=digest_id,
-            base_word=base_word,
-            display_word=display_word,
-            word_source=word_source,
-            html_text=html_text,
-            used_fallback=used_fallback,
+            base_word=generated.base_word,
+            display_word=generated.display_word,
+            word_source=generated.word_source,
+            html_text=generated.html_text,
+            used_fallback=generated.used_fallback,
         )
 
     async def _run_agent_loop(
@@ -1295,46 +1304,33 @@ class DigestService:
         )
         return None, offered_batches, offered_sources
 
-    async def generate_and_send_digest(
+    async def _generate_digest_content(
         self,
-        telegram_id: int,
         *,
-        digest_type: DigestType = DigestType.MORNING,
+        lang: str,
         on_progress: ProgressCallback | None = None,
-    ) -> DigestDeliveryResult:
-        """Generates, edits, persists, and pushes a digest to `telegram_id`."""
+    ) -> _GeneratedDigest:
+        """Generates one complete digest payload using shared digest history and sampler state."""
         now_utc = datetime.now(tz=UTC)
         local_now = now_utc.astimezone(self._settings.tz)
         local_today = local_now.date()
 
         async with self._session_factory() as session:
-            user_repo = UserRepository(session)
             sunshine_repo = SunshineRepository(session)
-
-            user = await user_repo.get_by_telegram_id(telegram_id)
-            if user is None:
-                msg = f"Target user telegram_id={telegram_id} is not registered in DB"
-                raise ValueError(msg)
-
             places = await sunshine_repo.list_places()
             notes = await sunshine_repo.list_relevant_notes(ref_date=local_today, horizon_days=2)
             recent_digests = await sunshine_repo.list_recent_digests(
-                user.id,
                 limit=self._settings.digest.history_context_days,
             )
             since_180 = now_utc - timedelta(days=_SAMPLER_HISTORY_DAYS)
-            sampler_digests = await sunshine_repo.list_digests_since(user.id, since_180)
+            sampler_digests = await sunshine_repo.list_digests_since(since_180)
             cooldown_words = await sunshine_repo.get_recent_shortlist_words(
                 ref_date=local_today,
                 cooldown_days=_SHORTLIST_COOLDOWN_DAYS,
             )
             await session.commit()
 
-            user_id = user.id
-            user_lang = user.lang
-            is_admin = user.is_admin
-
-        l10n = self._screen_manager.lexicon_for(user_lang)
+        l10n = self._screen_manager.lexicon_for(lang)
         await _emit_progress(
             on_progress,
             l10n.sunshine.progress_weather.format(count=len(places)),
@@ -1430,46 +1426,112 @@ class DigestService:
                 display_word=display_word,
             )
 
-        return await self._persist_and_deliver_digest(
-            telegram_id=telegram_id,
-            user_id=user_id,
-            user_lang=user_lang,
-            is_admin=is_admin,
+        deliver_photo = (
+            modifier_bundle.photo
+            if not used_fallback and modifier_bundle is not None
+            else None
+        )
+        weather_payload: dict[str, JsonValue] = {
+            "snapshots": [snap.model_dump(mode="json") for snap in weather_ctx.all_snapshots],
+            "modifiers": (
+                list(modifier_bundle.active_kind_values) if modifier_bundle is not None else []
+            ),
+        }
+        if deliver_photo is not None:
+            weather_payload["immich_asset_id"] = deliver_photo.asset_id
+
+        return _GeneratedDigest(
             local_now=local_now,
-            digest_type=digest_type,
             base_word=base_word,
             display_word=display_word,
             word_source=word_source,
             html_text=html_text,
             used_fallback=used_fallback,
-            offered_batches=offered_batches,
-            weather_ctx=weather_ctx,
-            modifier_bundle=modifier_bundle,
+            offered_batches=tuple(tuple(batch) for batch in offered_batches),
+            weather_json=json.dumps(weather_payload, ensure_ascii=False),
+            deliver_photo=deliver_photo,
         )
 
-    async def _resolve_scheduled_recipients(self) -> list[int]:
-        """Resolves explicit `target_telegram_id` or active invited non-admin users."""
-        target_id = self._settings.digest.target_telegram_id
-        if target_id > 0:
-            return [target_id]
+    async def generate_and_send_digest(
+        self,
+        telegram_id: int,
+        *,
+        digest_type: DigestType = DigestType.MORNING,
+        on_progress: ProgressCallback | None = None,
+    ) -> DigestDeliveryResult:
+        """Generates, persists, and pushes a single-user digest to `telegram_id`."""
         async with self._session_factory() as session:
-            user_repo = UserRepository(session)
-            recipients = await user_repo.list_active_recipients()
-        return [user.telegram_id for user in recipients]
+            user = await UserRepository(session).get_by_telegram_id(telegram_id)
+            if user is None:
+                msg = f"Target user telegram_id={telegram_id} is not registered in DB"
+                raise ValueError(msg)
+            recipient = _DigestRecipient(
+                user_id=user.id,
+                telegram_id=user.telegram_id,
+                lang=user.lang,
+                is_admin=user.is_admin,
+            )
+
+        generated = await self._generate_digest_content(
+            lang=recipient.lang,
+            on_progress=on_progress,
+        )
+        digest_id = await self._persist_digest_record(
+            owner_user_id=recipient.user_id,
+            generated=generated,
+            digest_type=digest_type,
+        )
+        return await self._deliver_to_recipient(
+            recipient=recipient,
+            digest_id=digest_id,
+            generated=generated,
+            digest_type=digest_type,
+        )
+
+    async def _resolve_scheduled_recipients(self) -> list[_DigestRecipient]:
+        """Resolves all active, authorized, non-banned users for the shared morning broadcast."""
+        async with self._session_factory() as session:
+            users = await UserRepository(session).list_active_recipients()
+            return [
+                _DigestRecipient(
+                    user_id=user.id,
+                    telegram_id=user.telegram_id,
+                    lang=user.lang,
+                    is_admin=user.is_admin,
+                )
+                for user in users
+            ]
 
     async def run_scheduled_morning_digest(self) -> None:
-        """APScheduler entrypoint sending the morning digest to target or invited recipients."""
-        recipient_ids = await self._resolve_scheduled_recipients()
-        if not recipient_ids:
-            logger.warning(
-                "Skipping scheduled morning digest: no target_telegram_id and no active recipients"
-            )
+        """APScheduler entrypoint generating ONE morning digest and delivering it to all active users."""
+        recipients = await self._resolve_scheduled_recipients()
+        if not recipients:
+            logger.warning("Skipping scheduled morning digest: no active authorized recipients")
             return
-        for recipient_id in recipient_ids:
+
+        try:
+            generated = await self._generate_digest_content(
+                lang=self._settings.telegram.default_language,
+            )
+            digest_id = await self._persist_digest_record(
+                owner_user_id=recipients[0].user_id,
+                generated=generated,
+                digest_type=DigestType.MORNING,
+            )
+        except (BotCoreError, SQLAlchemyError, ValueError, OSError):
+            logger.exception("Scheduled morning digest generation or persistence failed")
+            return
+
+        for recipient in recipients:
             try:
-                await self.generate_and_send_digest(recipient_id, digest_type=DigestType.MORNING)
-            except (BotCoreError, SQLAlchemyError, TelegramAPIError, ValueError, OSError):
+                await self._deliver_to_recipient(
+                    recipient=recipient,
+                    digest_id=digest_id,
+                    generated=generated,
+                    digest_type=DigestType.MORNING,
+                )
+            except (BotCoreError, TelegramAPIError, OSError):
                 logger.exception(
-                    "Scheduled morning digest failed for telegram_id={}",
-                    recipient_id,
+                    "Scheduled morning digest delivery failed for telegram_id={}",
+                    recipient.telegram_id,
                 )

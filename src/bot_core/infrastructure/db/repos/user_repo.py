@@ -150,14 +150,13 @@ class UserRepository:
         return rows, 0 if total is None else int(total)
 
     async def list_active_recipients(self) -> list[User]:
-        """Returns active, authorized, non-banned non-admin users for scheduled digests."""
+        """Returns all active, authorized, non-banned users for scheduled digests."""
         stmt = (
             select(User)
             .where(
                 User.is_active.is_(True),
                 User.is_authorized.is_(True),
                 User.is_banned.is_(False),
-                User.role != UserRole.ADMIN.value,
             )
             .order_by(User.id.asc())
         )

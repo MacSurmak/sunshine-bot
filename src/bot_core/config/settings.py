@@ -149,7 +149,6 @@ class DigestSettings(_StrictModel):
 
     morning_hour: int = Field(ge=0, le=23)
     morning_minute: int = Field(ge=0, le=59)
-    target_telegram_id: int = Field(ge=0)
     space_path: str = Field(min_length=1)
     world_cities_path: str = Field(default="data/world_cities.tsv.gz", min_length=1)
     taste_count: int = Field(ge=1, le=50)

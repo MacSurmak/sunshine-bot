@@ -237,7 +237,7 @@ async def cmd_find_user(
         )
         return
     await state.clear()
-    query = (command.args or "").strip()
+    query = command.args.strip() if command.args else ""
     if not query:
         await state.set_state(AdminUserSearchState.waiting_query)
         await responder.show_screen(
@@ -368,7 +368,7 @@ async def msg_admin_search_query(
     if not user.is_admin:
         await state.clear()
         return
-    query = (message.text or "").strip()
+    query = message.text.strip() if message.text else ""
     if not query:
         await responder.show_screen(
             responder.l10n.admin.user_search_prompt,
