@@ -146,12 +146,11 @@ async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat
         climate_client=mock_climate,
         search_enabled=True,
     )
-    prev_blob = json.dumps({"snapshots": [], "modifiers": ["world_city", "climate_anomaly"]})
+    prev_blob = json.dumps({"snapshots": [], "modifiers": ["world_city", "climate_anomaly", "earth_news"]})
     parsed_history = extract_recent_modifier_sets([prev_blob])
-    assert parsed_history == [frozenset({ModifierKind.WORLD_CITY, ModifierKind.CLIMATE_ANOMALY})]
+    assert parsed_history == [frozenset({ModifierKind.WORLD_CITY, ModifierKind.EARTH_NEWS})]
 
     bundle = await orchestrator.prefetch_bundle(
-        has_any_coords=True,
         target_date=date(2026, 12, 18),
         recent_weather_json=[prev_blob],
     )
@@ -450,7 +449,6 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
         max_modifiers=1,
     )
     bundle = await orchestrator.prefetch_bundle(
-        has_any_coords=False,
         target_date=date(2026, 12, 18),
         recent_weather_json=recent_blobs,
     )
@@ -505,7 +503,6 @@ async def test_world_city_modifier_passes_low_elevation_without_threshold() -> N
         max_modifiers=1,
     )
     bundle = await orchestrator.prefetch_bundle(
-        has_any_coords=False,
         target_date=date(2026, 12, 19),
         recent_weather_json=[],
     )
@@ -557,7 +554,6 @@ async def test_modifier_orchestrator_backfills_failed_modifier_to_preserve_targe
         max_modifiers=3,
     )
     bundle = await orchestrator.prefetch_bundle(
-        has_any_coords=True,
         target_date=date(2026, 12, 19),
         recent_weather_json=[],
     )

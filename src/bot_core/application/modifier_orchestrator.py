@@ -87,7 +87,6 @@ class ModifierKind(StrEnum):
     """Supported algorithmic digest modifiers."""
 
     WORLD_CITY = "world_city"
-    CLIMATE_ANOMALY = "climate_anomaly"
     EARTH_NEWS = "earth_news"
     THIS_DAY_IN_HISTORY = "this_day_in_history"
     IMMICH_MEMORY = "immich_memory"
@@ -142,7 +141,6 @@ class ModifierBundle:
     payloads: tuple[ModifierPayload, ...]
     photo: DigestPhoto | None = None
     extra_cities: tuple[CityTarget, ...] = ()
-    include_climate_anomaly: bool = False
 
     @property
     def active_kind_values(self) -> tuple[str, ...]:
@@ -269,18 +267,11 @@ class ModifierOrchestrator:
         self._recent_countries: deque[str] = deque(maxlen=_RECENT_COUNTRIES_WINDOW)
         self._recent_immich_ids: deque[str] = deque(maxlen=_RECENT_IMMICH_IDS_WINDOW)
 
-    @property
-    def climate_client(self) -> ClimateAnomalyClient | None:
-        """Exposes the configured `ClimateAnomalyClient` for unified per-city anomaly queries."""
-        return self._climate
-
-    def available_modifiers(self, *, has_any_coords: bool) -> tuple[ModifierKind, ...]:
+    def available_modifiers(self) -> tuple[ModifierKind, ...]:
         """Returns all modifiers whose backing clients and preconditions are satisfied."""
         available: list[ModifierKind] = []
         if self._world_cities is not None:
             available.append(ModifierKind.WORLD_CITY)
-        if self._climate is not None and has_any_coords:
-            available.append(ModifierKind.CLIMATE_ANOMALY)
         if self._search_enabled:
             available.append(ModifierKind.EARTH_NEWS)
             available.append(ModifierKind.THIS_DAY_IN_HISTORY)
@@ -353,21 +344,6 @@ class ModifierOrchestrator:
             extra_meta=extra_meta,
         )
         return _ModifierRunOutcome(payload=payload, city_target=city_target)
-
-    def _build_climate_anomaly_marker(self) -> _ModifierRunOutcome | None:
-        if self._climate is None:
-            return None
-        payload = ModifierPayload(
-            kind=ModifierKind.CLIMATE_ANOMALY,
-            heading="Климатическая норма",
-            fact_line=(
-                "30-летняя климатическая норма (1991–2020) и точное отклонение рассчитаны "
-                "и переданы для каждого города в общем блоке погоды выше; опирайся на главный "
-                "город и самые яркие климатические контрасты среди остальных упомянутых городов."
-            ),
-            summary_label="климат-аномалия (для всех городов)",
-        )
-        return _ModifierRunOutcome(payload=payload)
 
     def _build_earth_news_assignment(self, *, target_date: date) -> _ModifierRunOutcome:
         month_ru = MONTHS_GENITIVE_RU[target_date.month - 1]
@@ -513,8 +489,6 @@ class ModifierOrchestrator:
     ) -> _ModifierRunOutcome | None:
         if kind is ModifierKind.WORLD_CITY:
             return self._prepare_world_city()
-        if kind is ModifierKind.CLIMATE_ANOMALY:
-            return self._build_climate_anomaly_marker()
         if kind is ModifierKind.EARTH_NEWS:
             return self._build_earth_news_assignment(target_date=target_date)
         if kind is ModifierKind.THIS_DAY_IN_HISTORY:
@@ -527,13 +501,12 @@ class ModifierOrchestrator:
     async def prefetch_bundle(
         self,
         *,
-        has_any_coords: bool,
         target_date: date,
         recent_weather_json: list[str],
         exclude_kinds: frozenset[ModifierKind] = frozenset(),
     ) -> ModifierBundle:
         """Selects 2-3 modifiers, prepares them concurrently, and backfills any failed slots."""
-        available = self.available_modifiers(has_any_coords=has_any_coords)
+        available = self.available_modifiers()
         recent_sets = extract_recent_modifier_sets(recent_weather_json)
         recent_immich_ids = extract_recent_immich_ids(recent_weather_json)
         selected = self.select_modifiers(
@@ -592,7 +565,6 @@ class ModifierOrchestrator:
                     if backup_res.city_target is not None:
                         extra_cities.append(backup_res.city_target)
 
-        include_climate = any(p.kind is ModifierKind.CLIMATE_ANOMALY for p in payloads)
         logger.info(
             "ModifierOrchestrator selected={} fetched={} extra_cities={} photo={}",
             [k.value for k in selected],
@@ -605,5 +577,4 @@ class ModifierOrchestrator:
             payloads=tuple(payloads),
             photo=photo,
             extra_cities=tuple(extra_cities),
-            include_climate_anomaly=include_climate,
         )
