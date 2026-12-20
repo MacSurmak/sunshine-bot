@@ -3,9 +3,9 @@
 Responsibility:
     Queries a configured Immich shared album via paginated
     `POST /api/search/metadata` (Immich 2.x/3.x canonical endpoint),
-    filters out non-image assets, extracts EXIF capture date, GPS coordinates,
-    city/country, and description, and downloads original assets
-    (`GET /api/assets/{id}/original`) transcoded into Telegram- and
+    filters out non-image assets, extracts EXIF capture timestamp and date,
+    GPS coordinates, city/country, and description, and downloads original
+    assets (`GET /api/assets/{id}/original`) transcoded into Telegram- and
     Vision-LLM-ready RGB JPEG bytes (supporting JPEG XL, HEIC/HEIF, AVIF,
     WebP, PNG, JPEG, TIFF, and BMP natively).
 
@@ -77,11 +77,34 @@ class ImmichAsset:
 
     asset_id: str
     shot_date: date | None
+    shot_at: datetime | None
     lat: float | None
     lon: float | None
     exif_city: str
     exif_country: str
     description: str
+
+
+def _parse_iso_datetime(raw: _JsonValue) -> datetime | None:
+    """Parses an ISO-8601 timestamp with an explicit time component into a `datetime`."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or ("T" not in cleaned and " " not in cleaned):
+        return None
+    try:
+        return datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+
+
+def _first_iso_datetime(*values: _JsonValue) -> datetime | None:
+    """Returns the first valid ISO timestamp with time component from candidate fields."""
+    for value in values:
+        parsed = _parse_iso_datetime(value)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _parse_iso_date(raw: _JsonValue) -> date | None:
@@ -168,11 +191,13 @@ def _parse_asset(raw: _JsonValue) -> ImmichAsset | None:
     exif_raw = raw.get("exifInfo")
     exif: dict[str, _JsonValue] = exif_raw if isinstance(exif_raw, dict) else {}
 
-    shot_date = _first_iso_date(
+    time_candidates = (
         exif.get("dateTimeOriginal"),
         raw.get("localDateTime"),
         raw.get("fileCreatedAt"),
     )
+    shot_at = _first_iso_datetime(*time_candidates)
+    shot_date = shot_at.date() if shot_at is not None else _first_iso_date(*time_candidates)
     lat = _parse_float(exif.get("latitude"))
     lon = _parse_float(exif.get("longitude"))
     if (
@@ -188,6 +213,7 @@ def _parse_asset(raw: _JsonValue) -> ImmichAsset | None:
     return ImmichAsset(
         asset_id=asset_id,
         shot_date=shot_date,
+        shot_at=shot_at,
         lat=lat,
         lon=lon,
         exif_city=_clean_str(exif.get("city")),
