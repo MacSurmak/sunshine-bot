@@ -1,29 +1,31 @@
-"""Single-agent digest service with KV-cache-friendly tool loop, DB places, and geo telemetry.
+"""Single-agent morning/evening digest service with unified city telemetry and admin tracing.
 
 Responsibility:
     Coordinates:
-    1. DB-backed saved places (`SavedPlace` with switchable `is_current=True` focus).
-    2. Concurrent live weather fetching, current-location Air Quality (AQI), exact
-       astronomical daylight delta vs yesterday, and NOAA planetary Kp-index.
-    3. Recent digest history & active `ContextNote` loading (omitted from prompt when empty).
-    4. Single-pass agent loop over ONE static system prompt (`prompts/digest_agent.md`)
-       so every tool-calling step reuses the KV-cache prefix: blind nickname sampling
-       (`get_nickname_candidates` up to 3x), SearXNG web search (`search_web` up to 6x),
-       and final delivery via `submit_digest(base_word, display_word, html_text)`.
-    5. Telegram HTML sanitization, persistence of `DailyDigest`, `DigestDelivery`, and
-       `ShortlistLog`, and broadcast delivery via `ScreenManager.push_screen`.
+    1. Modifier selection FIRST (`ModifierOrchestrator`, excluding same-day morning
+       modifiers on evening runs to prevent topic duplication).
+    2. Unified city list assembly (`SavedPlace` + optional `world_city` + optional
+       `immich_memory` city) and concurrent equal telemetry collection (today's weather
+       or tomorrow's forecast, AQI, daylight delta, and 30-year climate anomaly for ALL
+       cities when active, plus planetary NOAA Kp-index).
+    3. Recent digest history & active `ContextNote` loading.
+    4. Single-pass KV-cache-friendly agent loop over ONE static system prompt
+       (`prompts/digest_agent.md`) with blind nickname sampling, SearXNG web search,
+       and final `submit_digest(base_word, display_word, html_text)`.
+    5. Detailed admin trace collection (`DigestTraceCollector`) delivered strictly to
+       admin chats for both scheduled broadcasts and zero-persistence dry-run tests.
 
 Invariants:
     - Zero hardcoded prompts in Python; the single system prompt lives in `prompts/digest_agent.md`.
-    - Never substitutes another saved city when the `is_current=True` place fails weather fetch.
-    - Sanitizes Telegram HTML (strips RAG `[15]` citations, code fences, unsupported tags,
-      and auto-closes unbalanced inline tags) before persisting or sending.
+    - Test runs (`generate_test_digest`) NEVER write to `daily_digests`, `digest_deliveries`,
+      or `shortlist_logs`, and use the configured slot time on today's real date.
+    - Sanitizes Telegram HTML before persisting or sending.
     - Validates `base_word` strictly against words offered by `get_nickname_candidates`.
     - Fails fast with `DigestGenerationError` if the agent or prompt loader fails.
 
 Dependencies:
-    asyncio, dataclasses, datetime, html, html.parser, json, re, secrets, typing, loguru,
-    sqlalchemy, bot_core.config.settings, bot_core.domain.sunshine,
+    asyncio, dataclasses, datetime, html.parser, json, re, secrets, typing, loguru,
+    sqlalchemy, bot_core.application.*, bot_core.config.settings, bot_core.domain.*,
     bot_core.infrastructure.*, bot_core.presentation.*.
 
 Extension Point:
@@ -37,9 +39,9 @@ import html
 import json
 import re
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
 from typing import Final
 
@@ -49,12 +51,25 @@ from loguru import logger
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from bot_core.application.city_telemetry import (
+    UnifiedWeatherContext,
+    build_unified_city_targets,
+    collect_unified_weather_context,
+)
+from bot_core.application.digest_trace import (
+    DigestTraceCollector,
+    ProgressCallback,
+    TraceSnapshot,
+    format_admin_trace_html,
+)
 from bot_core.application.modifier_orchestrator import (
     MONTHS_GENITIVE_RU,
     WEEKDAYS_RU,
     DigestPhoto,
     ModifierBundle,
+    ModifierKind,
     ModifierOrchestrator,
+    extract_recent_modifier_sets,
 )
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
@@ -63,13 +78,8 @@ from bot_core.domain.sunshine import (
     DailyDigest,
     DigestReaction,
     DigestType,
-    SavedPlace,
 )
-from bot_core.infrastructure.clients.geo import (
-    GeoTelemetryClient,
-    compute_daylight_delta_minutes,
-    describe_kp_index,
-)
+from bot_core.infrastructure.clients.geo import GeoTelemetryClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     JsonValue,
@@ -80,11 +90,7 @@ from bot_core.infrastructure.clients.llm import (
     make_tool_result_message,
     make_user_message,
 )
-from bot_core.infrastructure.clients.openweather import (
-    OpenWeatherClient,
-    WeatherClientError,
-    WeatherSnapshot,
-)
+from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.clients.searxng import SearxngClient, SearxngClientError
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
@@ -102,7 +108,7 @@ from bot_core.infrastructure.nicknames.sampler import (
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.schema import LexiconSchema
-from bot_core.presentation.keyboards.sunshine_kb import digest_reaction_kb
+from bot_core.presentation.keyboards.sunshine_kb import digest_reaction_kb, test_digest_kb
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 _MAX_RESAMPLE_CALLS: Final[int] = 3
@@ -131,11 +137,8 @@ _ALLOWED_TG_TAGS: Final[frozenset[str]] = frozenset(
 )
 _AGENT_PROMPT_NAME: Final[str] = "digest_agent"
 
-type ProgressCallback = Callable[[str], Awaitable[None]]
-
 _WEEKDAYS_RU: Final[tuple[str, ...]] = WEEKDAYS_RU
 _MONTHS_GENITIVE_RU: Final[tuple[str, ...]] = MONTHS_GENITIVE_RU
-
 _SEASONS_RU: Final[tuple[str, ...]] = (
     "зима",
     "зима",
@@ -150,8 +153,7 @@ _SEASONS_RU: Final[tuple[str, ...]] = (
     "осень",
     "зима",
 )
-
-_SEARCH_QUERY_PREVIEW_CHARS: Final[int] = 45
+_SEARCH_QUERY_PREVIEW_CHARS: Final[int] = 50
 
 _CORE_AGENT_TOOLS: Final[tuple[ToolSchema, ...]] = (
     {
@@ -159,7 +161,7 @@ _CORE_AGENT_TOOLS: Final[tuple[ToolSchema, ...]] = (
         "function": {
             "name": "get_nickname_candidates",
             "description": (
-                "Возвращает 30 русских существительных-кандидатов для утреннего прозвища. "
+                "Возвращает 30 русских существительных-кандидатов для прозвища. "
                 "Можно вызвать до 3 раз, если нужна свежая подборка."
             ),
             "parameters": {
@@ -174,7 +176,7 @@ _CORE_AGENT_TOOLS: Final[tuple[ToolSchema, ...]] = (
         "function": {
             "name": "submit_digest",
             "description": (
-                "Передаёт выбранное прозвище и готовый финальный текст утреннего дайджеста "
+                "Передаёт выбранное прозвище и готовый финальный текст дайджеста "
                 "в формате Telegram HTML."
             ),
             "parameters": {
@@ -183,19 +185,20 @@ _CORE_AGENT_TOOLS: Final[tuple[ToolSchema, ...]] = (
                     "base_word": {
                         "type": "string",
                         "description": (
-                            "Точное исходное слово из get_nickname_candidates без изменений."
+                            "Точное исходное существительное из get_nickname_candidates без изменений."
                         ),
                     },
                     "display_word": {
                         "type": "string",
                         "description": (
-                            "Форма прозвища для обращения (естественно адаптированная по-русски)."
+                            "Форма прозвища для обращения (строго существительное, "
+                            "запрещено превращать существительное в прилагательное)."
                         ),
                     },
                     "html_text": {
                         "type": "string",
                         "description": (
-                            "Готовый текст утреннего сообщения на русском (140-210 слов, 4-5 абзацев) "
+                            "Готовый текст сообщения на русском (140-210 слов, 4-5 абзацев) "
                             "с базовой строчной разметкой Telegram HTML."
                         ),
                     },
@@ -207,8 +210,6 @@ _CORE_AGENT_TOOLS: Final[tuple[ToolSchema, ...]] = (
     },
 )
 
-
-
 _SEARCH_WEB_TOOLS: Final[tuple[ToolSchema, ...]] = (
     {
         "type": "function",
@@ -217,8 +218,7 @@ _SEARCH_WEB_TOOLS: Final[tuple[ToolSchema, ...]] = (
             "description": (
                 "Выполняет быстрый веб-поиск через локальный SearXNG и возвращает короткие "
                 "сниппеты (заголовок, ссылка, фрагмент). Используй, чтобы самостоятельно найти "
-                "или перепроверить интересный факт о выбранной точке мира, историческом событии "
-                "или научной новости."
+                "или перепроверить факт о точке мира, историческом событии или научной новости."
             ),
             "parameters": {
                 "type": "object",
@@ -242,13 +242,16 @@ class DigestGenerationError(BotCoreError):
 
 @dataclass(frozen=True)
 class DigestDeliveryResult:
-    """Structured outcome of generating, persisting, and sending a digest."""
+    """Structured outcome of generating and sending a digest (prod or dry-run test)."""
 
     digest_id: int
+    digest_type: DigestType
     base_word: str
     display_word: str
     word_source: str
     html_text: str
+    trace: TraceSnapshot
+    slot_time_label: str
 
 
 @dataclass(frozen=True)
@@ -259,18 +262,6 @@ class _SubmittedDigest:
     display_word: str
     word_source: str
     html_text: str
-
-
-@dataclass(frozen=True)
-class _WeatherContext:
-    """Bundled live weather and geophysical signals for digest prompt construction."""
-
-    current_snapshot: WeatherSnapshot | None
-    contrast_snapshots: tuple[WeatherSnapshot, ...]
-    all_snapshots: tuple[WeatherSnapshot, ...]
-    aqi_label: str | None
-    daylight_delta_min: int | None
-    kp_index: float | None
 
 
 @dataclass(frozen=True)
@@ -285,9 +276,10 @@ class _DigestRecipient:
 
 @dataclass(frozen=True)
 class _GeneratedDigest:
-    """Generated digest content ready for DB persistence and delivery to one or more users."""
+    """Generated digest content ready for optional persistence and delivery."""
 
     local_now: datetime
+    digest_type: DigestType
     base_word: str
     display_word: str
     word_source: str
@@ -295,82 +287,88 @@ class _GeneratedDigest:
     offered_batches: tuple[tuple[str, ...], ...]
     weather_json: str
     deliver_photo: DigestPhoto | None
+    trace: TraceSnapshot
 
 
 class _TelegramHtmlSanitizer(HTMLParser):
-    """Sanitizes LLM output to strictly balanced Telegram-supported inline HTML."""
+    """Strips unsupported HTML tags and balances allowed Telegram inline tags."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
-        self._parts: list[str] = []
-        self._open_tags: list[str] = []
+        self._chunks: list[str] = []
+        self._stack: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         _ = attrs
-        lower = tag.lower()
-        if lower in _ALLOWED_TG_TAGS:
-            self._open_tags.append(lower)
-            self._parts.append(f"<{lower}>")
+        lowered = tag.lower()
+        if lowered in _ALLOWED_TG_TAGS:
+            self._chunks.append(f"<{lowered}>")
+            self._stack.append(lowered)
 
     def handle_endtag(self, tag: str) -> None:
-        lower = tag.lower()
-        if lower not in _ALLOWED_TG_TAGS or lower not in self._open_tags:
+        lowered = tag.lower()
+        if lowered not in _ALLOWED_TG_TAGS or lowered not in self._stack:
             return
-        while self._open_tags:
-            top = self._open_tags.pop()
-            self._parts.append(f"</{top}>")
-            if top == lower:
+        while self._stack:
+            top = self._stack.pop()
+            self._chunks.append(f"</{top}>")
+            if top == lowered:
                 break
 
     def handle_data(self, data: str) -> None:
-        self._parts.append(html.escape(data, quote=False))
+        self._chunks.append(html.escape(data, quote=False))
 
     def handle_entityref(self, name: str) -> None:
-        self._parts.append(f"&{name};")
+        self._chunks.append(f"&{name};")
 
     def handle_charref(self, name: str) -> None:
-        self._parts.append(f"&#{name};")
+        self._chunks.append(f"&#{name};")
 
-    def finalize(self) -> str:
-        """Closes any unclosed allowed tags and returns sanitized Telegram HTML."""
-        while self._open_tags:
-            self._parts.append(f"</{self._open_tags.pop()}>")
-        return "".join(self._parts)
+    def finish(self) -> str:
+        while self._stack:
+            self._chunks.append(f"</{self._stack.pop()}>")
+        return "".join(self._chunks)
 
 
-def strip_rag_citations(text: str) -> str:
-    """Removes inline OpenWebUI RAG citation markers like `[15]` from Telegram HTML."""
-    cleaned = _RAG_CITATION_RE.sub("", text)
+def sanitize_telegram_html(raw_text: str) -> str:
+    """Normalizes LLM HTML output into safe Telegram HTML without RAG markers or stray tags."""
+    text = raw_text.strip()
+    fence_match = _CODE_FENCE_RE.match(text)
+    if fence_match is not None:
+        text = fence_match.group(1).strip()
+
+    text = _RAG_CITATION_RE.sub("", text)
+    text = _BR_TAG_RE.sub("\n", text)
+    text = _P_CLOSE_RE.sub("\n\n", text)
+    text = _P_OPEN_RE.sub("", text)
+    text = _MD_BOLD_RE.sub(r"<b>\1</b>", text)
+
+    parser = _TelegramHtmlSanitizer()
+    parser.feed(text)
+    parser.close()
+    cleaned = parser.finish()
+    cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned)
     return cleaned.strip()
 
 
-def sanitize_telegram_html(text: str) -> str:
-    """Normalizes LLM digest output into safe, balanced Telegram HTML."""
-    cleaned = strip_rag_citations(text)
-    fence_match = _CODE_FENCE_RE.match(cleaned)
-    if fence_match is not None:
-        cleaned = fence_match.group(1).strip()
-    cleaned = _BR_TAG_RE.sub("\n", cleaned)
-    cleaned = _P_CLOSE_RE.sub("\n\n", cleaned)
-    cleaned = _P_OPEN_RE.sub("", cleaned)
-    cleaned = _MD_BOLD_RE.sub(r"<b>\1</b>", cleaned)
-
-    sanitizer = _TelegramHtmlSanitizer()
-    sanitizer.feed(cleaned)
-    sanitizer.close()
-    result = sanitizer.finalize()
-    result = _MULTI_NEWLINE_RE.sub("\n\n", result)
-    return result.strip()
+def _reaction_weight_for(reaction: str) -> float:
+    if reaction == DigestReaction.HEART.value:
+        return HEART_WEIGHT
+    if reaction == DigestReaction.LAUGH.value:
+        return LAUGH_WEIGHT
+    if reaction == DigestReaction.DISLIKE.value:
+        return DISLIKE_WEIGHT
+    return 0.0
 
 
 def build_sampler_state(
     *,
     digests: list[DailyDigest],
-    recent_shortlist_words: set[str],
+    recent_shortlist_words: Collection[str],
     space: NicknameSpace,
     now_utc: datetime,
 ) -> SamplerState:
-    """Converts 180-day DB digest history and 3-day shortlist logs into a `SamplerState`."""
+    """Projects DB digest history and 3-day shortlist logs into a pure `SamplerState`."""
     shown_indices: list[int] = []
     shown_ages: list[float] = []
     likes: list[ReactionRecord] = []
@@ -387,80 +385,38 @@ def build_sampler_state(
         shown_indices.append(idx)
         shown_ages.append(age_days)
 
-        if digest.reaction == DigestReaction.HEART.value:
-            weight = digest.reaction_weight if digest.reaction_weight > 0.0 else HEART_WEIGHT
+        weight = digest.reaction_weight if digest.reaction_weight > 0.0 else _reaction_weight_for(digest.reaction)
+        if digest.reaction in (DigestReaction.HEART.value, DigestReaction.LAUGH.value) and weight > 0.0:
             likes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
-        elif digest.reaction == DigestReaction.LAUGH.value:
-            weight = digest.reaction_weight if digest.reaction_weight > 0.0 else LAUGH_WEIGHT
-            likes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
-        elif digest.reaction == DigestReaction.DISLIKE.value:
-            weight = digest.reaction_weight if digest.reaction_weight > 0.0 else DISLIKE_WEIGHT
+        elif digest.reaction == DigestReaction.DISLIKE.value and weight > 0.0:
             dislikes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
 
-    excluded: set[int] = set()
-    for word in recent_shortlist_words:
-        word_idx = space.word_to_index.get(word)
-        if word_idx is not None:
-            excluded.add(word_idx)
-
+    excluded = frozenset(
+        space.word_to_index[w] for w in recent_shortlist_words if w in space.word_to_index
+    )
     return SamplerState(
         shown_indices=tuple(shown_indices),
         shown_age_days=tuple(shown_ages),
         likes=tuple(likes),
         dislikes=tuple(dislikes),
-        session_excluded=frozenset(excluded),
+        session_excluded=excluded,
     )
 
 
 def _extract_photo_bytes(modifier_bundle: ModifierBundle | None) -> bytes | None:
-    """Returns attached Immich preview bytes when a photo modifier is active."""
     if modifier_bundle is None or modifier_bundle.photo is None:
         return None
     return modifier_bundle.photo.image_bytes
 
 
 def _format_search_query_preview(arguments: dict[str, JsonValue]) -> str:
-    """Formats a truncated search query preview for live progress messages."""
-    raw_q = arguments.get("query")
-    if isinstance(raw_q, str) and raw_q.strip():
-        return raw_q.strip()[:_SEARCH_QUERY_PREVIEW_CHARS]
-    return "…"
-
-
-def _format_daylight_delta_ru(delta_min: int) -> str:
-    if delta_min > 0:
-        return f"+{delta_min} мин к вчерашнему дню"
-    if delta_min < 0:
-        return f"{delta_min} мин к вчерашнему дню"
-    return "без изменений к вчерашнему дню (около солнцестояния)"
-
-
-def _format_weather_lines(weather_ctx: _WeatherContext) -> list[str]:
-    """Formats current location weather, contrast cities, and geomagnetic telemetry."""
-    lines: list[str] = []
-    if weather_ctx.current_snapshot is not None:
-        current_line = weather_ctx.current_snapshot.to_prompt_line()
-        extras: list[str] = []
-        if weather_ctx.daylight_delta_min is not None:
-            extras.append(f"динамика света: {_format_daylight_delta_ru(weather_ctx.daylight_delta_min)}")
-        if weather_ctx.aqi_label:
-            extras.append(f"качество воздуха: {weather_ctx.aqi_label}")
-        if extras:
-            current_line = f"{current_line}; {'; '.join(extras)}"
-        lines.append("Текущее местонахождение (главный фокус сообщения):")
-        lines.append(f"- {current_line}")
-    else:
-        lines.append("Текущее местонахождение: погода временно недоступна.")
-
-    if weather_ctx.contrast_snapshots:
-        lines.append("")
-        lines.append("Другие сохранённые города (используй для живого контраста):")
-        lines.extend(f"- {snap.to_prompt_line()}" for snap in weather_ctx.contrast_snapshots)
-
-    if weather_ctx.kp_index is not None:
-        lines.append("")
-        lines.append(f"Геомагнитная обстановка: {describe_kp_index(weather_ctx.kp_index)}")
-    return lines
+    raw = arguments.get("query")
+    if not isinstance(raw, str):
+        return ""
+    cleaned = " ".join(raw.split())
+    if len(cleaned) <= _SEARCH_QUERY_PREVIEW_CHARS:
+        return cleaned
+    return f"{cleaned[:_SEARCH_QUERY_PREVIEW_CHARS]}…"
 
 
 def _format_notes_lines(notes: list[ContextNote]) -> list[str]:
@@ -480,50 +436,61 @@ def _format_notes_lines(notes: list[ContextNote]) -> list[str]:
     return lines
 
 
-def _format_recent_digests_lines(recent_digests: list[DailyDigest]) -> list[str]:
-    """Formats recent digests and reactions so the planner avoids repetition."""
+def _format_recent_digests_lines(
+    recent_digests: list[DailyDigest],
+    *,
+    local_now: datetime,
+) -> list[str]:
+    """Formats recent digests and reactions so the agent avoids repeating topics or openings."""
     if not recent_digests:
         return []
-    lines: list[str] = ["", "Недавние дайджесты и реакции (не повторяй заходы и формулировки):"]
+    local_today = local_now.date()
+    local_tz = local_now.tzinfo
+    lines: list[str] = ["", "Недавние дайджесты и реакции (не повторяй заходы, темы и формулировки):"]
     for item in recent_digests:
-        snippet = " ".join(item.html_text.split())[:140]
+        slot_tag = "вечер" if item.digest_type == DigestType.EVENING.value else "утро"
+        item_dt = item.created_at.astimezone(local_tz) if local_tz is not None else item.created_at
+        is_today = item_dt.date() == local_today
+        today_prefix = "[СЕГОДНЯ УТРОМ — НЕ ПОВТОРЯЙ ЭТИ ТЕМЫ] " if (is_today and slot_tag == "утро") else ""
+        snippet = " ".join(item.html_text.split())[:180]
         lines.append(
-            f"- слово={item.display_word} ({item.base_word}), "
+            f"- {today_prefix}[{slot_tag}] слово={item.display_word} ({item.base_word}), "
             f"реакция={item.reaction}: {snippet}"
         )
     return lines
 
 
-async def _emit_progress(on_progress: ProgressCallback | None, message: str) -> None:
-    """Forwards a concise stage update to the optional admin progress callback."""
-    if on_progress is not None:
-        await on_progress(message)
-
-
 def _format_factual_context(
     *,
     local_now: datetime,
-    weather_ctx: _WeatherContext,
+    digest_type: DigestType,
+    weather_ctx: UnifiedWeatherContext,
     notes: list[ContextNote],
     recent_digests: list[DailyDigest],
     modifier_bundle: ModifierBundle | None = None,
 ) -> str:
-    """Assembles the clean Russian factual context shared by Planner and Writer."""
+    """Assembles the clean Russian factual context for the single-pass digest agent."""
     weekday = _WEEKDAYS_RU[local_now.weekday()]
     month_ru = _MONTHS_GENITIVE_RU[local_now.month - 1]
     season_ru = _SEASONS_RU[local_now.month - 1]
+    slot_ru = (
+        "Вечерний выпуск (прогноз на завтра, без повторения утренних тем)"
+        if digest_type is DigestType.EVENING
+        else "Утренний выпуск (погода на сегодня и настрой на день)"
+    )
     lines: list[str] = [
+        f"Тип выпуска: {slot_ru}",
         (
             f"Текущая дата и время (МСК): {local_now.day} {month_ru} {local_now.year} "
             f"({weekday}, сезон: {season_ru}), {local_now.strftime('%H:%M')}"
         ),
         "",
     ]
-    lines.extend(_format_weather_lines(weather_ctx))
+    lines.extend(weather_ctx.format_prompt_lines())
     if modifier_bundle is not None:
         lines.extend(modifier_bundle.to_prompt_lines())
     lines.extend(_format_notes_lines(notes))
-    lines.extend(_format_recent_digests_lines(recent_digests))
+    lines.extend(_format_recent_digests_lines(recent_digests, local_now=local_now))
     return "\n".join(lines)
 
 
@@ -538,9 +505,8 @@ def _format_agent_user_prompt(
         lines.append("")
         lines.append(
             "Используй `search_web` для поиска и проверки фактов по выбранным модификаторам "
-            "(точка мира, наука о Земле, этот день в истории) — без ссылок и сносок в тексте."
+            "по правилам источников из системного промпта — без ссылок и сносок в тексте."
         )
-
     lines.append("")
     lines.append(
         "Вызови `get_nickname_candidates`, при необходимости найди факты через `search_web` "
@@ -588,8 +554,29 @@ def _validate_submitted_digest(
     )
 
 
+def _extract_same_day_morning_modifiers(
+    recent_digests: list[DailyDigest],
+    *,
+    local_today: date,
+    settings: Settings,
+) -> frozenset[ModifierKind]:
+    """Returns modifier kinds already used in today's morning digest so evening never repeats them."""
+    morning_blobs: list[str] = []
+    for item in recent_digests:
+        created_local = item.created_at.astimezone(settings.tz)
+        if created_local.date() == local_today and item.digest_type == DigestType.MORNING.value:
+            morning_blobs.append(item.weather_json)
+    if not morning_blobs:
+        return frozenset()
+    sets = extract_recent_modifier_sets(morning_blobs)
+    combined: set[ModifierKind] = set()
+    for mod_set in sets:
+        combined.update(mod_set)
+    return frozenset(combined)
+
+
 class DigestService:
-    """Generates, refines, persists, and delivers daily digests with blind nickname learning."""
+    """Generates, persists, traces, and delivers morning/evening digests."""
 
     def __init__(
         self,
@@ -616,67 +603,29 @@ class DigestService:
         self._searxng = searxng_client
         self._modifiers = modifier_orchestrator
 
-    async def _fetch_place_weather(self, place: SavedPlace) -> WeatherSnapshot:
-        """Fetches weather for a DB-backed `SavedPlace` by coordinates or city query."""
-        if place.lat is not None and place.lon is not None:
-            return await self._weather.get_by_coords(
-                lat=place.lat,
-                lon=place.lon,
-                label=place.name,
-            )
-        query = place.query_city if place.query_city else place.name
-        return await self._weather.get_by_city(query, label=place.name)
-
-    async def _collect_weather_context(
+    def resolve_reference_time(
         self,
         *,
-        places: list[SavedPlace],
-        local_date: datetime,
-    ) -> _WeatherContext:
-        """Fetches live weather for all saved places + AQI, Kp-index, and daylight delta."""
-        weather_tasks = [self._fetch_place_weather(place) for place in places]
-        kp_task = self._geo.get_latest_kp_index() if self._geo is not None else asyncio.sleep(0, result=None)
-        raw_results = await asyncio.gather(*weather_tasks, kp_task, return_exceptions=True)
-
-        weather_raw = raw_results[:-1]
-        kp_raw = raw_results[-1]
-        kp_index = kp_raw if isinstance(kp_raw, float) else None
-
-        current_snap: WeatherSnapshot | None = None
-        contrast_snaps: list[WeatherSnapshot] = []
-        all_snaps: list[WeatherSnapshot] = []
-
-        for place, item in zip(places, weather_raw, strict=True):
-            if isinstance(item, WeatherSnapshot):
-                all_snaps.append(item)
-                if place.is_current and current_snap is None:
-                    current_snap = item
-                else:
-                    contrast_snaps.append(item)
-            elif isinstance(item, WeatherClientError):
-                logger.warning("Weather fetch skipped for '{}': {}", place.name, item)
-            elif isinstance(item, BaseException):
-                logger.warning("Unexpected weather error for '{}': {}", place.name, item)
-
-        aqi_label: str | None = None
-        daylight_delta_min: int | None = None
-        if current_snap is not None and current_snap.lat is not None and current_snap.lon is not None:
-            daylight_delta_min = compute_daylight_delta_minutes(
-                current_snap.lat,
-                local_date.date(),
+        digest_type: DigestType,
+        now_utc: datetime,
+        use_slot_time: bool,
+    ) -> datetime:
+        """Returns real local clock for prod or real today's date + slot hour/minute for tests."""
+        local_now = now_utc.astimezone(self._settings.tz)
+        if not use_slot_time:
+            return local_now
+        if digest_type is DigestType.EVENING:
+            return local_now.replace(
+                hour=self._settings.digest.evening_hour,
+                minute=self._settings.digest.evening_minute,
+                second=0,
+                microsecond=0,
             )
-            aqi_label = await self._weather.get_air_quality(
-                lat=current_snap.lat,
-                lon=current_snap.lon,
-            )
-
-        return _WeatherContext(
-            current_snapshot=current_snap,
-            contrast_snapshots=tuple(contrast_snaps),
-            all_snapshots=tuple(all_snaps),
-            aqi_label=aqi_label,
-            daylight_delta_min=daylight_delta_min,
-            kp_index=kp_index,
+        return local_now.replace(
+            hour=self._settings.digest.morning_hour,
+            minute=self._settings.digest.morning_minute,
+            second=0,
+            microsecond=0,
         )
 
     async def _complete_with_retry(
@@ -686,10 +635,8 @@ class DigestService:
         tools: tuple[ToolSchema, ...] | None,
         use_web_search: bool,
         use_knowledge: bool,
-        reasoning_effort: str | None = None,
-        temperature: float | None = None,
-        l10n: LexiconSchema | None = None,
-        on_progress: ProgressCallback | None = None,
+        l10n: LexiconSchema,
+        trace: DigestTraceCollector,
     ) -> LlmResponse | None:
         """Retries transient LLM gateway failures before giving up."""
         for attempt in range(1, _MAX_LLM_CALL_ATTEMPTS + 1):
@@ -699,8 +646,6 @@ class DigestService:
                     tools=tools,
                     use_web_search=use_web_search,
                     use_knowledge=use_knowledge,
-                    reasoning_effort=reasoning_effort,
-                    temperature=temperature,
                 )
             except LlmClientError as exc:
                 logger.warning(
@@ -710,17 +655,15 @@ class DigestService:
                     exc,
                 )
                 if attempt < _MAX_LLM_CALL_ATTEMPTS:
-                    if l10n is not None:
-                        await _emit_progress(
-                            on_progress,
-                            l10n.sunshine.progress_llm_retry.format(
-                                attempt=attempt,
-                                max_attempts=_MAX_LLM_CALL_ATTEMPTS,
-                            ),
+                    await trace.emit(
+                        l10n.sunshine.progress_llm_retry.format(
+                            attempt=attempt,
+                            max_attempts=_MAX_LLM_CALL_ATTEMPTS,
                         )
+                    )
                     await asyncio.sleep(_RETRY_BACKOFF_BASE_SEC * attempt)
-                elif l10n is not None:
-                    await _emit_progress(on_progress, l10n.sunshine.progress_llm_failed)
+                else:
+                    await trace.emit(l10n.sunshine.progress_llm_failed)
         return None
 
     async def _load_agent_prompt(self) -> str:
@@ -739,8 +682,9 @@ class DigestService:
         offered_sources: dict[str, str],
         offered_batches: list[list[str]],
         candidate_calls: int,
+        trace: DigestTraceCollector,
     ) -> tuple[dict[str, JsonValue] | None, int]:
-        """Samples a blind shortlist batch and updates session tracking state."""
+        """Samples a blind shortlist batch and records full candidate provenance in trace."""
         if candidate_calls >= _MAX_RESAMPLE_CALLS:
             return (
                 {
@@ -777,6 +721,11 @@ class DigestService:
         offered_sources.update(shortlist.source_by_word)
         batch_words = list(shortlist.blind_words)
         offered_batches.append(batch_words)
+        trace.record_shortlist_batch(
+            batch_index=next_calls,
+            words=batch_words,
+            source_by_word=dict(shortlist.source_by_word),
+        )
         blind_json: list[JsonValue] = list(batch_words)
         return (
             {
@@ -790,31 +739,27 @@ class DigestService:
         self,
         arguments: dict[str, JsonValue],
         search_calls_used: int,
-    ) -> tuple[dict[str, JsonValue], bool]:
-        """Executes native SearXNG `search_web` tool call and returns JSON payload + counted flag."""
+    ) -> tuple[dict[str, JsonValue], bool, int]:
+        """Executes native SearXNG `search_web` tool call and returns payload, counted flag, count."""
         if self._searxng is None:
-            return {"error": "Веб-поиск через SearXNG не настроен."}, False
+            return {"error": "Веб-поиск через SearXNG не настроен."}, False, 0
         if search_calls_used >= _MAX_WEB_SEARCH_CALLS:
-            return {"error": "Достигнут лимит поисковых запросов за один запуск."}, False
+            return {"error": "Достигнут лимит поисковых запросов за один запуск."}, False, 0
         raw_query = arguments.get("query")
         if not isinstance(raw_query, str) or not raw_query.strip():
-            return {"error": "Поле query должно быть непустой строкой."}, False
+            return {"error": "Поле query должно быть непустой строкой."}, False, 0
         try:
             snippets = await self._searxng.search(raw_query.strip())
         except SearxngClientError as exc:
             logger.warning("Native SearXNG search failed: {}", exc)
-            return {"error": "Поиск временно недоступен, продолжи без него."}, True
+            return {"error": "Поиск временно недоступен, продолжи без него."}, True, 0
         results: list[JsonValue] = [
             {"title": item.title, "url": item.url, "snippet": item.snippet}
             for item in snippets
         ]
-        return {"results": results}, True
+        return {"results": results}, True, len(snippets)
 
-    def _resolve_agent_tools(
-        self,
-        *,
-        use_native_search: bool,
-    ) -> tuple[ToolSchema, ...]:
+    def _resolve_agent_tools(self, *, use_native_search: bool) -> tuple[ToolSchema, ...]:
         """Selects the active agent toolset (`get_nickname_candidates`, `submit_digest`, optional `search_web`)."""
         return (*_CORE_AGENT_TOOLS, *_SEARCH_WEB_TOOLS) if use_native_search else _CORE_AGENT_TOOLS
 
@@ -823,7 +768,6 @@ class DigestService:
         *,
         owner_user_id: int,
         generated: _GeneratedDigest,
-        digest_type: DigestType,
     ) -> int:
         """Persists shortlist logs and a single shared `DailyDigest` row, returning its ID."""
         async with self._session_factory() as session:
@@ -832,7 +776,7 @@ class DigestService:
                 await sunshine_repo.log_shortlist(generated.local_now.date(), list(batch))
             record = await sunshine_repo.create_digest(
                 user_id=owner_user_id,
-                digest_type=digest_type,
+                digest_type=generated.digest_type,
                 base_word=generated.base_word,
                 display_word=generated.display_word,
                 word_source=generated.word_source,
@@ -842,34 +786,40 @@ class DigestService:
             await session.commit()
             return record.id
 
-    async def _deliver_to_recipient(
+    async def _send_optional_photo(
+        self,
+        *,
+        chat_id: int,
+        deliver_photo: DigestPhoto | None,
+    ) -> None:
+        if deliver_photo is None:
+            return
+        try:
+            await self._screen_manager.send_photo_notice(
+                chat_id=chat_id,
+                photo=BufferedInputFile(
+                    deliver_photo.image_bytes,
+                    filename=deliver_photo.filename,
+                ),
+                caption=deliver_photo.caption if deliver_photo.caption else None,
+            )
+        except TelegramAPIError as exc:
+            logger.warning("Immich photo notice skipped for telegram_id={}: {}", chat_id, exc)
+
+    async def _deliver_prod_to_recipient(
         self,
         *,
         recipient: _DigestRecipient,
         digest_id: int,
         generated: _GeneratedDigest,
-        digest_type: DigestType,
-    ) -> DigestDeliveryResult:
-        """Pushes the optional photo notice and digest screen to one recipient."""
+    ) -> None:
+        """Pushes a persisted digest to one active user and records its delivery row."""
         l10n = self._screen_manager.lexicon_for(recipient.lang)
         reply_markup = digest_reaction_kb(l10n, digest_id=digest_id, is_admin=recipient.is_admin)
-        deliver_photo = generated.deliver_photo
-        if deliver_photo is not None:
-            try:
-                await self._screen_manager.send_photo_notice(
-                    chat_id=recipient.telegram_id,
-                    photo=BufferedInputFile(
-                        deliver_photo.image_bytes,
-                        filename=deliver_photo.filename,
-                    ),
-                    caption=deliver_photo.caption if deliver_photo.caption else None,
-                )
-            except TelegramAPIError as exc:
-                logger.warning(
-                    "Immich photo notice skipped for telegram_id={}: {}",
-                    recipient.telegram_id,
-                    exc,
-                )
+        await self._send_optional_photo(
+            chat_id=recipient.telegram_id,
+            deliver_photo=generated.deliver_photo,
+        )
         sent_msg = await self._screen_manager.push_screen(
             chat_id=recipient.telegram_id,
             text=generated.html_text,
@@ -888,37 +838,57 @@ class DigestService:
                 await session.commit()
         logger.info(
             "Delivered {} digest id={} to telegram_id={} word={} ({})",
-            digest_type.value,
+            generated.digest_type.value,
             digest_id,
             recipient.telegram_id,
             generated.base_word,
             generated.word_source,
         )
-        return DigestDeliveryResult(
-            digest_id=digest_id,
+
+    async def _send_admin_trace(
+        self,
+        *,
+        recipient: _DigestRecipient,
+        generated: _GeneratedDigest,
+    ) -> None:
+        """Sends the detailed agent-step + full-shortlist debug report strictly to an admin chat."""
+        l10n = self._screen_manager.lexicon_for(recipient.lang)
+        trace_html = format_admin_trace_html(
+            l10n=l10n,
+            digest_type=generated.digest_type,
+            is_test=False,
             base_word=generated.base_word,
             display_word=generated.display_word,
             word_source=generated.word_source,
-            html_text=generated.html_text,
+            trace=generated.trace,
+            slot_time_label=generated.local_now.strftime("%H:%M"),
         )
+        try:
+            await self._screen_manager.send_notice(
+                chat_id=recipient.telegram_id,
+                text=trace_html,
+            )
+        except TelegramAPIError as exc:
+            logger.warning("Admin trace notice skipped for telegram_id={}: {}", recipient.telegram_id, exc)
 
     async def _run_agent_loop(
         self,
         *,
         local_now: datetime,
-        weather_ctx: _WeatherContext,
+        digest_type: DigestType,
+        weather_ctx: UnifiedWeatherContext,
         notes: list[ContextNote],
         recent_digests: list[DailyDigest],
         base_state: SamplerState,
         l10n: LexiconSchema,
+        trace: DigestTraceCollector,
         modifier_bundle: ModifierBundle | None = None,
-        on_progress: ProgressCallback | None = None,
     ) -> tuple[_SubmittedDigest | None, list[list[str]], dict[str, str]]:
         """Executes the single-pass KV-cache-friendly agent loop ending with `submit_digest`."""
         agent_prompt = await self._load_agent_prompt()
-
         factual_context = _format_factual_context(
             local_now=local_now,
+            digest_type=digest_type,
             weather_ctx=weather_ctx,
             notes=notes,
             recent_digests=recent_digests,
@@ -948,10 +918,7 @@ class DigestService:
         search_calls = 0
 
         for step in range(1, self._settings.llm.max_tool_steps + 1):
-            await _emit_progress(
-                on_progress,
-                l10n.sunshine.progress_agent_step.format(step=step),
-            )
+            await trace.emit(l10n.sunshine.progress_agent_step.format(step=step))
             use_web = (
                 step == 1
                 and self._settings.llm.enable_web_search
@@ -964,7 +931,7 @@ class DigestService:
                 use_web_search=use_web,
                 use_knowledge=use_kb,
                 l10n=l10n,
-                on_progress=on_progress,
+                trace=trace,
             )
             if response is None:
                 logger.warning("Digest agent step {} failed after retries", step)
@@ -972,11 +939,8 @@ class DigestService:
 
             messages.append(response.to_assistant_message())
             if not response.tool_calls:
-                logger.warning(
-                    "Digest agent step {} returned no tool calls; nudging to continue",
-                    step,
-                )
-                await _emit_progress(on_progress, l10n.sunshine.progress_agent_nudge)
+                logger.warning("Digest agent step {} returned no tool calls; nudging", step)
+                await trace.emit(l10n.sunshine.progress_agent_nudge)
                 messages.append({"role": "user", "content": _MISSING_TOOL_NUDGE})
                 continue
 
@@ -989,36 +953,41 @@ class DigestService:
                         offered_sources=offered_sources,
                         offered_batches=offered_batches,
                         candidate_calls=candidate_calls,
+                        trace=trace,
                     )
                     if nick_payload is None:
                         return None, offered_batches, offered_sources
-                    await _emit_progress(
-                        on_progress,
-                        l10n.sunshine.progress_agent_nicknames.format(batch=candidate_calls),
+                    await trace.emit(
+                        l10n.sunshine.progress_agent_nicknames.format(batch=candidate_calls)
                     )
                     messages.append(make_tool_result_message(call.call_id, nick_payload))
                     continue
 
                 if call.name == "search_web":
-                    await _emit_progress(
-                        on_progress,
-                        l10n.sunshine.progress_agent_search.format(
-                            query=_format_search_query_preview(call.arguments)
-                        ),
-                    )
-                    search_payload, counted = await self._execute_search_web(
+                    query_preview = _format_search_query_preview(call.arguments)
+                    search_payload, counted, hit_count = await self._execute_search_web(
                         call.arguments,
                         search_calls,
                     )
                     if counted:
                         search_calls += 1
+                    await trace.emit(
+                        l10n.sunshine.progress_agent_search_done.format(
+                            query=query_preview,
+                            hits=hit_count,
+                        )
+                    )
                     messages.append(make_tool_result_message(call.call_id, search_payload))
                     continue
 
                 if call.name == "submit_digest":
                     submitted, submit_err = _validate_submitted_digest(call.arguments, offered_sources)
                     if submitted is None:
-                        await _emit_progress(on_progress, l10n.sunshine.progress_agent_fix)
+                        await trace.emit(
+                            l10n.sunshine.progress_agent_fix_detail.format(
+                                reason=submit_err if submit_err is not None else "ошибка контракта",
+                            )
+                        )
                         messages.append(
                             make_tool_result_message(
                                 call.call_id,
@@ -1026,9 +995,8 @@ class DigestService:
                             )
                         )
                         continue
-                    await _emit_progress(
-                        on_progress,
-                        l10n.sunshine.progress_digest_ready.format(word=submitted.display_word),
+                    await trace.emit(
+                        l10n.sunshine.progress_digest_ready.format(word=submitted.display_word)
                     )
                     return submitted, offered_batches, offered_sources
 
@@ -1049,12 +1017,20 @@ class DigestService:
         self,
         *,
         lang: str,
+        digest_type: DigestType,
+        use_slot_time: bool,
         on_progress: ProgressCallback | None = None,
     ) -> _GeneratedDigest:
-        """Generates one complete digest payload using shared digest history and sampler state."""
+        """Generates one complete digest payload with modifier-first unified city telemetry."""
         now_utc = datetime.now(tz=UTC)
-        local_now = now_utc.astimezone(self._settings.tz)
+        local_now = self.resolve_reference_time(
+            digest_type=digest_type,
+            now_utc=now_utc,
+            use_slot_time=use_slot_time,
+        )
         local_today = local_now.date()
+        l10n = self._screen_manager.lexicon_for(lang)
+        trace = DigestTraceCollector(l10n=l10n, on_progress=on_progress)
 
         async with self._session_factory() as session:
             sunshine_repo = SunshineRepository(session)
@@ -1071,26 +1047,55 @@ class DigestService:
             )
             await session.commit()
 
-        l10n = self._screen_manager.lexicon_for(lang)
-        await _emit_progress(
-            on_progress,
-            l10n.sunshine.progress_weather.format(count=len(places)),
-        )
-        weather_ctx = await self._collect_weather_context(places=places, local_date=local_now)
+        # Step 1: Select & prepare modifiers FIRST so we know the full unified city list.
         modifier_bundle: ModifierBundle | None = None
+        exclude_kinds = (
+            _extract_same_day_morning_modifiers(
+                recent_digests,
+                local_today=local_today,
+                settings=self._settings,
+            )
+            if digest_type is DigestType.EVENING
+            else frozenset()
+        )
+        has_any_coords = any(p.lat is not None and p.lon is not None for p in places)
         if self._modifiers is not None:
-            await _emit_progress(on_progress, l10n.sunshine.progress_modifiers_loading)
+            await trace.emit(l10n.sunshine.progress_modifiers_loading)
             modifier_bundle = await self._modifiers.prefetch_bundle(
-                current_snap=weather_ctx.current_snapshot,
+                has_any_coords=has_any_coords,
                 target_date=local_today,
                 recent_weather_json=[item.weather_json for item in recent_digests],
+                exclude_kinds=exclude_kinds,
             )
-            await _emit_progress(
-                on_progress,
+            await trace.emit(
                 l10n.sunshine.progress_modifiers_ready.format(
                     summary=modifier_bundle.describe_for_progress()
-                ),
+                )
             )
+
+        # Step 2: Assemble unified city list (saved + world_city + immich) and fetch equal telemetry.
+        extra_cities = modifier_bundle.extra_cities if modifier_bundle is not None else ()
+        include_climate = (
+            modifier_bundle.include_climate_anomaly if modifier_bundle is not None else False
+        )
+        city_targets = build_unified_city_targets(places, extra_cities)
+        city_names = ", ".join(target.label for target in city_targets)
+        await trace.emit(
+            l10n.sunshine.progress_weather_cities.format(
+                count=len(city_targets),
+                cities=city_names,
+            )
+        )
+        climate_client = self._modifiers.climate_client if self._modifiers is not None else None
+        weather_ctx = await collect_unified_weather_context(
+            targets=city_targets,
+            digest_type=digest_type,
+            local_today=local_today,
+            weather_client=self._weather,
+            geo_client=self._geo,
+            climate_client=climate_client,
+            include_climate_anomaly=include_climate,
+        )
 
         base_state = (
             build_sampler_state(
@@ -1114,13 +1119,14 @@ class DigestService:
         for run_idx in range(1, _MAX_AGENT_RUN_ATTEMPTS + 1):
             submitted, run_batches, _run_sources = await self._run_agent_loop(
                 local_now=local_now,
+                digest_type=digest_type,
                 weather_ctx=weather_ctx,
                 notes=notes,
                 recent_digests=recent_digests,
                 base_state=base_state,
                 l10n=l10n,
+                trace=trace,
                 modifier_bundle=modifier_bundle,
-                on_progress=on_progress,
             )
             offered_batches.extend(run_batches)
             if submitted is not None:
@@ -1131,12 +1137,11 @@ class DigestService:
                     run_idx,
                     _MAX_AGENT_RUN_ATTEMPTS,
                 )
-                await _emit_progress(
-                    on_progress,
+                await trace.emit(
                     l10n.sunshine.progress_pass_retry.format(
                         run=run_idx,
                         max_runs=_MAX_AGENT_RUN_ATTEMPTS,
-                    ),
+                    )
                 )
                 await asyncio.sleep(_RETRY_BACKOFF_BASE_SEC * run_idx)
 
@@ -1145,17 +1150,24 @@ class DigestService:
             raise DigestGenerationError(msg)
 
         deliver_photo = modifier_bundle.photo if modifier_bundle is not None else None
+        city_summaries: list[JsonValue] = [
+            {"city": city.target.label, "role": city.target.role, "summary": city.weather_line}
+            for city in weather_ctx.all_cities
+        ]
+        mod_values: list[JsonValue] = (
+            list(modifier_bundle.active_kind_values) if modifier_bundle is not None else []
+        )
         weather_payload: dict[str, JsonValue] = {
-            "snapshots": [snap.model_dump(mode="json") for snap in weather_ctx.all_snapshots],
-            "modifiers": (
-                list(modifier_bundle.active_kind_values) if modifier_bundle is not None else []
-            ),
+            "digest_type": digest_type.value,
+            "cities": city_summaries,
+            "modifiers": mod_values,
         }
         if deliver_photo is not None:
             weather_payload["immich_asset_id"] = deliver_photo.asset_id
 
         return _GeneratedDigest(
             local_now=local_now,
+            digest_type=digest_type,
             base_word=submitted.base_word,
             display_word=submitted.display_word,
             word_source=submitted.word_source,
@@ -1163,46 +1175,61 @@ class DigestService:
             offered_batches=tuple(tuple(batch) for batch in offered_batches),
             weather_json=json.dumps(weather_payload, ensure_ascii=False),
             deliver_photo=deliver_photo,
+            trace=trace.snapshot(),
         )
 
-    async def generate_and_send_digest(
+    async def generate_test_digest(
         self,
         telegram_id: int,
         *,
         digest_type: DigestType = DigestType.MORNING,
         on_progress: ProgressCallback | None = None,
     ) -> DigestDeliveryResult:
-        """Generates, persists, and pushes a single-user digest to `telegram_id`."""
+        """Pure dry-run test digest: sends ONLY to admin, writes NOTHING to PostgreSQL."""
         async with self._session_factory() as session:
             user = await UserRepository(session).get_by_telegram_id(telegram_id)
             if user is None:
                 msg = f"Target user telegram_id={telegram_id} is not registered in DB"
                 raise ValueError(msg)
-            recipient = _DigestRecipient(
-                user_id=user.id,
-                telegram_id=user.telegram_id,
-                lang=user.lang,
-                is_admin=user.is_admin,
-            )
+            lang = user.lang
 
         generated = await self._generate_digest_content(
-            lang=recipient.lang,
+            lang=lang,
+            digest_type=digest_type,
+            use_slot_time=True,
             on_progress=on_progress,
         )
-        digest_id = await self._persist_digest_record(
-            owner_user_id=recipient.user_id,
-            generated=generated,
-            digest_type=digest_type,
+        l10n = self._screen_manager.lexicon_for(lang)
+        await self._send_optional_photo(
+            chat_id=telegram_id,
+            deliver_photo=generated.deliver_photo,
         )
-        return await self._deliver_to_recipient(
-            recipient=recipient,
-            digest_id=digest_id,
-            generated=generated,
+        await self._screen_manager.push_screen(
+            chat_id=telegram_id,
+            text=generated.html_text,
+            reply_markup=test_digest_kb(l10n),
+            preserve_content=True,
+        )
+        logger.info(
+            "Delivered DRY-RUN {} test digest to admin telegram_id={} word={} ({})",
+            digest_type.value,
+            telegram_id,
+            generated.base_word,
+            generated.word_source,
+        )
+        return DigestDeliveryResult(
+            digest_id=0,
             digest_type=digest_type,
+            base_word=generated.base_word,
+            display_word=generated.display_word,
+            word_source=generated.word_source,
+            html_text=generated.html_text,
+            trace=generated.trace,
+            slot_time_label=generated.local_now.strftime("%H:%M"),
         )
 
     async def _resolve_scheduled_recipients(self) -> list[_DigestRecipient]:
-        """Resolves all active, authorized, non-banned users for the shared morning broadcast."""
+        """Resolves all active, authorized, non-banned users for a shared digest broadcast."""
         async with self._session_factory() as session:
             users = await UserRepository(session).list_active_recipients()
             return [
@@ -1215,44 +1242,51 @@ class DigestService:
                 for user in users
             ]
 
-    async def run_scheduled_morning_digest(self) -> None:
-        """APScheduler entrypoint generating ONE morning digest and delivering it to all active users."""
+    async def run_scheduled_digest(self, digest_type: DigestType) -> None:
+        """APScheduler entrypoint generating ONE digest, broadcasting it, and sending admin trace."""
         recipients = await self._resolve_scheduled_recipients()
         if not recipients:
-            logger.warning("Skipping scheduled morning digest: no active authorized recipients")
+            logger.warning(
+                "Skipping scheduled {} digest: no active authorized recipients",
+                digest_type.value,
+            )
             return
 
         try:
             generated = await self._generate_digest_content(
                 lang=self._settings.telegram.default_language,
+                digest_type=digest_type,
+                use_slot_time=False,
             )
             digest_id = await self._persist_digest_record(
                 owner_user_id=recipients[0].user_id,
                 generated=generated,
-                digest_type=DigestType.MORNING,
             )
         except (BotCoreError, SQLAlchemyError):
-            logger.exception("Scheduled morning digest generation or persistence failed")
+            logger.exception("Scheduled {} digest generation or persistence failed", digest_type.value)
             return
         except (ValueError, OSError):
-            logger.exception("Scheduled morning digest runtime preparation failed")
+            logger.exception("Scheduled {} digest runtime preparation failed", digest_type.value)
             return
 
         for recipient in recipients:
             try:
-                await self._deliver_to_recipient(
+                await self._deliver_prod_to_recipient(
                     recipient=recipient,
                     digest_id=digest_id,
                     generated=generated,
-                    digest_type=DigestType.MORNING,
                 )
+                if recipient.is_admin:
+                    await self._send_admin_trace(recipient=recipient, generated=generated)
             except (BotCoreError, TelegramAPIError):
                 logger.exception(
-                    "Scheduled morning digest delivery failed for telegram_id={}",
+                    "Scheduled {} digest delivery failed for telegram_id={}",
+                    digest_type.value,
                     recipient.telegram_id,
                 )
             except OSError:
                 logger.exception(
-                    "Scheduled morning digest I/O delivery failed for telegram_id={}",
+                    "Scheduled {} digest I/O delivery failed for telegram_id={}",
+                    digest_type.value,
                     recipient.telegram_id,
                 )

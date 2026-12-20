@@ -90,8 +90,8 @@ _RECENT_WINDOW_DAYS: Final[float] = 180.0
 _PREFERRED_MAX_LEN: Final[int] = 10
 _LONG_WORD_STEP_PENALTY: Final[float] = 0.30
 _ABSTRACT_SUFFIX_PENALTY: Final[float] = 1.30
-_FAMILIARITY_CENTER_ZIPF: Final[float] = 2.6
-_FAMILIARITY_SCALE_ZIPF: Final[float] = 0.45
+_FAMILIARITY_CENTER_ZIPF: Final[float] = 2.65
+_FAMILIARITY_SIGMA_ZIPF: Final[float] = 0.75
 
 
 class SamplerError(BotCoreError):
@@ -201,7 +201,7 @@ def make_sampler_config(
         prior_decay_reactions=30.0,
         like_weight=1.10,
         dislike_weight=1.20,
-        familiarity_weight=0.25,
+        familiarity_weight=0.35,
         repulsion_weight=1.40,
         form_penalty_weight=1.00,
         tau_like_days=45.0,
@@ -232,8 +232,10 @@ def _compute_form_penalty(words: npt.NDArray[np.str_]) -> npt.NDArray[np.float32
 
 
 def _compute_familiarity(zipf: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
-    scaled = (zipf - _FAMILIARITY_CENTER_ZIPF) / _FAMILIARITY_SCALE_ZIPF
-    return np.asarray(np.tanh(scaled), dtype=np.float32)
+    """Gaussian bell curve peaking at vivid rare-but-known Zipf values and penalizing clichés."""
+    z = (zipf - _FAMILIARITY_CENTER_ZIPF) / _FAMILIARITY_SIGMA_ZIPF
+    bell = 2.0 * np.exp(-0.5 * z * z) - 1.0
+    return np.asarray(bell, dtype=np.float32)
 
 
 def load_nickname_space(path: Path) -> NicknameSpace:

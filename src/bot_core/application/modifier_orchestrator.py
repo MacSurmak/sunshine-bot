@@ -2,19 +2,21 @@
 
 Responsibility:
     Randomly selects 2-3 thematic modifiers per digest with anti-repeat cooldown
-    (using both recent DB history and bounded in-process state), concurrently
-    prepares only non-searchable local/numerical data BEFORE invoking the LLM
-    (GeoNames + OpenWeather for `world_city`, Open-Meteo 30-year normal for
-    `climate_anomaly`, Immich original photo + EXIF/Nominatim/historical weather
-    for `immich_memory`), and emits clean search assignments for `earth_news` and
-    `this_day_in_history` so the Planner LLM owns all web search via `search_web`.
+    (including explicit `exclude_kinds` so evening digests never duplicate morning
+    modifiers), prepares non-searchable local/media assets BEFORE invoking the LLM
+    (GeoNames `world_city` target, Immich original photo + EXIF/Nominatim/historical
+    weather), emits unified `CityTarget` entries so `DigestService` fetches equal
+    weather/AQI/daylight/climate telemetry for ALL mentioned cities, and emits strict
+    web-search assignments for `world_city`, `earth_news`, and `this_day_in_history`.
 
 Invariants:
-    - Zero automated Wikipedia/RSS/OnThisDay scraping in Python; the Planner LLM
-      searches the web itself via `search_web` under strict prompt rules.
+    - Zero automated Wikipedia/RSS/OnThisDay scraping in Python; the LLM agent
+      searches the web itself via `search_web` under strict source rules.
+    - Weather and 30-year climate anomaly telemetry are NOT fetched inside this
+      orchestrator; instead `CityTarget` records and `include_climate_anomaly` are
+      returned so `DigestService` fetches identical telemetry for every city.
     - Backfill guarantee: if a selected upstream modifier fails, the orchestrator
-      logs a WARNING and backfills from remaining available modifiers to preserve
-      the target count (2-3) whenever possible.
+      logs a WARNING and backfills from remaining available modifiers.
     - Zero module-level mutable state (`NO-GLOBAL-MUTABLE-STATE`).
 
 Dependencies:
@@ -22,8 +24,7 @@ Dependencies:
     loguru, bot_core.infrastructure.clients.*.
 
 Extension Point:
-    Register Phase 2B (`science_map`) and Phase 3 (`comfy_postcard`) modifiers here
-    as additional `ModifierKind` branches.
+    Register new `ModifierKind` branches here and handle them in `_run_modifier`.
 """
 
 from __future__ import annotations
@@ -51,11 +52,6 @@ from bot_core.infrastructure.clients.modifiers import (
     HistoricalDayWeather,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
-from bot_core.infrastructure.clients.openweather import (
-    OpenWeatherClient,
-    WeatherClientError,
-    WeatherSnapshot,
-)
 
 _MIN_MODIFIERS_PER_DIGEST: Final[int] = 2
 _MAX_MODIFIERS_PER_DIGEST: Final[int] = 3
@@ -98,6 +94,18 @@ class ModifierKind(StrEnum):
 
 
 @dataclass(frozen=True)
+class CityTarget:
+    """Unified city descriptor for equal weather, AQI, daylight, and climate telemetry."""
+
+    label: str
+    lat: float | None
+    lon: float | None
+    query_city: str | None
+    role: str
+    extra_meta: str = ""
+
+
+@dataclass(frozen=True)
 class DigestPhoto:
     """Pre-fetched Telegram-ready photo attachment from a shared Immich album."""
 
@@ -118,12 +126,23 @@ class ModifierPayload:
 
 
 @dataclass(frozen=True)
+class _ModifierRunOutcome:
+    """Internal result returned by a single modifier execution."""
+
+    payload: ModifierPayload
+    photo: DigestPhoto | None = None
+    city_target: CityTarget | None = None
+
+
+@dataclass(frozen=True)
 class ModifierBundle:
     """Complete prepared modifier set for one digest generation run."""
 
     selected_kinds: tuple[ModifierKind, ...]
     payloads: tuple[ModifierPayload, ...]
     photo: DigestPhoto | None = None
+    extra_cities: tuple[CityTarget, ...] = ()
+    include_climate_anomaly: bool = False
 
     @property
     def active_kind_values(self) -> tuple[str, ...]:
@@ -224,12 +243,11 @@ def _shuffled_copy(items: list[ModifierKind]) -> list[ModifierKind]:
 
 
 class ModifierOrchestrator:
-    """Selects 2-3 modifiers per digest with anti-repeat, backfill, and LLM-owned web search."""
+    """Selects 2-3 modifiers per digest with anti-repeat, backfill, and unified city targets."""
 
     def __init__(
         self,
         *,
-        weather_client: OpenWeatherClient,
         world_cities: WorldCityCatalog | None = None,
         climate_client: ClimateAnomalyClient | None = None,
         immich_client: ImmichClient | None = None,
@@ -239,7 +257,6 @@ class ModifierOrchestrator:
         min_modifiers: int = _MIN_MODIFIERS_PER_DIGEST,
         max_modifiers: int = _MAX_MODIFIERS_PER_DIGEST,
     ) -> None:
-        self._weather = weather_client
         self._world_cities = world_cities
         self._climate = climate_client
         self._immich = immich_client
@@ -252,12 +269,17 @@ class ModifierOrchestrator:
         self._recent_countries: deque[str] = deque(maxlen=_RECENT_COUNTRIES_WINDOW)
         self._recent_immich_ids: deque[str] = deque(maxlen=_RECENT_IMMICH_IDS_WINDOW)
 
-    def available_modifiers(self, *, has_current_coords: bool) -> tuple[ModifierKind, ...]:
+    @property
+    def climate_client(self) -> ClimateAnomalyClient | None:
+        """Exposes the configured `ClimateAnomalyClient` for unified per-city anomaly queries."""
+        return self._climate
+
+    def available_modifiers(self, *, has_any_coords: bool) -> tuple[ModifierKind, ...]:
         """Returns all modifiers whose backing clients and preconditions are satisfied."""
         available: list[ModifierKind] = []
         if self._world_cities is not None:
             available.append(ModifierKind.WORLD_CITY)
-        if self._climate is not None and has_current_coords:
+        if self._climate is not None and has_any_coords:
             available.append(ModifierKind.CLIMATE_ANOMALY)
         if self._search_enabled:
             available.append(ModifierKind.EARTH_NEWS)
@@ -271,26 +293,28 @@ class ModifierOrchestrator:
         *,
         available: tuple[ModifierKind, ...],
         recent_sets: list[frozenset[ModifierKind]],
+        exclude_kinds: frozenset[ModifierKind] = frozenset(),
     ) -> tuple[ModifierKind, ...]:
-        """Randomly picks 2-3 modifiers avoiding immediate repetition of the last combination."""
+        """Randomly picks 2-3 modifiers excluding same-day repeats and immediate combinations."""
         if not available:
             return ()
-        upper = min(len(available), self._max_modifiers)
-        lower = min(len(available), self._min_modifiers)
+        preferred_pool = [kind for kind in available if kind not in exclude_kinds]
+        pool = preferred_pool if len(preferred_pool) >= self._min_modifiers else list(available)
+
+        upper = min(len(pool), self._max_modifiers)
+        lower = min(len(pool), self._min_modifiers)
         target_count = lower if lower == upper else lower + secrets.randbelow(upper - lower + 1)
 
-        pool = list(available)
         last_set = recent_sets[0] if recent_sets else frozenset()
-
         best_pick: tuple[ModifierKind, ...] = ()
         for _ in range(6):
             candidate = tuple(_shuffled_copy(pool)[:target_count])
             best_pick = candidate
-            if frozenset(candidate) != last_set or len(available) <= target_count:
+            if frozenset(candidate) != last_set or len(pool) <= target_count:
                 break
         return best_pick
 
-    async def _fetch_world_city(self) -> ModifierPayload | None:
+    def _prepare_world_city(self) -> _ModifierRunOutcome | None:
         if self._world_cities is None:
             return None
         city = self._world_cities.pick_random_city(
@@ -301,101 +325,89 @@ class ModifierOrchestrator:
         self._recent_zones.append(zone)
         self._recent_countries.append(city.country_code)
 
-        try:
-            weather_res = await self._weather.get_by_coords(
-                lat=city.lat,
-                lon=city.lon,
-                label=city.name,
-            )
-            weather_line = weather_res.to_prompt_line()
-        except WeatherClientError as exc:
-            logger.warning("Modifier world_city weather failed for '{}': {}", city.name, exc)
-            weather_line = "данные погоды временно недоступны"
-
         elev_part = f", высота {city.elevation_m} м" if city.elevation_m is not None else ""
-        fact_line = (
-            f"{city.name} ({city.country_code}, зона {zone.value}, "
+        extra_meta = (
+            f"страна {city.country_code}, зона {zone.value}, "
             f"{round(city.lat, 2)}°, {round(city.lon, 2)}°, "
-            f"население {city.population}{elev_part}): {weather_line}. "
-            "Найди через `search_web` живой достоверный географический, природный или культурный "
-            "факт именно про этот населённый пункт."
+            f"население {city.population}{elev_part}"
         )
-        return ModifierPayload(
+        fact_line = (
+            f"{city.name} ({extra_meta}) — полная погода и показатели среды переданы "
+            "в общем списке городов выше. Сделай прицельный запрос через `search_web` "
+            "(название населённого пункта + страна/регион) по энциклопедическим, географическим "
+            "или официальным региональным источникам и найди живую достоверную особенность "
+            "именно этого места (отсеивая одноимённые города)."
+        )
+        payload = ModifierPayload(
             kind=ModifierKind.WORLD_CITY,
             heading="Точка мира",
             fact_line=fact_line,
             summary_label=f"город мира: {city.name} ({city.country_code})",
         )
-
-    async def _fetch_climate_anomaly(
-        self,
-        *,
-        current_snap: WeatherSnapshot | None,
-        target_date: date,
-    ) -> ModifierPayload | None:
-        if (
-            self._climate is None
-            or current_snap is None
-            or current_snap.lat is None
-            or current_snap.lon is None
-        ):
-            return None
-        anomaly = await self._climate.get_temperature_anomaly(
-            lat=current_snap.lat,
-            lon=current_snap.lon,
-            target_date=target_date,
-            current_temp_c=float(current_snap.temp_c),
+        city_target = CityTarget(
+            label=city.name,
+            lat=city.lat,
+            lon=city.lon,
+            query_city=None,
+            role="world_city",
+            extra_meta=extra_meta,
         )
-        if anomaly is None:
-            logger.warning(
-                "Modifier climate_anomaly returned None for '{}' ({}, {})",
-                current_snap.label,
-                current_snap.lat,
-                current_snap.lon,
-            )
+        return _ModifierRunOutcome(payload=payload, city_target=city_target)
+
+    def _build_climate_anomaly_marker(self) -> _ModifierRunOutcome | None:
+        if self._climate is None:
             return None
-        sign = "+" if anomaly.delta_c >= 0 else ""
-        return ModifierPayload(
+        payload = ModifierPayload(
             kind=ModifierKind.CLIMATE_ANOMALY,
             heading="Климатическая норма",
-            fact_line=anomaly.to_fact_line(current_snap.label),
-            summary_label=f"климат ({sign}{anomaly.delta_c:.1f}°C к норме)",
+            fact_line=(
+                "30-летняя климатическая норма (1991–2020) и точное отклонение рассчитаны "
+                "и переданы для каждого города в общем блоке погоды выше; опирайся на главный "
+                "город и самые яркие климатические контрасты среди остальных упомянутых городов."
+            ),
+            summary_label="климат-аномалия (для всех городов)",
         )
+        return _ModifierRunOutcome(payload=payload)
 
-    def _build_earth_news_assignment(self, *, target_date: date) -> ModifierPayload:
+    def _build_earth_news_assignment(self, *, target_date: date) -> _ModifierRunOutcome:
         month_ru = MONTHS_GENITIVE_RU[target_date.month - 1]
-        return ModifierPayload(
+        payload = ModifierPayload(
             kind=ModifierKind.EARTH_NEWS,
             heading="Наука о Земле",
             fact_line=(
                 f"Найди самостоятельно через `search_web` свежую достоверную научную новость "
                 f"(актуальную на {month_ru} {target_date.year}) из области наук о Земле, "
-                "географии, картографии, климата, океанов или космических наблюдений за планетой; "
-                "выбери самую интересную и проверь ключевые факты и цифры по сниппетам."
+                "географии, картографии, климата, океанов, геологии или спутниковых наблюдений. "
+                "Правило источников: опирайся на научные журналы, научные редакции, институты, "
+                "университеты и профильные космические/геофизические агентства; игнорируй блоги "
+                "и кликбейт без проверяемых цифр и дат."
             ),
             summary_label="наука о Земле (поиск LLM)",
         )
+        return _ModifierRunOutcome(payload=payload)
 
-    def _build_history_assignment(self, *, target_date: date) -> ModifierPayload:
+    def _build_history_assignment(self, *, target_date: date) -> _ModifierRunOutcome:
         month_ru = MONTHS_GENITIVE_RU[target_date.month - 1]
         day_label = f"{target_date.day} {month_ru}"
-        return ModifierPayload(
+        payload = ModifierPayload(
             kind=ModifierKind.THIS_DAY_IN_HISTORY,
             heading="Этот день в истории",
             fact_line=(
                 f"Найди самостоятельно через `search_web` достоверные исторические события, "
-                f"произошедшие именно {day_label}, и выбери одно светлое или любопытное событие "
-                "(наука, география, открытия, культура) с точным годом и подтверждённой сутью."
+                f"произошедшие строго {day_label}, по энциклопедическим и историческим хроникам. "
+                "Выбери одно светлое или любопытное событие (наука, география, открытия, культура) "
+                "с точно подтверждённым годом и фактами из сниппетов."
             ),
             summary_label=f"день в истории: {day_label} (поиск LLM)",
         )
+        return _ModifierRunOutcome(payload=payload)
 
     async def _fetch_immich_memory(
         self,
         *,
         target_date: date,
         recent_asset_ids: frozenset[str],
-    ) -> tuple[ModifierPayload, DigestPhoto] | None:
+    ) -> _ModifierRunOutcome | None:
         if self._immich is None or not self._immich_album_id:
             return None
         try:
@@ -480,23 +492,29 @@ class ModifierOrchestrator:
             filename=f"memory_{chosen.asset_id[:8]}.jpg",
             caption=caption,
         )
-        return payload, photo
+        city_target: CityTarget | None = None
+        if chosen.lat is not None and chosen.lon is not None and place_label:
+            city_target = CityTarget(
+                label=place_label,
+                lat=chosen.lat,
+                lon=chosen.lon,
+                query_city=None,
+                role="immich_memory",
+                extra_meta="место съёмки фотовоспоминания",
+            )
+        return _ModifierRunOutcome(payload=payload, photo=photo, city_target=city_target)
 
     async def _run_modifier(
         self,
         kind: ModifierKind,
         *,
-        current_snap: WeatherSnapshot | None,
         target_date: date,
         recent_immich_ids: frozenset[str],
-    ) -> ModifierPayload | tuple[ModifierPayload, DigestPhoto] | None:
+    ) -> _ModifierRunOutcome | None:
         if kind is ModifierKind.WORLD_CITY:
-            return await self._fetch_world_city()
+            return self._prepare_world_city()
         if kind is ModifierKind.CLIMATE_ANOMALY:
-            return await self._fetch_climate_anomaly(
-                current_snap=current_snap,
-                target_date=target_date,
-            )
+            return self._build_climate_anomaly_marker()
         if kind is ModifierKind.EARTH_NEWS:
             return self._build_earth_news_assignment(target_date=target_date)
         if kind is ModifierKind.THIS_DAY_IN_HISTORY:
@@ -509,20 +527,20 @@ class ModifierOrchestrator:
     async def prefetch_bundle(
         self,
         *,
-        current_snap: WeatherSnapshot | None,
+        has_any_coords: bool,
         target_date: date,
         recent_weather_json: list[str],
+        exclude_kinds: frozenset[ModifierKind] = frozenset(),
     ) -> ModifierBundle:
         """Selects 2-3 modifiers, prepares them concurrently, and backfills any failed slots."""
-        has_coords = (
-            current_snap is not None
-            and current_snap.lat is not None
-            and current_snap.lon is not None
-        )
-        available = self.available_modifiers(has_current_coords=has_coords)
+        available = self.available_modifiers(has_any_coords=has_any_coords)
         recent_sets = extract_recent_modifier_sets(recent_weather_json)
         recent_immich_ids = extract_recent_immich_ids(recent_weather_json)
-        selected = self.select_modifiers(available=available, recent_sets=recent_sets)
+        selected = self.select_modifiers(
+            available=available,
+            recent_sets=recent_sets,
+            exclude_kinds=exclude_kinds,
+        )
         if not selected:
             return ModifierBundle(selected_kinds=(), payloads=())
 
@@ -530,7 +548,6 @@ class ModifierOrchestrator:
         tasks = [
             self._run_modifier(
                 kind,
-                current_snap=current_snap,
                 target_date=target_date,
                 recent_immich_ids=recent_immich_ids,
             )
@@ -539,44 +556,54 @@ class ModifierOrchestrator:
         raw_results = await asyncio.gather(*tasks, return_exceptions=True)
 
         payloads: list[ModifierPayload] = []
+        extra_cities: list[CityTarget] = []
         photo: DigestPhoto | None = None
         for kind, result in zip(selected, raw_results, strict=True):
-            if isinstance(result, ModifierPayload):
-                payloads.append(result)
-            elif isinstance(result, tuple):
-                mod_payload, mod_photo = result
-                payloads.append(mod_payload)
-                photo = mod_photo
+            if isinstance(result, _ModifierRunOutcome):
+                payloads.append(result.payload)
+                if result.photo is not None:
+                    photo = result.photo
+                if result.city_target is not None:
+                    extra_cities.append(result.city_target)
             elif isinstance(result, BaseException):
                 logger.warning("Modifier '{}' pre-fetch failed: {}", kind.value, result)
             else:
                 logger.warning("Modifier '{}' returned empty payload", kind.value)
 
-        # Backfill any failed slots from unused available modifiers so target_count (2-3) holds.
         if len(payloads) < target_count:
-            remaining = _shuffled_copy([kind for kind in available if kind not in selected])
-            for candidate in remaining:
+            remaining_pool = [
+                kind for kind in available if kind not in selected and kind not in exclude_kinds
+            ]
+            if not remaining_pool:
+                remaining_pool = [kind for kind in available if kind not in selected]
+            for candidate in _shuffled_copy(remaining_pool):
                 if len(payloads) >= target_count:
                     break
                 backup_res = await self._run_modifier(
                     candidate,
-                    current_snap=current_snap,
                     target_date=target_date,
                     recent_immich_ids=recent_immich_ids,
                 )
-                if isinstance(backup_res, ModifierPayload):
+                if isinstance(backup_res, _ModifierRunOutcome):
                     logger.info("Backfilled failed modifier slot with '{}'", candidate.value)
-                    payloads.append(backup_res)
-                elif isinstance(backup_res, tuple):
-                    mod_payload, mod_photo = backup_res
-                    logger.info("Backfilled failed modifier slot with '{}'", candidate.value)
-                    payloads.append(mod_payload)
-                    photo = mod_photo
+                    payloads.append(backup_res.payload)
+                    if backup_res.photo is not None:
+                        photo = backup_res.photo
+                    if backup_res.city_target is not None:
+                        extra_cities.append(backup_res.city_target)
 
+        include_climate = any(p.kind is ModifierKind.CLIMATE_ANOMALY for p in payloads)
         logger.info(
-            "ModifierOrchestrator selected={} fetched={} photo={}",
+            "ModifierOrchestrator selected={} fetched={} extra_cities={} photo={}",
             [k.value for k in selected],
             [p.kind.value for p in payloads],
+            [c.label for c in extra_cities],
             photo.asset_id if photo is not None else None,
         )
-        return ModifierBundle(selected_kinds=selected, payloads=tuple(payloads), photo=photo)
+        return ModifierBundle(
+            selected_kinds=selected,
+            payloads=tuple(payloads),
+            photo=photo,
+            extra_cities=tuple(extra_cities),
+            include_climate_anomaly=include_climate,
+        )

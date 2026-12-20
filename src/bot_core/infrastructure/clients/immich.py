@@ -203,7 +203,8 @@ def transcode_to_jpeg(raw_bytes: bytes) -> bytes:
         raise ImmichClientError(msg)
     try:
         with Image.open(io.BytesIO(raw_bytes)) as opened:
-            oriented = ImageOps.exif_transpose(opened)
+            transposed = ImageOps.exif_transpose(opened)
+            oriented = transposed if transposed is not None else opened
             oriented.thumbnail((_MAX_JPEG_EDGE_PX, _MAX_JPEG_EDGE_PX), Image.Resampling.LANCZOS)
             rgb = oriented.convert("RGB")
             output = io.BytesIO()

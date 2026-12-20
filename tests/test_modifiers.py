@@ -131,25 +131,6 @@ async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat
             "AQ": (WorldCity(9000001, "Vostok Station", "AQ", -78.46, 106.84, 15, 3488),),
         }
     )
-    mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(
-        return_value=WeatherSnapshot(
-            label="Vostok Station",
-            city_name="Vostok Station",
-            temp_c=-38,
-            feels_like_c=-46,
-            description="ясно",
-            wind_speed_ms=5,
-            wind_advice_key="breezy",
-            humidity_pct=60,
-            pressure_hpa=625,
-            sunrise_utc=None,
-            sunset_utc=None,
-            daylight_hm="24 ч 00 мин",
-            lat=-78.46,
-            lon=106.84,
-        )
-    )
     mock_climate = MagicMock(spec=ClimateAnomalyClient)
     mock_climate.get_temperature_anomaly = AsyncMock(
         return_value=ClimateAnomalySnapshot(
@@ -161,34 +142,16 @@ async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat
         )
     )
     orchestrator = ModifierOrchestrator(
-        weather_client=mock_weather,
         world_cities=catalog,
         climate_client=mock_climate,
         search_enabled=True,
     )
-    current_snap = WeatherSnapshot(
-        label="Воробьёвы горы",
-        city_name="Москва",
-        temp_c=1,
-        feels_like_c=-2,
-        description="небольшой снег",
-        wind_speed_ms=3,
-        wind_advice_key="calm",
-        humidity_pct=82,
-        pressure_hpa=1012,
-        sunrise_utc=None,
-        sunset_utc=None,
-        daylight_hm="7 ч 01 мин",
-        lat=55.7029,
-        lon=37.5308,
-    )
-
     prev_blob = json.dumps({"snapshots": [], "modifiers": ["world_city", "climate_anomaly"]})
     parsed_history = extract_recent_modifier_sets([prev_blob])
     assert parsed_history == [frozenset({ModifierKind.WORLD_CITY, ModifierKind.CLIMATE_ANOMALY})]
 
     bundle = await orchestrator.prefetch_bundle(
-        current_snap=current_snap,
+        has_any_coords=True,
         target_date=date(2026, 12, 18),
         recent_weather_json=[prev_blob],
     )
@@ -432,7 +395,6 @@ async def test_climate_client_fetch_day_weather_and_skips_future() -> None:
 @pytest.mark.asyncio
 async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() -> None:
     """Selects unseen Immich photo, enriches via Nominatim + Open-Meteo, and attaches DigestPhoto."""
-    mock_weather = MagicMock(spec=OpenWeatherClient)
     mock_immich = MagicMock(spec=ImmichClient)
     mock_immich.list_album_images = AsyncMock(
         return_value=(
@@ -479,7 +441,6 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
     assert extract_recent_immich_ids(recent_blobs) == frozenset({"asset-old"})
 
     orchestrator = ModifierOrchestrator(
-        weather_client=mock_weather,
         climate_client=mock_climate,
         immich_client=mock_immich,
         immich_album_id="alb-1",
@@ -489,7 +450,7 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
         max_modifiers=1,
     )
     bundle = await orchestrator.prefetch_bundle(
-        current_snap=None,
+        has_any_coords=False,
         target_date=date(2026, 12, 18),
         recent_weather_json=recent_blobs,
     )
@@ -538,14 +499,13 @@ async def test_world_city_modifier_passes_low_elevation_without_threshold() -> N
         )
     )
     orchestrator = ModifierOrchestrator(
-        weather_client=weather_client,
         world_cities=catalog,
         search_enabled=False,
         min_modifiers=1,
         max_modifiers=1,
     )
     bundle = await orchestrator.prefetch_bundle(
-        current_snap=None,
+        has_any_coords=False,
         target_date=date(2026, 12, 19),
         recent_weather_json=[],
     )
@@ -585,35 +545,19 @@ async def test_modifier_orchestrator_backfills_failed_modifier_to_preserve_targe
             lon=49.66,
         )
     )
-    failing_climate = MagicMock(spec=ClimateAnomalyClient)
-    failing_climate.get_temperature_anomaly = AsyncMock(return_value=None)
+    failing_immich = MagicMock(spec=ImmichClient)
+    failing_immich.list_album_images = AsyncMock(return_value=[])
 
     orchestrator = ModifierOrchestrator(
-        weather_client=weather_client,
         world_cities=catalog,
-        climate_client=failing_climate,
+        immich_client=failing_immich,
+        immich_album_id="alb-empty",
         search_enabled=True,
         min_modifiers=3,
         max_modifiers=3,
     )
-    current_snap = WeatherSnapshot(
-        label="Москва",
-        city_name="Москва",
-        temp_c=1,
-        feels_like_c=-1,
-        description="пасмурно",
-        wind_speed_ms=2,
-        wind_advice_key="calm",
-        humidity_pct=70,
-        pressure_hpa=1012,
-        sunrise_utc=None,
-        sunset_utc=None,
-        daylight_hm="7 ч 00 мин",
-        lat=55.75,
-        lon=37.61,
-    )
     bundle = await orchestrator.prefetch_bundle(
-        current_snap=current_snap,
+        has_any_coords=True,
         target_date=date(2026, 12, 19),
         recent_weather_json=[],
     )

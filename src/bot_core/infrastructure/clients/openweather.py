@@ -22,9 +22,11 @@ Extension Point:
 from __future__ import annotations
 
 import asyncio
+import statistics
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import Final
@@ -34,8 +36,12 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, SecretStr
 
 from bot_core.domain.exceptions import BotCoreError
+from bot_core.domain.formatting import format_temp_c
 
 _OWM_CURRENT_URL: Final[str] = "https://api.openweathermap.org/data/2.5/weather"
+_OWM_FORECAST_URL: Final[str] = "https://api.openweathermap.org/data/2.5/forecast"
+_DAYTIME_START_HOUR: Final[int] = 9
+_DAYTIME_END_HOUR: Final[int] = 18
 _OWM_AIR_POLLUTION_URL: Final[str] = "https://api.openweathermap.org/data/2.5/air_pollution"
 _OWM_GEO_DIRECT_URL: Final[str] = "https://api.openweathermap.org/geo/1.0/direct"
 _GEO_DEDUP_DEG: Final[float] = 0.25
@@ -211,10 +217,143 @@ class WeatherSnapshot(BaseModel):
         """Formats a concise single-line Russian summary for LLM morning digest prompts."""
         daylight_part = f", световой день {self.daylight_hm}" if self.daylight_hm else ""
         return (
-            f"{self.label}: {self.temp_c:+d}°C (ощущается как {self.feels_like_c:+d}°C), "
+            f"{self.label}: {format_temp_c(self.temp_c)} "
+            f"(ощущается как {format_temp_c(self.feels_like_c)}), "
             f"{self.description}, ветер {self.wind_speed_ms} м/с, "
             f"влажность {self.humidity_pct}%{daylight_part}"
         )
+
+
+class _OwmForecastCity(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    name: str
+    coord: _OwmCoord = _OwmCoord()
+    timezone: int = 0
+    sunrise: int = 0
+    sunset: int = 0
+
+
+class _OwmForecastItem(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    dt: int
+    main: _OwmMain
+    wind: _OwmWind
+    weather: tuple[_OwmWeatherItem, ...]
+    pop: float = 0.0
+
+
+class _OwmForecastPayload(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    city: _OwmForecastCity
+    list: tuple[_OwmForecastItem, ...]
+
+
+class TomorrowForecast(BaseModel):
+    """Normalized next-day weather forecast aggregated from OpenWeather 3-hour slots."""
+
+    model_config = ConfigDict(frozen=True)
+
+    label: str
+    city_name: str
+    target_date: date
+    temp_min_c: int
+    temp_max_c: int
+    temp_mean_c: float
+    feels_like_min_c: int
+    feels_like_max_c: int
+    wind_max_ms: int
+    humidity_avg_pct: int
+    pop_pct: int
+    description: str
+    daylight_hm: str
+    lat: float | None = None
+    lon: float | None = None
+
+    def to_prompt_line(self) -> str:
+        """Formats a concise single-line Russian forecast summary for evening digests."""
+        temp_range = (
+            format_temp_c(self.temp_min_c)
+            if self.temp_min_c == self.temp_max_c
+            else f"от {format_temp_c(self.temp_min_c)} до {format_temp_c(self.temp_max_c)}"
+        )
+        feels_range = (
+            format_temp_c(self.feels_like_min_c)
+            if self.feels_like_min_c == self.feels_like_max_c
+            else f"от {format_temp_c(self.feels_like_min_c)} до {format_temp_c(self.feels_like_max_c)}"
+        )
+        pop_part = f", вероятность осадков {self.pop_pct}%" if self.pop_pct > 0 else ""
+        daylight_part = f", световой день {self.daylight_hm}" if self.daylight_hm else ""
+        return (
+            f"{self.label} (прогноз на завтра): {temp_range} "
+            f"(ощущается {feels_range}), {self.description}{pop_part}, "
+            f"ветер до {self.wind_max_ms} м/с, влажность {self.humidity_avg_pct}%{daylight_part}"
+        )
+
+
+def _aggregate_forecast_day(
+    *,
+    payload: _OwmForecastPayload,
+    target_date: date,
+    label_override: str | None,
+    fallback_coords: tuple[float, float] | None,
+) -> TomorrowForecast:
+    """Aggregates 3-hour OpenWeather forecast entries for `target_date` in city local time."""
+    offset = timedelta(seconds=payload.city.timezone)
+    day_items: list[tuple[datetime, _OwmForecastItem]] = []
+    for item in payload.list:
+        local_dt = datetime.fromtimestamp(item.dt, tz=UTC) + offset
+        if local_dt.date() == target_date:
+            day_items.append((local_dt, item))
+    if not day_items:
+        msg = f"OpenWeatherMap forecast contains no slots for {target_date.isoformat()}"
+        raise WeatherClientError(msg)
+
+    temps = [entry.main.temp for _, entry in day_items]
+    feels = [entry.main.feels_like for _, entry in day_items]
+    winds = [entry.wind.speed for _, entry in day_items]
+    humidities = [entry.main.humidity for _, entry in day_items]
+    pops = [entry.pop for _, entry in day_items]
+
+    daytime_descs = [
+        entry.weather[0].description
+        for local_dt, entry in day_items
+        if entry.weather and _DAYTIME_START_HOUR <= local_dt.hour <= _DAYTIME_END_HOUR
+    ]
+    all_descs = [entry.weather[0].description for _, entry in day_items if entry.weather]
+    chosen_descs = daytime_descs if daytime_descs else all_descs
+    description = Counter(chosen_descs).most_common(1)[0][0] if chosen_descs else ""
+
+    _, _, daylight_hm = _format_daylight(payload.city.sunrise, payload.city.sunset)
+    lat = (
+        payload.city.coord.lat
+        if payload.city.coord.lat is not None
+        else (fallback_coords[0] if fallback_coords else None)
+    )
+    lon = (
+        payload.city.coord.lon
+        if payload.city.coord.lon is not None
+        else (fallback_coords[1] if fallback_coords else None)
+    )
+    return TomorrowForecast(
+        label=label_override if label_override else payload.city.name,
+        city_name=payload.city.name,
+        target_date=target_date,
+        temp_min_c=round(min(temps)),
+        temp_max_c=round(max(temps)),
+        temp_mean_c=round(statistics.fmean(temps), 1),
+        feels_like_min_c=round(min(feels)),
+        feels_like_max_c=round(max(feels)),
+        wind_max_ms=round(max(winds)),
+        humidity_avg_pct=round(statistics.fmean(humidities)),
+        pop_pct=round(max(pops) * 100),
+        description=description,
+        daylight_hm=daylight_hm,
+        lat=lat,
+        lon=lon,
+    )
 
 
 def classify_wind_advice_key(wind_speed_ms: int) -> str:
@@ -290,6 +429,56 @@ class OpenWeatherClient:
             "appid": self._api_key.get_secret_value(),
         }
         return await self._fetch(params=params, label_override=label, fallback_coords=None)
+
+    async def get_tomorrow_forecast_by_coords(
+        self,
+        *,
+        lat: float,
+        lon: float,
+        target_date: date,
+        label: str,
+        lang: str = "ru",
+    ) -> TomorrowForecast:
+        """Fetches aggregated next-day forecast for exact WGS84 coordinates."""
+        params: dict[str, str | float] = {
+            "lat": lat,
+            "lon": lon,
+            "units": "metric",
+            "lang": lang,
+            "appid": self._api_key.get_secret_value(),
+        }
+        return await self._fetch_forecast(
+            params=params,
+            target_date=target_date,
+            label_override=label,
+            fallback_coords=(lat, lon),
+        )
+
+    async def get_tomorrow_forecast_by_city(
+        self,
+        city_query: str,
+        *,
+        target_date: date,
+        label: str | None = None,
+        lang: str = "ru",
+    ) -> TomorrowForecast:
+        """Fetches aggregated next-day forecast for a named city."""
+        cleaned = city_query.strip()
+        if not cleaned:
+            msg = "City query must not be empty"
+            raise WeatherNotFoundError(msg)
+        params: dict[str, str | float] = {
+            "q": cleaned,
+            "units": "metric",
+            "lang": lang,
+            "appid": self._api_key.get_secret_value(),
+        }
+        return await self._fetch_forecast(
+            params=params,
+            target_date=target_date,
+            label_override=label,
+            fallback_coords=None,
+        )
 
     async def geocode_city(
         self,
@@ -435,4 +624,33 @@ class OpenWeatherClient:
             daylight_hm=daylight_hm,
             lat=lat,
             lon=lon,
+        )
+
+    async def _fetch_forecast(
+        self,
+        *,
+        params: dict[str, str | float],
+        target_date: date,
+        label_override: str | None,
+        fallback_coords: tuple[float, float] | None,
+    ) -> TomorrowForecast:
+        try:
+            response = await self._get_with_retry(_OWM_FORECAST_URL, params=params)
+        except httpx.HTTPError as exc:
+            msg = f"OpenWeatherMap forecast request failed ({type(exc).__name__}): {exc}"
+            raise WeatherClientError(msg) from exc
+
+        if response.status_code == HTTPStatus.NOT_FOUND:
+            msg = f"City not found in OpenWeatherMap forecast: {params.get('q', '')}"
+            raise WeatherNotFoundError(msg)
+        if response.status_code != HTTPStatus.OK:
+            msg = f"OpenWeatherMap forecast returned HTTP {response.status_code}"
+            raise WeatherClientError(msg)
+
+        parsed = _OwmForecastPayload.model_validate(response.json())
+        return _aggregate_forecast_day(
+            payload=parsed,
+            target_date=target_date,
+            label_override=label_override,
+            fallback_coords=fallback_coords,
         )

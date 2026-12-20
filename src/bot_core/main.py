@@ -33,14 +33,11 @@ import asyncio
 import signal
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import httpx
 from aiogram import Bot, Dispatcher
-from aiogram.client.default import DefaultBotProperties
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.client.telegram import TelegramAPIServer
-from aiogram.enums import ParseMode
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from loguru import logger
@@ -51,8 +48,10 @@ from bot_core.application.broadcast import BroadcastService
 from bot_core.application.digest_service import DigestService
 from bot_core.application.modifier_orchestrator import ModifierOrchestrator
 from bot_core.application.note_service import NoteService
+from bot_core.bootstrap import build_bot, resolve_locales_dir, resolve_prompts_dir
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
+from bot_core.domain.sunshine import DigestType
 from bot_core.infrastructure.clients.geo import (
     GeoTelemetryClient,
     WorldCityCatalog,
@@ -110,20 +109,6 @@ def _install_signal_handlers(stop_event: asyncio.Event) -> None:
             logger.debug("Signal handler registration unsupported for {}", sig)
 
 
-def _build_bot(settings: Settings) -> Bot:
-    """Creates the aiogram Bot, routing via Local Bot API when configured."""
-    token = settings.secrets.bot_token.get_secret_value()
-    defaults = DefaultBotProperties(parse_mode=ParseMode.HTML)
-    local_url = settings.telegram.local_api_url
-    if local_url:
-        logger.info("Using Local Telegram Bot API server at {}", local_url)
-        session = AiohttpSession(
-            api=TelegramAPIServer.from_base(local_url, is_local=True),
-        )
-        return Bot(token=token, session=session, default=defaults)
-    return Bot(token=token, default=defaults)
-
-
 async def _run_webhook(
     *,
     bot: Bot,
@@ -167,29 +152,13 @@ async def _run_webhook(
         logger.info("Webhook server stopped (webhook kept active for zero-downtime deploy)")
 
 
-def _resolve_locales_dir() -> Path:
-    """Resolves the locales directory cleanly regardless of current working directory."""
-    cwd_locales = Path("locales")
-    if cwd_locales.is_dir():
-        return cwd_locales
-    return Path(__file__).resolve().parents[2] / "locales"
-
-
-def _resolve_prompts_dir() -> Path:
-    """Resolves the prompts directory cleanly regardless of current working directory."""
-    cwd_prompts = Path("prompts")
-    if cwd_prompts.is_dir():
-        return cwd_prompts
-    return Path(__file__).resolve().parents[2] / "prompts"
-
-
 def _load_optional_nickname_space(space_path_str: str) -> NicknameSpace | None:
     """Loads the precomputed `.npz` nickname space if present, warning gracefully if missing."""
     space_path = Path(space_path_str)
     if not space_path.is_file():
         logger.warning(
             "Nickname space file not found at '{}' — weather/notes work normally, "
-            "digests will use weather-only fallback until the file is placed there.",
+            "digests will fail fast until the file is placed there.",
             space_path,
         )
         return None
@@ -247,7 +216,7 @@ def _build_sunshine_bundle(
         timeout_sec=float(settings.llm.timeout_sec),
         knowledge_collection_id=settings.llm.knowledge_collection_id,
     )
-    prompt_loader = PromptLoader(_resolve_prompts_dir())
+    prompt_loader = PromptLoader(resolve_prompts_dir())
     geo_client = GeoTelemetryClient(http_client=http_client)
     nickname_space = _load_optional_nickname_space(settings.digest.space_path)
     world_cities = _load_optional_world_cities(settings.digest.world_cities_path)
@@ -270,7 +239,6 @@ def _build_sunshine_bundle(
     )
     climate_client = ClimateAnomalyClient(http_client=http_client)
     modifier_orchestrator = ModifierOrchestrator(
-        weather_client=openweather_client,
         world_cities=world_cities,
         climate_client=climate_client,
         immich_client=immich_client,
@@ -354,7 +322,7 @@ async def run_bot(settings: Settings) -> None:
     logger.info("Starting {} v{}", settings.app.name, __version__)
 
     lexicon = load_lexicon(
-        _resolve_locales_dir(),
+        resolve_locales_dir(),
         languages=settings.telegram.supported_languages,
         default_language=settings.telegram.default_language,
     )
@@ -380,7 +348,7 @@ async def run_bot(settings: Settings) -> None:
     await db_manager.verify_connectivity()
     await redis_manager.verify_connectivity()
 
-    bot = _build_bot(settings)
+    bot = build_bot(settings)
     screen_manager = ScreenManager(
         bot=bot,
         redis_client=redis_manager.client,
@@ -425,16 +393,24 @@ async def run_bot(settings: Settings) -> None:
     if settings.scheduler.enabled and not settings.scheduler.standalone_mode:
         scheduler_manager = SchedulerManager(settings.tz)
         scheduler_manager.add_cron_job(
-            sunshine.digest_service.run_scheduled_morning_digest,
+            partial(sunshine.digest_service.run_scheduled_digest, DigestType.MORNING),
             job_id="morning_digest",
             hour=str(settings.digest.morning_hour),
             minute=str(settings.digest.morning_minute),
         )
+        scheduler_manager.add_cron_job(
+            partial(sunshine.digest_service.run_scheduled_digest, DigestType.EVENING),
+            job_id="evening_digest",
+            hour=str(settings.digest.evening_hour),
+            minute=str(settings.digest.evening_minute),
+        )
         scheduler_manager.start()
         logger.info(
-            "Scheduled morning_digest cron at {:02d}:{:02d} ({})",
+            "Scheduled digest crons: morning {:02d}:{:02d}, evening {:02d}:{:02d} ({})",
             settings.digest.morning_hour,
             settings.digest.morning_minute,
+            settings.digest.evening_hour,
+            settings.digest.evening_minute,
             settings.app.timezone,
         )
 

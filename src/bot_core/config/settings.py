@@ -143,10 +143,12 @@ class LlmSettings(_StrictModel):
 
 
 class DigestSettings(_StrictModel):
-    """Scheduled morning digest and blind nickname shortlist parameters."""
+    """Scheduled morning/evening digest and blind nickname shortlist parameters."""
 
     morning_hour: int = Field(ge=0, le=23)
     morning_minute: int = Field(ge=0, le=59)
+    evening_hour: int = Field(default=20, ge=0, le=23)
+    evening_minute: int = Field(default=30, ge=0, le=59)
     space_path: str = Field(min_length=1)
     world_cities_path: str = Field(default="data/world_cities.tsv.gz", min_length=1)
     taste_count: int = Field(ge=1, le=50)
