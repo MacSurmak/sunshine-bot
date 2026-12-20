@@ -35,13 +35,16 @@ import pytest
 from PIL import Image
 from pydantic import SecretStr
 
+from bot_core.application.city_telemetry import UnifiedCityTelemetry, UnifiedWeatherContext
 from bot_core.application.modifier_orchestrator import (
+    CityTarget,
     ModifierKind,
     ModifierOrchestrator,
     cluster_day_stay_points,
     extract_recent_immich_ids,
     extract_recent_modifier_sets,
 )
+from bot_core.domain.sunshine import DigestType
 from bot_core.infrastructure.clients.geo import (
     ClimateZone,
     WorldCity,
@@ -110,7 +113,7 @@ async def test_climate_anomaly_client_computes_normal_and_caches_per_instance() 
         assert snap is not None
         assert snap.normal_temp_c == pytest.approx(-5.0)
         assert snap.delta_c == pytest.approx(6.0)
-        assert "теплее" in snap.to_fact_line("Воробьёвы горы")
+        assert snap.period_label == "1991–2020"
         assert len(call_counter) == 1
 
         # Different calendar day at the same coordinates MUST hit the full-year cache (0 extra HTTP calls)
@@ -740,3 +743,47 @@ async def test_climate_anomaly_client_retries_once_on_read_timeout() -> None:
         assert snap.normal_temp_c == pytest.approx(-6.0)
         assert snap.delta_c == pytest.approx(6.0)
         assert len(attempts) == 2
+
+
+def test_unified_weather_context_separates_current_saved_and_modifier_roles() -> None:
+    """Separates current location, watched cities, and modifier places into distinct prompt sections."""
+    current = UnifiedCityTelemetry(
+        target=CityTarget("МГУ", 55.7, 37.5, None, role="current"),
+        weather_line="МГУ: завтра +1°C",
+        lat=55.7,
+        lon=37.5,
+        aqi_label=None,
+        daylight_delta_min=2,
+        climate_anomaly=None,
+    )
+    kirov = UnifiedCityTelemetry(
+        target=CityTarget("Киров", 58.6, 49.6, None, role="saved"),
+        weather_line="Киров: завтра -21°C",
+        lat=58.6,
+        lon=49.6,
+        aqi_label=None,
+        daylight_delta_min=None,
+        climate_anomaly=None,
+    )
+    suzdal = UnifiedCityTelemetry(
+        target=CityTarget("Суздаль", 56.4, 40.4, None, role="immich_memory"),
+        weather_line="Суздаль: завтра 0°C",
+        lat=56.4,
+        lon=40.4,
+        aqi_label=None,
+        daylight_delta_min=None,
+        climate_anomaly=None,
+    )
+    ctx = UnifiedWeatherContext(
+        current_city=current,
+        other_cities=(kirov, suzdal),
+        kp_index=None,
+        digest_type=DigestType.EVENING,
+        target_date=date(2026, 12, 21),
+    )
+    rendered = "\n".join(ctx.format_prompt_lines())
+    assert "она физически здесь" in rendered
+    assert "адресата сейчас там НЕТ" in rendered
+    assert "Погода в местах из модификаторов" in rendered
+    assert "[для блока «Фотовоспоминание»" in rendered
+    assert "+2 мин к предыдущему дню" in rendered

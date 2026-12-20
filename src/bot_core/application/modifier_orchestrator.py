@@ -33,9 +33,9 @@ from __future__ import annotations
 import asyncio
 import html
 import json
-import math
 import secrets
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
@@ -43,6 +43,12 @@ from typing import Final
 
 from loguru import logger
 
+from bot_core.domain.formatting import (
+    MONTHS_GENITIVE_RU,
+    JsonValue,
+    format_russian_date,
+    haversine_meters,
+)
 from bot_core.infrastructure.clients.geo import (
     ClimateZone,
     WorldCityCatalog,
@@ -60,34 +66,9 @@ _MAX_MODIFIERS_PER_DIGEST: Final[int] = 3
 _RECENT_ZONES_WINDOW: Final[int] = 2
 _RECENT_COUNTRIES_WINDOW: Final[int] = 5
 _RECENT_IMMICH_IDS_WINDOW: Final[int] = 30
-_EARTH_RADIUS_M: Final[float] = 6_371_000.0
 _STAY_POINT_RADIUS_M: Final[float] = 500.0
 _MAX_ROUTE_STOPS: Final[int] = 4
 _DEFAULT_GEOCODE_DELAY_SEC: Final[float] = 0.8
-
-WEEKDAYS_RU: Final[tuple[str, ...]] = (
-    "понедельник",
-    "вторник",
-    "среда",
-    "четверг",
-    "пятница",
-    "суббота",
-    "воскресенье",
-)
-MONTHS_GENITIVE_RU: Final[tuple[str, ...]] = (
-    "января",
-    "февраля",
-    "марта",
-    "апреля",
-    "мая",
-    "июня",
-    "июля",
-    "августа",
-    "сентября",
-    "октября",
-    "ноября",
-    "декабря",
-)
 
 
 class ModifierKind(StrEnum):
@@ -202,16 +183,21 @@ class ModifierBundle:
         return lines
 
 
-def extract_recent_modifier_sets(weather_json_blobs: list[str]) -> list[frozenset[ModifierKind]]:
-    """Extracts previously used modifier sets from `DailyDigest.weather_json` blobs."""
-    history: list[frozenset[ModifierKind]] = []
+def _iter_weather_json_dicts(weather_json_blobs: list[str]) -> Iterator[dict[str, JsonValue]]:
+    """Yields valid JSON dict payloads from stored `DailyDigest.weather_json` blobs."""
     for raw in weather_json_blobs:
         try:
             parsed = json.loads(raw)
         except ValueError:
             continue
-        if not isinstance(parsed, dict):
-            continue
+        if isinstance(parsed, dict):
+            yield parsed
+
+
+def extract_recent_modifier_sets(weather_json_blobs: list[str]) -> list[frozenset[ModifierKind]]:
+    """Extracts previously used modifier sets from `DailyDigest.weather_json` blobs."""
+    history: list[frozenset[ModifierKind]] = []
+    for parsed in _iter_weather_json_dicts(weather_json_blobs):
         raw_mods = parsed.get("modifiers")
         if not isinstance(raw_mods, list):
             continue
@@ -230,13 +216,7 @@ def extract_recent_modifier_sets(weather_json_blobs: list[str]) -> list[frozense
 def extract_recent_immich_ids(weather_json_blobs: list[str]) -> frozenset[str]:
     """Extracts recently shown Immich asset IDs from `DailyDigest.weather_json` blobs."""
     asset_ids: set[str] = set()
-    for raw in weather_json_blobs:
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(parsed, dict):
-            continue
+    for parsed in _iter_weather_json_dicts(weather_json_blobs):
         raw_id = parsed.get("immich_asset_id")
         if isinstance(raw_id, str) and raw_id.strip():
             asset_ids.add(raw_id.strip())
@@ -256,13 +236,6 @@ def _format_place_from_levels(
     return ", ".join(exif_parts)
 
 
-def format_russian_date(value: date) -> str:
-    """Formats a calendar date as `14 июля 2024 (воскресенье)`."""
-    weekday = WEEKDAYS_RU[value.weekday()]
-    month_name = MONTHS_GENITIVE_RU[value.month - 1]
-    return f"{value.day} {month_name} {value.year} ({weekday})"
-
-
 def _shuffled_copy(items: list[ModifierKind]) -> list[ModifierKind]:
     """Returns a cryptographically shuffled copy of `items` using Fisher-Yates."""
     shuffled = list(items)
@@ -270,16 +243,6 @@ def _shuffled_copy(items: list[ModifierKind]) -> list[ModifierKind]:
         swap_idx = secrets.randbelow(idx + 1)
         shuffled[idx], shuffled[swap_idx] = shuffled[swap_idx], shuffled[idx]
     return shuffled
-
-
-def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Computes great-circle distance in meters between two WGS84 points."""
-    d_lat = math.radians(lat2 - lat1)
-    d_lon = math.radians(lon2 - lon1)
-    sin_lat = math.sin(d_lat / 2.0)
-    sin_lon = math.sin(d_lon / 2.0)
-    a = sin_lat * sin_lat + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * sin_lon * sin_lon
-    return 2.0 * _EARTH_RADIUS_M * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
 
 def _wall_clock_key(item: ImmichAsset) -> tuple[bool, datetime, str]:
@@ -649,6 +612,10 @@ class ModifierOrchestrator:
             logger.warning("Modifier immich_memory photo failed for asset '{}': {}", chosen.asset_id, preview_res)
             return None
 
+        if isinstance(geo_res, BaseException):
+            logger.warning("Immich reverse geocoding failed for asset '{}': {}", chosen.asset_id, geo_res)
+        if isinstance(hist_res, BaseException):
+            logger.warning("Immich historical weather failed for asset '{}': {}", chosen.asset_id, hist_res)
         levels: list[PlaceLevel] = geo_res if isinstance(geo_res, list) else []
         fallback_city = chosen.exif_city if chosen.exif_city else (anchor_stop.exif_city if anchor_stop else "")
         fallback_country = (

@@ -35,9 +35,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict, SecretStr
 
 from bot_core.domain.exceptions import BotCoreError
+from bot_core.domain.formatting import JsonValue
 
-type JsonPrimitive = str | int | float | bool | None
-type JsonValue = JsonPrimitive | list[JsonValue] | dict[str, JsonValue]
 type ChatMessage = dict[str, JsonValue]
 type ToolSchema = dict[str, JsonValue]
 

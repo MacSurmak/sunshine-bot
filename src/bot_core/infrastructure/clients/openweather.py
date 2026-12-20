@@ -15,7 +15,7 @@ Dependencies:
     datetime, http, types, typing, httpx, loguru, pydantic, bot_core.domain.exceptions.
 
 Extension Point:
-    Add Phase 2 historical weather methods (e.g. Open-Meteo for Immich photo dates)
+    Add future OpenWeatherMap endpoints or forecast metrics
     as sibling methods or a separate client.
 """
 
@@ -214,7 +214,7 @@ class WeatherSnapshot(BaseModel):
     lon: float | None = None
 
     def to_prompt_line(self) -> str:
-        """Formats a concise single-line Russian summary for LLM morning digest prompts."""
+        """Formats a concise single-line Russian summary for LLM digest prompts."""
         daylight_part = f", световой день {self.daylight_hm}" if self.daylight_hm else ""
         return (
             f"{self.label}: {format_temp_c(self.temp_c)} "
@@ -508,10 +508,16 @@ class OpenWeatherClient:
             return []
 
         if response.status_code != HTTPStatus.OK:
+            logger.warning(
+                "OpenWeatherMap direct geocoding returned HTTP {} for '{}'",
+                response.status_code,
+                cleaned,
+            )
             return []
         try:
             data = response.json()
-        except ValueError:
+        except ValueError as exc:
+            logger.warning("OpenWeatherMap direct geocoding JSON parse failed: {}", exc)
             return []
         if not isinstance(data, list):
             return []
@@ -536,12 +542,13 @@ class OpenWeatherClient:
             return None
 
         if response.status_code != HTTPStatus.OK:
+            logger.warning("OpenWeatherMap AQI returned HTTP {}", response.status_code)
             return None
 
         try:
             data = response.json()
         except ValueError as exc:
-            logger.debug("OpenWeatherMap AQI JSON parse skipped: {}", exc)
+            logger.warning("OpenWeatherMap AQI JSON parse failed: {}", exc)
             return None
 
         aqi_label: str | None = None

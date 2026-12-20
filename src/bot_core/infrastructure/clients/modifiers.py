@@ -14,13 +14,15 @@ Invariants:
     - Zero module-level mutable state (`NO-GLOBAL-MUTABLE-STATE`).
     - All upstream network or payload failures are logged at WARNING level so
       degraded modifiers are always visible in production logs.
+    - Both archive endpoints share `_get_archive_with_retry` (bounded semaphore + retry).
 
 Dependencies:
-    dataclasses, datetime, http, statistics, typing, httpx, loguru.
+    asyncio, dataclasses, datetime, http, statistics, typing, httpx, loguru,
+    bot_core.domain.formatting.
 
 Extension Point:
-    Add future numerical/geophysical archive clients (e.g. Cartopy/OSM data sources)
-    in dedicated modules under `bot_core/infrastructure/clients/`.
+    Add future numerical/geophysical archive clients in dedicated modules under
+    `bot_core/infrastructure/clients/`.
 """
 
 from __future__ import annotations
@@ -28,17 +30,14 @@ from __future__ import annotations
 import asyncio
 import statistics
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from http import HTTPStatus
 from typing import Final
 
 import httpx
 from loguru import logger
 
-from bot_core.domain.formatting import format_climate_comparison, format_temp_c
-
-type _JsonScalar = str | int | float | bool | None
-type _JsonValue = _JsonScalar | list[_JsonValue] | dict[str, _JsonValue]
+from bot_core.domain.formatting import JsonValue, format_temp_c
 
 _OPEN_METEO_ARCHIVE_URL: Final[str] = "https://archive-api.open-meteo.com/v1/archive"
 _CLIMATE_START_YEAR: Final[int] = 1991
@@ -65,15 +64,6 @@ class ClimateAnomalySnapshot:
     delta_c: float
     sample_days: int
     period_label: str
-
-    def to_fact_line(self, location_label: str) -> str:
-        """Formats a concise Russian factual line for the LLM context."""
-        comparison = format_climate_comparison(self.delta_c)
-        return (
-            f"Климатическая норма для «{location_label}» ({self.period_label}): "
-            f"среднесуточная норма {format_temp_c(self.normal_temp_c, decimals=1)}; "
-            f"факт/прогноз {format_temp_c(self.current_temp_c, decimals=0)} ({comparison})"
-        )
 
 
 @dataclass(frozen=True)
@@ -139,6 +129,57 @@ class ClimateAnomalyClient:
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._year_cache: dict[tuple[float, float], list[list[float]]] = {}
 
+    async def _get_archive_with_retry(
+        self,
+        *,
+        params: dict[str, str | float],
+        log_context: str,
+    ) -> httpx.Response | None:
+        """Executes a semaphore-guarded GET to Open-Meteo Archive with 1 retry on transient error."""
+        response: httpx.Response | None = None
+        async with self._semaphore:
+            for attempt in range(1, _CLIMATE_MAX_ATTEMPTS + 1):
+                try:
+                    response = await self._http.get(
+                        _OPEN_METEO_ARCHIVE_URL,
+                        params=params,
+                        timeout=self._timeout_sec,
+                    )
+                    break
+                except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                    if attempt < _CLIMATE_MAX_ATTEMPTS:
+                        logger.warning(
+                            "Open-Meteo {} timeout/connect error (attempt {}/{}): {}",
+                            log_context,
+                            attempt,
+                            _CLIMATE_MAX_ATTEMPTS,
+                            type(exc).__name__,
+                        )
+                        await asyncio.sleep(_CLIMATE_RETRY_BACKOFF_SEC)
+                        continue
+                    logger.warning(
+                        "Open-Meteo {} fetch failed: {}: {}",
+                        log_context,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return None
+                except httpx.HTTPError as exc:
+                    logger.warning(
+                        "Open-Meteo {} fetch failed: {}: {}",
+                        log_context,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return None
+
+        if response is None:
+            return None
+        if response.status_code != HTTPStatus.OK:
+            logger.warning("Open-Meteo {} returned HTTP {}", log_context, response.status_code)
+            return None
+        return response
+
     async def get_temperature_anomaly(
         self,
         *,
@@ -193,46 +234,12 @@ class ClimateAnomalyClient:
             "daily": "temperature_2m_mean",
             "timezone": "UTC",
         }
-        response: httpx.Response | None = None
-        async with self._semaphore:
-            for attempt in range(1, _CLIMATE_MAX_ATTEMPTS + 1):
-                try:
-                    response = await self._http.get(
-                        _OPEN_METEO_ARCHIVE_URL,
-                        params=params,
-                        timeout=self._timeout_sec,
-                    )
-                    break
-                except (httpx.TimeoutException, httpx.ConnectError) as exc:
-                    if attempt < _CLIMATE_MAX_ATTEMPTS:
-                        logger.warning(
-                            "Open-Meteo climate archive timeout/connect error (attempt {}/{}): {}",
-                            attempt,
-                            _CLIMATE_MAX_ATTEMPTS,
-                            type(exc).__name__,
-                        )
-                        await asyncio.sleep(_CLIMATE_RETRY_BACKOFF_SEC)
-                        continue
-                    logger.warning(
-                        "Open-Meteo climate archive fetch failed: {}: {}",
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return None
-                except httpx.HTTPError as exc:
-                    logger.warning(
-                        "Open-Meteo climate archive fetch failed: {}: {}",
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return None
-
+        response = await self._get_archive_with_retry(
+            params=params,
+            log_context="climate archive",
+        )
         if response is None:
             return None
-        if response.status_code != HTTPStatus.OK:
-            logger.warning("Open-Meteo climate archive returned HTTP {}", response.status_code)
-            return None
-
         return _index_year_buckets(response)
 
     async def fetch_day_weather(
@@ -255,28 +262,16 @@ class ClimateAnomalyClient:
             "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,precipitation_sum",
             "timezone": "auto",
         }
-        try:
-            response = await self._http.get(
-                _OPEN_METEO_ARCHIVE_URL,
-                params=params,
-                timeout=self._timeout_sec,
-            )
-        except httpx.HTTPError as exc:
-            logger.warning("Open-Meteo historical day fetch failed for {}: {}: {}", iso_day, type(exc).__name__, exc)
+        response = await self._get_archive_with_retry(
+            params=params,
+            log_context=f"historical day ({iso_day})",
+        )
+        if response is None:
             return None
-
-        if response.status_code != HTTPStatus.OK:
-            logger.warning(
-                "Open-Meteo historical day returned HTTP {} for {}",
-                response.status_code,
-                iso_day,
-            )
-            return None
-
         return _extract_historical_day(response, target_date)
 
 
-def _first_daily_float(daily: dict[str, _JsonValue], key: str) -> float | None:
+def _first_daily_float(daily: dict[str, JsonValue], key: str) -> float | None:
     raw_list = daily.get(key)
     if not isinstance(raw_list, list) or not raw_list:
         return None
@@ -291,7 +286,7 @@ def _extract_historical_day(
     target_date: date,
 ) -> HistoricalDayWeather | None:
     try:
-        payload: _JsonValue = response.json()
+        payload: JsonValue = response.json()
     except ValueError as exc:
         logger.warning("Open-Meteo historical day JSON parse failed: {}", exc)
         return None
@@ -310,15 +305,6 @@ def _extract_historical_day(
         temp_min_c=_first_daily_float(daily, "temperature_2m_min"),
         precipitation_mm=_first_daily_float(daily, "precipitation_sum"),
     )
-
-
-def compute_calendar_window_dates(
-    target_date: date,
-    *,
-    window_days: int = _CLIMATE_WINDOW_DAYS,
-) -> tuple[date, date]:
-    """Helper returning `(start, end)` around `target_date` for diagnostics and tests."""
-    return target_date - timedelta(days=window_days), target_date + timedelta(days=window_days)
 
 
 def _index_year_buckets(response: httpx.Response) -> list[list[float]] | None:

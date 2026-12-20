@@ -4,20 +4,22 @@ Responsibility:
     Parses natural-language `/note <text>` commands (e.g. relative dates like
     "tomorrow at 14:30 thesis pre-defense") into structured `ContextNote` records
     via OpenWebUI tool calling (`save_note`), loading its Russian system prompt
-    from `prompts/note_parser.md` and falling back safely to raw text if offline.
+    from `prompts/note_parser.md` and falling back safely to raw text if the
+    LLM gateway is temporarily unreachable.
 
 Invariants:
     - Relative dates are resolved strictly against the application timezone (`settings.tz`).
     - All `expires_at` timestamps are stored in UTC.
-    - System prompt is loaded externally via `PromptLoader` (never hardcoded in Python).
-    - Never fails note creation when the LLM is offline (graceful raw-text fallback).
+    - System prompt is loaded externally via `PromptLoader` (never hardcoded in Python)
+      and fails fast with `PromptLoadError` if missing or unreadable.
+    - Falls back to saving raw text only on transient `LlmClientError`.
 
 Dependencies:
     datetime, typing, loguru, sqlalchemy, bot_core.config.settings,
     bot_core.domain.sunshine, bot_core.infrastructure.*.
 
 Extension Point:
-    Extend `save_note` tool schema with priority or recurring-event fields in Phase 2.
+    Extend `save_note` tool schema with priority or recurring-event fields.
 """
 
 from __future__ import annotations
@@ -29,16 +31,16 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.config.settings import Settings
+from bot_core.domain.formatting import JsonValue
 from bot_core.domain.sunshine import ContextNote
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
-    JsonValue,
     LlmClientError,
     OpenWebUiClient,
     ToolSchema,
 )
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
-from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
+from bot_core.infrastructure.prompts.loader import PromptLoader
 
 _NOTE_PROMPT_NAME: Final[str] = "note_parser"
 
@@ -115,13 +117,13 @@ class NoteService:
         """Parses `raw_text` with the LLM and persists a `ContextNote`."""
         cleaned = raw_text.strip()
         local_now = datetime.now(tz=self._settings.tz)
+        system_prompt = await self._prompts.read(_NOTE_PROMPT_NAME)
 
         summary = cleaned
         event_date: date | None = None
         event_time: time | None = None
 
         try:
-            system_prompt = await self._prompts.read(_NOTE_PROMPT_NAME)
             messages: list[ChatMessage] = [
                 {"role": "system", "content": system_prompt},
                 {
@@ -147,7 +149,7 @@ class NoteService:
                     event_date = _parse_optional_date(call.arguments.get("event_date"))
                     event_time = _parse_optional_time(call.arguments.get("event_time"))
                     break
-        except (LlmClientError, PromptLoadError) as exc:
+        except LlmClientError as exc:
             logger.warning("Note LLM parsing unavailable, saving raw text: {}", exc)
 
         expires_at: datetime | None = None
