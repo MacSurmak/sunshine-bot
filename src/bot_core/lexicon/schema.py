@@ -185,6 +185,7 @@ class SunshineLexicon(_LexiconSection):
     progress_line: str = Field(min_length=1)
     progress_weather: str = Field(min_length=1)
     progress_weather_cities: str = Field(min_length=1)
+    progress_weather_ready: str = Field(min_length=1)
     progress_modifiers_loading: str = Field(min_length=1)
     progress_modifiers_ready: str = Field(min_length=1)
     progress_agent_step: str = Field(min_length=1)

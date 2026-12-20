@@ -4,10 +4,10 @@ Responsibility:
     After modifiers are chosen, builds the unified list of all mentioned cities
     (saved DB places + optional `world_city` + optional `immich_memory` city)
     and concurrently fetches identical telemetry for every city:
-    - Morning slot: live current weather + AQI + today's daylight delta + optional
-      30-year climate anomaly (when `climate_anomaly` modifier is active).
+    - Morning slot: live current weather + AQI + today's daylight delta +
+      30-year climatological normal (Open-Meteo ERA5 1991-2020).
     - Evening slot: tomorrow's forecast (`/data/2.5/forecast`) + AQI + tomorrow's
-      daylight delta + optional 30-year climate anomaly against tomorrow's mean.
+      daylight delta + 30-year climatological normal against tomorrow's mean.
     - Planetary NOAA Kp-index fetched once per run.
 
 Invariants:
@@ -129,6 +129,20 @@ class UnifiedWeatherContext:
             lines.append("")
             lines.append(f"Геомагнитная обстановка: {describe_kp_index(self.kp_index)}")
         return lines
+
+    def describe_for_trace(self) -> tuple[int, int, str]:
+        """Returns `(climate_ok, total_cities, detail_summary)` for the admin trace."""
+        cities = self.all_cities
+        climate_ok = sum(1 for c in cities if c.climate_anomaly is not None)
+        parts: list[str] = []
+        for c in cities:
+            if c.climate_anomaly is not None:
+                parts.append(
+                    f"{c.target.label} ({format_temp_c(c.climate_anomaly.delta_c, decimals=1)})"
+                )
+            else:
+                parts.append(f"{c.target.label} (норма ✗)")
+        return climate_ok, len(cities), ", ".join(parts)
 
 
 def _is_near_existing(target: CityTarget, existing: list[CityTarget]) -> bool:

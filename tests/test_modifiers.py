@@ -111,6 +111,16 @@ async def test_climate_anomaly_client_computes_normal_and_caches_per_instance() 
         assert "теплее" in snap.to_fact_line("Воробьёвы горы")
         assert len(call_counter) == 1
 
+        # Different calendar day at the same coordinates MUST hit the full-year cache (0 extra HTTP calls)
+        snap_next = await client.get_temperature_anomaly(
+            lat=55.7029,
+            lon=37.5308,
+            target_date=date(2026, 12, 19),
+            current_temp_c=1.0,
+        )
+        assert snap_next is not None
+        assert len(call_counter) == 1
+
         # Second call for same location/day hits per-instance cache (zero HTTP calls).
         snap_cached = await client.get_temperature_anomaly(
             lat=55.7029,
@@ -146,7 +156,7 @@ async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat
         climate_client=mock_climate,
         search_enabled=True,
     )
-    prev_blob = json.dumps({"snapshots": [], "modifiers": ["world_city", "climate_anomaly", "earth_news"]})
+    prev_blob = json.dumps({"snapshots": [], "modifiers": ["world_city", "earth_news"]})
     parsed_history = extract_recent_modifier_sets([prev_blob])
     assert parsed_history == [frozenset({ModifierKind.WORLD_CITY, ModifierKind.EARTH_NEWS})]
 
@@ -557,8 +567,8 @@ async def test_modifier_orchestrator_backfills_failed_modifier_to_preserve_targe
         target_date=date(2026, 12, 19),
         recent_weather_json=[],
     )
-    # 4 available modifiers (world_city, climate_anomaly[fails], earth_news, this_day_in_history):
-    # even when climate_anomaly returns None, backfill guarantees exactly 3 active payloads.
+    # 4 available modifiers (world_city, immich_memory[empty], earth_news, this_day_in_history):
+    # even when immich_memory returns None, backfill guarantees exactly 3 active payloads.
     assert len(bundle.payloads) == 3
     kinds = {p.kind for p in bundle.payloads}
     assert kinds == {
@@ -569,3 +579,32 @@ async def test_modifier_orchestrator_backfills_failed_modifier_to_preserve_targe
     history_payload = next(p for p in bundle.payloads if p.kind is ModifierKind.THIS_DAY_IN_HISTORY)
     assert "19 декабря" in history_payload.fact_line
     assert "search_web" in history_payload.fact_line
+
+
+@pytest.mark.asyncio
+async def test_climate_anomaly_client_retries_once_on_read_timeout() -> None:
+    """Retries once on transient ReadTimeout and returns valid 30-year normal."""
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) == 1:
+            msg = "simulated read timeout"
+            raise httpx.ReadTimeout(msg, request=request)
+        dates = [f"{year}-12-20" for year in range(1991, 2021)]
+        temps = [-6.0 for _ in dates]
+        return httpx.Response(200, json={"daily": {"time": dates, "temperature_2m_mean": temps}})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = ClimateAnomalyClient(http_client=http_client, timeout_sec=5.0)
+        snap = await client.get_temperature_anomaly(
+            lat=55.7029,
+            lon=37.5308,
+            target_date=date(2026, 12, 20),
+            current_temp_c=0.0,
+        )
+        assert snap is not None
+        assert snap.normal_temp_c == pytest.approx(-6.0)
+        assert snap.delta_c == pytest.approx(6.0)
+        assert len(attempts) == 2

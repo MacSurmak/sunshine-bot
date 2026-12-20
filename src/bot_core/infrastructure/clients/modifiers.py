@@ -25,6 +25,7 @@ Extension Point:
 
 from __future__ import annotations
 
+import asyncio
 import statistics
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -45,6 +46,11 @@ _CLIMATE_END_YEAR: Final[int] = 2020
 _CLIMATE_WINDOW_DAYS: Final[int] = 3
 _CLIMATE_MIN_SAMPLES: Final[int] = 10
 _CLIMATE_CACHE_MAX_ENTRIES: Final[int] = 64
+_CLIMATE_DEFAULT_TIMEOUT_SEC: Final[float] = 25.0
+_CLIMATE_MAX_CONCURRENCY: Final[int] = 2
+_CLIMATE_MAX_ATTEMPTS: Final[int] = 2
+_CLIMATE_RETRY_BACKOFF_SEC: Final[float] = 0.5
+_DAYS_PER_NON_LEAP_YEAR: Final[int] = 365
 _FEB_MONTH: Final[int] = 2
 _LEAP_DAY: Final[int] = 29
 _NON_LEAP_FEB_DAY: Final[int] = 28
@@ -93,29 +99,29 @@ class HistoricalDayWeather:
         return ", ".join(parts)
 
 
-def _date_within_calendar_window(
-    iso_date: str,
-    target_date: date,
-    *,
-    window_days: int = _CLIMATE_WINDOW_DAYS,
-) -> bool:
-    """Checks whether `YYYY-MM-DD` falls within `+-window_days` of `target_date`'s month/day."""
-    try:
-        parsed = date.fromisoformat(iso_date)
-    except ValueError:
-        return False
-    # Map both dates onto a fixed non-leap reference year (2001) handling Feb 29 cleanly.
-    ref_day = _NON_LEAP_FEB_DAY if (parsed.month == _FEB_MONTH and parsed.day == _LEAP_DAY) else parsed.day
-    target_day = (
+def _calendar_doy_index(target_date: date) -> int:
+    """Maps any calendar date onto a 0..364 index in a fixed non-leap reference year."""
+    day_val = (
         _NON_LEAP_FEB_DAY
         if (target_date.month == _FEB_MONTH and target_date.day == _LEAP_DAY)
         else target_date.day
     )
-    ref_parsed = date(2001, parsed.month, ref_day)
-    ref_target = date(2001, target_date.month, target_day)
-    diff = abs((ref_parsed - ref_target).days)
-    wrap_diff = min(diff, 365 - diff)
-    return wrap_diff <= window_days
+    return (date(2001, target_date.month, day_val) - date(2001, 1, 1)).days
+
+
+def _collect_window_temps(
+    year_buckets: list[list[float]],
+    target_date: date,
+    *,
+    window_days: int = _CLIMATE_WINDOW_DAYS,
+) -> list[float]:
+    """Pools daily mean temperatures across `+-window_days` around `target_date` with year wrap."""
+    center = _calendar_doy_index(target_date)
+    samples: list[float] = []
+    for offset in range(-window_days, window_days + 1):
+        slot = (center + offset) % _DAYS_PER_NON_LEAP_YEAR
+        samples.extend(year_buckets[slot])
+    return samples
 
 
 class ClimateAnomalyClient:
@@ -125,11 +131,13 @@ class ClimateAnomalyClient:
         self,
         http_client: httpx.AsyncClient,
         *,
-        timeout_sec: float = 10.0,
+        timeout_sec: float = _CLIMATE_DEFAULT_TIMEOUT_SEC,
+        max_concurrency: int = _CLIMATE_MAX_CONCURRENCY,
     ) -> None:
         self._http = http_client
         self._timeout_sec = timeout_sec
-        self._cache: dict[tuple[float, float, int, int], tuple[float, int]] = {}
+        self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        self._year_cache: dict[tuple[float, float], list[list[float]]] = {}
 
     async def get_temperature_anomaly(
         self,
@@ -140,35 +148,43 @@ class ClimateAnomalyClient:
         current_temp_c: float,
     ) -> ClimateAnomalySnapshot | None:
         """Returns 30-year normal comparison for `(lat, lon, target_date)` or `None` on failure."""
-        cache_key = (round(lat, 2), round(lon, 2), target_date.month, target_date.day)
-        cached = self._cache.get(cache_key)
-        if cached is None:
-            computed = await self._fetch_normal_mean(lat=lat, lon=lon, target_date=target_date)
-            if computed is None:
+        coord_key = (round(lat, 2), round(lon, 2))
+        year_buckets = self._year_cache.get(coord_key)
+        if year_buckets is None:
+            fetched = await self._fetch_year_buckets(lat=lat, lon=lon)
+            if fetched is None:
                 return None
-            if len(self._cache) >= _CLIMATE_CACHE_MAX_ENTRIES:
-                self._cache.clear()
-            self._cache[cache_key] = computed
-            cached = computed
+            if len(self._year_cache) >= _CLIMATE_CACHE_MAX_ENTRIES:
+                self._year_cache.clear()
+            self._year_cache[coord_key] = fetched
+            year_buckets = fetched
 
-        normal_mean, sample_days = cached
+        matching = _collect_window_temps(year_buckets, target_date)
+        if len(matching) < _CLIMATE_MIN_SAMPLES:
+            logger.warning(
+                "Open-Meteo climate archive returned insufficient samples ({} < {})",
+                len(matching),
+                _CLIMATE_MIN_SAMPLES,
+            )
+            return None
+
+        normal_mean = statistics.fmean(matching)
         delta_c = round(current_temp_c - normal_mean, 1)
         return ClimateAnomalySnapshot(
             normal_temp_c=round(normal_mean, 1),
             current_temp_c=current_temp_c,
             delta_c=delta_c,
-            sample_days=sample_days,
+            sample_days=len(matching),
             period_label=f"{_CLIMATE_START_YEAR}–{_CLIMATE_END_YEAR}",
         )
 
-    async def _fetch_normal_mean(
+    async def _fetch_year_buckets(
         self,
         *,
         lat: float,
         lon: float,
-        target_date: date,
-    ) -> tuple[float, int] | None:
-        """Fetches 1991-2020 daily means from Open-Meteo Archive and averages the date window."""
+    ) -> list[list[float]] | None:
+        """Fetches 1991-2020 daily means from Open-Meteo Archive and buckets all 365 calendar days."""
         params: dict[str, str | float] = {
             "latitude": round(lat, 4),
             "longitude": round(lon, 4),
@@ -177,29 +193,47 @@ class ClimateAnomalyClient:
             "daily": "temperature_2m_mean",
             "timezone": "UTC",
         }
-        try:
-            response = await self._http.get(
-                _OPEN_METEO_ARCHIVE_URL,
-                params=params,
-                timeout=self._timeout_sec,
-            )
-        except httpx.HTTPError as exc:
-            logger.warning("Open-Meteo climate archive fetch failed: {}: {}", type(exc).__name__, exc)
-            return None
+        response: httpx.Response | None = None
+        async with self._semaphore:
+            for attempt in range(1, _CLIMATE_MAX_ATTEMPTS + 1):
+                try:
+                    response = await self._http.get(
+                        _OPEN_METEO_ARCHIVE_URL,
+                        params=params,
+                        timeout=self._timeout_sec,
+                    )
+                    break
+                except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                    if attempt < _CLIMATE_MAX_ATTEMPTS:
+                        logger.warning(
+                            "Open-Meteo climate archive timeout/connect error (attempt {}/{}): {}",
+                            attempt,
+                            _CLIMATE_MAX_ATTEMPTS,
+                            type(exc).__name__,
+                        )
+                        await asyncio.sleep(_CLIMATE_RETRY_BACKOFF_SEC)
+                        continue
+                    logger.warning(
+                        "Open-Meteo climate archive fetch failed: {}: {}",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return None
+                except httpx.HTTPError as exc:
+                    logger.warning(
+                        "Open-Meteo climate archive fetch failed: {}: {}",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return None
 
+        if response is None:
+            return None
         if response.status_code != HTTPStatus.OK:
             logger.warning("Open-Meteo climate archive returned HTTP {}", response.status_code)
             return None
 
-        matching = _extract_matching_temps(response, target_date)
-        if len(matching) < _CLIMATE_MIN_SAMPLES:
-            logger.warning(
-                "Open-Meteo climate archive returned insufficient samples ({} < {})",
-                len(matching),
-                _CLIMATE_MIN_SAMPLES,
-            )
-            return None
-        return statistics.fmean(matching), len(matching)
+        return _index_year_buckets(response)
 
     async def fetch_day_weather(
         self,
@@ -287,28 +321,29 @@ def compute_calendar_window_dates(
     return target_date - timedelta(days=window_days), target_date + timedelta(days=window_days)
 
 
-def _extract_matching_temps(response: httpx.Response, target_date: date) -> list[float]:
-    """Parses Open-Meteo Archive JSON and extracts temperatures within the calendar window."""
+def _index_year_buckets(response: httpx.Response) -> list[list[float]] | None:
+    """Parses Open-Meteo Archive JSON into 365 calendar-day temperature buckets."""
     try:
         payload = response.json()
     except ValueError as exc:
         logger.warning("Open-Meteo climate archive JSON parse failed: {}", exc)
-        return []
+        return None
     if not isinstance(payload, dict):
-        return []
+        return None
     daily = payload.get("daily")
     if not isinstance(daily, dict):
-        return []
+        return None
     dates_raw = daily.get("time")
     temps_raw = daily.get("temperature_2m_mean")
     if not isinstance(dates_raw, list) or not isinstance(temps_raw, list):
-        return []
-    return [
-        float(temp_val)
-        for iso_day, temp_val in zip(dates_raw, temps_raw, strict=False)
-        if (
-            isinstance(iso_day, str)
-            and isinstance(temp_val, (int, float))
-            and _date_within_calendar_window(iso_day, target_date)
-        )
-    ]
+        return None
+    buckets: list[list[float]] = [[] for _ in range(_DAYS_PER_NON_LEAP_YEAR)]
+    for iso_day, temp_val in zip(dates_raw, temps_raw, strict=False):
+        if not isinstance(iso_day, str) or not isinstance(temp_val, (int, float)):
+            continue
+        try:
+            parsed = date.fromisoformat(iso_day)
+        except ValueError:
+            continue
+        buckets[_calendar_doy_index(parsed)].append(float(temp_val))
+    return buckets
