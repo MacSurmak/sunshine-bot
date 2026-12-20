@@ -6,18 +6,19 @@ Responsibility:
        from `NORDIC_MARITIME` (Gulf Stream coasts) and `include_polar_stations=True`.
     2. `ClimateAnomalyClient` 30-year Open-Meteo normal math, calendar year-wrap window,
        and per-instance memoization.
-    3. `EarthNewsClient` RSS 2.0 / Atom XML parsing, HTML stripping, and title anti-repeat.
-    4. `ModifierOrchestrator` 2-3 modifier selection, DB-backed anti-repeat via
-       `weather_json`, concurrent pre-fetching, and fail-safe degradation.
+    3. `ImmichClient` metadata pagination, `shot_at` timestamp parsing, and JXL-to-JPEG transcoding.
+    4. `ModifierOrchestrator` 2-3 modifier selection, DB-backed anti-repeat via `weather_json`,
+       Immich same-day stay-point route clustering (~500 m), 4-stop Nominatim cap, anchor reuse,
+       no-GPS chosen photo fallback, and fail-safe backfill.
 
 Invariants:
     - 100% offline: uses `httpx.MockTransport` and mock clients with zero network access.
 
 Dependencies:
-    gzip, json, datetime, pathlib, unittest.mock, httpx, pytest, bot_core.*.
+    gzip, io, json, datetime, pathlib, unittest.mock, httpx, pytest, bot_core.*.
 
 Extension Point:
-    Add Phase 2 `immich_memory` and `science_map` modifier tests here.
+    Add new modifier orchestration tests here when new `ModifierKind` variants are introduced.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -37,6 +38,7 @@ from pydantic import SecretStr
 from bot_core.application.modifier_orchestrator import (
     ModifierKind,
     ModifierOrchestrator,
+    cluster_day_stay_points,
     extract_recent_immich_ids,
     extract_recent_modifier_sets,
 )
@@ -173,7 +175,7 @@ async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat
 
 @pytest.mark.asyncio
 async def test_immich_client_paginates_filters_deduplicates_and_downloads_preview() -> None:
-    """Paginates POST /api/search/metadata, skips VIDEO/dupes, filters Null Island, downloads preview."""
+    """Paginates POST /api/search/metadata, parses shot_at, filters Null Island, downloads preview."""
     seen_headers: list[str] = []
     seen_pages: list[int] = []
 
@@ -197,7 +199,11 @@ async def test_immich_client_paginates_filters_deduplicates_and_downloads_previe
                                 {
                                     "id": "img-bad-gps",
                                     "type": "IMAGE",
-                                    "exifInfo": {"latitude": 0.0, "longitude": 0.0},
+                                    "exifInfo": {
+                                        "dateTimeOriginal": "2024-01-10",
+                                        "latitude": 0.0,
+                                        "longitude": 0.0,
+                                    },
                                 },
                                 {
                                     "id": "img-1",
@@ -262,7 +268,11 @@ async def test_immich_client_paginates_filters_deduplicates_and_downloads_previe
         assert [img.asset_id for img in images] == ["img-bad-gps", "img-1", "img-2"]
         assert images[0].lat is None
         assert images[0].lon is None
+        assert images[0].shot_date == date(2024, 1, 10)
+        assert images[0].shot_at is None
         assert images[1].shot_date == date(2024, 7, 14)
+        assert images[1].shot_at is not None
+        assert images[1].shot_at.strftime("%H:%M") == "15:30"
         assert images[1].lat == 55.7298
         assert images[1].lon == 37.6019
         assert images[1].exif_city == "Москва"
@@ -410,6 +420,7 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
             ImmichAsset(
                 asset_id="asset-old",
                 shot_date=date(2023, 5, 1),
+                shot_at=datetime(2023, 5, 1, 14, 0),
                 lat=55.7,
                 lon=37.5,
                 exif_city="Москва",
@@ -419,6 +430,7 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
             ImmichAsset(
                 asset_id="asset-fresh",
                 shot_date=date(2024, 7, 14),
+                shot_at=datetime(2024, 7, 14, 19, 15),
                 lat=55.7298,
                 lon=37.6019,
                 exif_city="Москва",
@@ -457,6 +469,7 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
         search_enabled=False,
         min_modifiers=1,
         max_modifiers=1,
+        geocode_delay_sec=0.0,
     )
     bundle = await orchestrator.prefetch_bundle(
         target_date=date(2026, 12, 18),
@@ -470,8 +483,127 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
     assert "Парк Горького &amp; Набережная" in bundle.photo.caption
     prompt_text = "\n".join(bundle.to_prompt_lines())
     assert "14 июля 2024" in prompt_text
+    assert "19:15" in prompt_text
     assert "Парк Горького & Набережная, Якиманка" in prompt_text
     assert "+21.4°C" in prompt_text
+    assert "55.7298" not in prompt_text
+
+
+def test_cluster_day_stay_points_merges_within_500m_and_caps_at_4_preserving_chosen() -> None:
+    """Clusters nearby consecutive GPS photos (~500m) and caps stops at 4 while keeping chosen."""
+    day = date(2026, 8, 17)
+    chosen = ImmichAsset(
+        asset_id="stop-5-chosen",
+        shot_date=day,
+        shot_at=datetime(2026, 8, 17, 19, 30),
+        lat=55.7500,
+        lon=37.6500,
+        exif_city="Москва",
+        exif_country="Россия",
+        description="",
+    )
+    assets = (
+        # Stop 1: 2 photos ~100m apart
+        ImmichAsset("s1-a", day, datetime(2026, 8, 17, 10, 0), 55.7000, 37.5000, "", "", ""),
+        ImmichAsset("s1-b", day, datetime(2026, 8, 17, 10, 20), 55.7008, 37.5005, "", "", ""),
+        # Stop 2: 3 photos
+        ImmichAsset("s2-a", day, datetime(2026, 8, 17, 12, 0), 55.7200, 37.5500, "", "", ""),
+        ImmichAsset("s2-b", day, datetime(2026, 8, 17, 12, 10), 55.7205, 37.5502, "", "", ""),
+        ImmichAsset("s2-c", day, datetime(2026, 8, 17, 12, 30), 55.7202, 37.5508, "", "", ""),
+        # Stop 3: 1 photo (lowest count, should be dropped by 4-stop cap)
+        ImmichAsset("s3-a", day, datetime(2026, 8, 17, 14, 0), 55.7350, 37.5900, "", "", ""),
+        # Stop 4: 2 photos
+        ImmichAsset("s4-a", day, datetime(2026, 8, 17, 16, 0), 55.7420, 37.6200, "", "", ""),
+        ImmichAsset("s4-b", day, datetime(2026, 8, 17, 16, 40), 55.7422, 37.6203, "", "", ""),
+        # Stop 5: chosen (1 photo, MUST be preserved)
+        chosen,
+        # Different day photo (must be ignored)
+        ImmichAsset("other-day", date(2026, 8, 18), datetime(2026, 8, 18, 11, 0), 55.76, 37.66, "", "", ""),
+    )
+
+    stops = cluster_day_stay_points(assets, chosen=chosen)
+    assert len(stops) == 4
+    assert [s.photo_count for s in stops] == [2, 3, 2, 1]
+    assert stops[-1].contains_chosen is True
+    assert stops[0].start_time == datetime(2026, 8, 17, 10, 0)
+    assert stops[0].end_time == datetime(2026, 8, 17, 10, 20)
+
+
+@pytest.mark.asyncio
+async def test_immich_day_route_reuses_anchor_geocode_and_handles_no_gps_chosen_photo() -> None:
+    """Falls back to day's primary GPS stop when chosen photo lacks GPS and reuses anchor geocode."""
+    day = date(2026, 7, 10)
+    chosen_no_gps = ImmichAsset(
+        asset_id="chosen-no-gps",
+        shot_date=day,
+        shot_at=datetime(2026, 7, 10, 15, 0),
+        lat=None,
+        lon=None,
+        exif_city="",
+        exif_country="",
+        description="",
+    )
+    tula_p1 = ImmichAsset("t1", day, datetime(2026, 7, 10, 11, 0), 54.1931, 37.6173, "Тула", "Россия", "")
+    tula_p2 = ImmichAsset("t2", day, datetime(2026, 7, 10, 12, 30), 54.1935, 37.6178, "Тула", "Россия", "")
+    park_p3 = ImmichAsset("t3", day, datetime(2026, 7, 10, 17, 15), 54.2100, 37.6400, "Тула", "Россия", "")
+
+    mock_immich = MagicMock(spec=ImmichClient)
+    mock_immich.list_album_images = AsyncMock(return_value=(chosen_no_gps, tula_p1, tula_p2, park_p3))
+    mock_immich.download_photo = AsyncMock(return_value=b"\xff\xd8\xffJPEGDATA")
+
+    async def fake_reverse(*, lat: float, lon: float, lang: str = "ru") -> list[PlaceLevel]:
+        _ = (lon, lang)
+        if lat < 54.20:
+            return [PlaceLevel("spot", "Тульский кремль"), PlaceLevel("city", "Тула")]
+        return [PlaceLevel("spot", "Центральный парк"), PlaceLevel("city", "Тула")]
+
+    mock_geo = MagicMock(spec=ReverseGeocoderClient)
+    mock_geo.reverse_levels = AsyncMock(side_effect=fake_reverse)
+    mock_climate = MagicMock(spec=ClimateAnomalyClient)
+    mock_climate.fetch_day_weather = AsyncMock(
+        return_value=HistoricalDayWeather(
+            target_date=day,
+            temp_mean_c=23.5,
+            temp_max_c=27.0,
+            temp_min_c=18.0,
+            precipitation_mm=0.0,
+        )
+    )
+
+    # Mark t1/t2/t3 as already shown so only chosen_no_gps is in the unseen pool.
+    recent_blobs = [
+        '{"immich_asset_id": "t1"}',
+        '{"immich_asset_id": "t2"}',
+        '{"immich_asset_id": "t3"}',
+    ]
+    orchestrator = ModifierOrchestrator(
+        climate_client=mock_climate,
+        immich_client=mock_immich,
+        immich_album_id="alb-1",
+        reverse_geocoder=mock_geo,
+        search_enabled=False,
+        min_modifiers=1,
+        max_modifiers=1,
+        geocode_delay_sec=0.0,
+    )
+    bundle = await orchestrator.prefetch_bundle(
+        target_date=date(2026, 12, 20),
+        recent_weather_json=recent_blobs,
+    )
+
+    assert bundle.photo is not None
+    assert bundle.photo.asset_id == "chosen-no-gps"
+    # Anchor (primary stop, 2 photos) + 1 other stop = exactly 2 Nominatim calls (anchor reused!).
+    assert mock_geo.reverse_levels.await_count == 2
+    assert len(bundle.extra_cities) == 1
+    assert bundle.extra_cities[0].label == "Тульский кремль, Тула"
+    mock_climate.fetch_day_weather.assert_awaited_once()
+
+    fact = bundle.payloads[0].fact_line
+    assert "маршрут этого дня по альбому (4 фото)" in fact
+    assert "11:00–12:30: Тульский кремль, Тула (2 фото)" in fact
+    assert "17:15: Центральный парк, Тула (1 фото)" in fact
+    assert "54.19" not in fact
 
 
 @pytest.mark.asyncio
