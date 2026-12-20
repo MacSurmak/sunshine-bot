@@ -12,9 +12,9 @@ Responsibility:
 Invariants:
     - Zero automated Wikipedia/RSS/OnThisDay scraping in Python; the LLM agent
       searches the web itself via `search_web` under strict source rules.
-    - Weather and 30-year climate anomaly telemetry are NOT fetched inside this
-      orchestrator; instead `CityTarget` records and `include_climate_anomaly` are
-      returned so `DigestService` fetches identical telemetry for every city.
+    - Weather and 30-year climatological normal telemetry are NOT fetched inside this
+      orchestrator; `CityTarget` records are returned so `DigestService` fetches
+      identical base telemetry for every city.
     - Backfill guarantee: if a selected upstream modifier fails, the orchestrator
       logs a WARNING and backfills from remaining available modifiers.
     - Zero module-level mutable state (`NO-GLOBAL-MUTABLE-STATE`).

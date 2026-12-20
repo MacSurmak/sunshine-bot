@@ -70,6 +70,7 @@ admin_trace_header: "🧪 <b>{slot} дайджест</b> ({mode}, слот {slot
 progress_line: "• <code>{elapsed_sec}с</code> · {stage}"
 progress_weather: "Загружаю погоду и геоданные ({count} точек)…"
 progress_weather_cities: "Телеметрия ({count}): {cities}"
+progress_weather_ready: "Клим. норма ({ok}/{total}): {detail}"
 progress_modifiers_loading: "Подбираю и загружаю модификаторы дня…"
 progress_modifiers_ready: "Модификаторы: {summary}"
 progress_agent_step: "Агент (шаг {step}): запрос к LLM…"

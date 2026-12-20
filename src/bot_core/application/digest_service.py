@@ -1092,6 +1092,14 @@ class DigestService:
             geo_client=self._geo,
             climate_client=self._climate,
         )
+        norm_ok, norm_total, norm_detail = weather_ctx.describe_for_trace()
+        await trace.emit(
+            l10n.sunshine.progress_weather_ready.format(
+                ok=norm_ok,
+                total=norm_total,
+                detail=norm_detail,
+            )
+        )
 
         base_state = (
             build_sampler_state(

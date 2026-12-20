@@ -70,6 +70,7 @@ admin_trace_header: "🧪 <b>{slot} digest</b> ({mode}, slot {slot_time}) · <co
 progress_line: "• <code>{elapsed_sec}s</code> · {stage}"
 progress_weather: "Fetching weather and geo telemetry ({count} places)…"
 progress_weather_cities: "Telemetry ({count}): {cities}"
+progress_weather_ready: "Climate norm ({ok}/{total}): {detail}"
 progress_modifiers_loading: "Selecting and pre-fetching daily modifiers…"
 progress_modifiers_ready: "Modifiers: {summary}"
 progress_agent_step: "Agent (step {step}): querying LLM…"
