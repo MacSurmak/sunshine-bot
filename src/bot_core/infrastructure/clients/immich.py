@@ -49,11 +49,9 @@ from pillow_jxl import JpegXLImagePlugin
 from pydantic import SecretStr
 
 from bot_core.domain.exceptions import BotCoreError
+from bot_core.domain.formatting import JsonValue
 
 register_heif_opener()
-
-type _JsonScalar = str | int | float | bool | None
-type _JsonValue = _JsonScalar | list[_JsonValue] | dict[str, _JsonValue]
 
 _REGISTERED_JXL_PLUGIN: Final[str] = JpegXLImagePlugin.__name__
 _MAX_ORIGINAL_DOWNLOAD_BYTES: Final[int] = 50 * 1024 * 1024
@@ -85,7 +83,7 @@ class ImmichAsset:
     description: str
 
 
-def _parse_iso_datetime(raw: _JsonValue) -> datetime | None:
+def _parse_iso_datetime(raw: JsonValue) -> datetime | None:
     """Parses an ISO-8601 timestamp with an explicit time component into a `datetime`."""
     if not isinstance(raw, str):
         return None
@@ -98,7 +96,7 @@ def _parse_iso_datetime(raw: _JsonValue) -> datetime | None:
         return None
 
 
-def _first_iso_datetime(*values: _JsonValue) -> datetime | None:
+def _first_iso_datetime(*values: JsonValue) -> datetime | None:
     """Returns the first valid ISO timestamp with time component from candidate fields."""
     for value in values:
         parsed = _parse_iso_datetime(value)
@@ -107,7 +105,7 @@ def _first_iso_datetime(*values: _JsonValue) -> datetime | None:
     return None
 
 
-def _parse_iso_date(raw: _JsonValue) -> date | None:
+def _parse_iso_date(raw: JsonValue) -> date | None:
     """Parses an ISO-8601 timestamp or date string into a calendar `date`."""
     if not isinstance(raw, str):
         return None
@@ -123,7 +121,7 @@ def _parse_iso_date(raw: _JsonValue) -> date | None:
             return None
 
 
-def _first_iso_date(*values: _JsonValue) -> date | None:
+def _first_iso_date(*values: JsonValue) -> date | None:
     """Returns the first valid ISO calendar date from candidate metadata fields."""
     for value in values:
         parsed = _parse_iso_date(value)
@@ -132,7 +130,7 @@ def _first_iso_date(*values: _JsonValue) -> date | None:
     return None
 
 
-def _parse_float(raw: _JsonValue) -> float | None:
+def _parse_float(raw: JsonValue) -> float | None:
     """Safely extracts a finite float coordinate from a JSON field."""
     if isinstance(raw, bool):
         return None
@@ -142,7 +140,7 @@ def _parse_float(raw: _JsonValue) -> float | None:
     return None
 
 
-def _parse_next_page(raw: _JsonValue, *, page: int) -> int | None:
+def _parse_next_page(raw: JsonValue, *, page: int) -> int | None:
     """Parses Immich's `assets.nextPage` token (`str | int | None`), failing fast on garbage."""
     if raw is None:
         return None
@@ -171,14 +169,14 @@ def _parse_next_page(raw: _JsonValue, *, page: int) -> int | None:
     raise ImmichClientError(msg)
 
 
-def _clean_str(raw: _JsonValue) -> str:
+def _clean_str(raw: JsonValue) -> str:
     """Extracts a stripped non-empty string or returns empty string."""
     if not isinstance(raw, str):
         return ""
     return " ".join(raw.split()).strip()
 
 
-def _parse_asset(raw: _JsonValue) -> ImmichAsset | None:
+def _parse_asset(raw: JsonValue) -> ImmichAsset | None:
     """Converts a raw Immich asset dict into `ImmichAsset`, skipping non-images."""
     if not isinstance(raw, dict):
         return None
@@ -189,7 +187,7 @@ def _parse_asset(raw: _JsonValue) -> ImmichAsset | None:
         return None
 
     exif_raw = raw.get("exifInfo")
-    exif: dict[str, _JsonValue] = exif_raw if isinstance(exif_raw, dict) else {}
+    exif: dict[str, JsonValue] = exif_raw if isinstance(exif_raw, dict) else {}
 
     time_candidates = (
         exif.get("dateTimeOriginal"),
@@ -273,10 +271,10 @@ class ImmichClient:
         album_id: str,
         *,
         page: int,
-    ) -> tuple[list[_JsonValue], int | None]:
+    ) -> tuple[list[JsonValue], int | None]:
         """Fetches one page of album image metadata via `POST /api/search/metadata`."""
         url = f"{self._base_url}/api/search/metadata"
-        body: dict[str, _JsonValue] = {
+        body: dict[str, JsonValue] = {
             "albumIds": [album_id],
             "type": _IMAGE_ASSET_TYPE,
             "withExif": True,
@@ -299,7 +297,7 @@ class ImmichClient:
             raise ImmichClientError(msg)
 
         try:
-            payload: _JsonValue = response.json()
+            payload: JsonValue = response.json()
         except ValueError as exc:
             msg = f"Immich album search response is not valid JSON on page {page}: {exc}"
             raise ImmichClientError(msg) from exc

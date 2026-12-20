@@ -9,6 +9,9 @@ Responsibility:
     - Evening slot: tomorrow's forecast (`/data/2.5/forecast`) + AQI + tomorrow's
       daylight delta + 30-year climatological normal against tomorrow's mean.
     - Planetary NOAA Kp-index fetched once per run.
+    Formats prompt sections strictly by city role (`current`, `saved`, and
+    modifier places) so the LLM never confuses watched cities with the
+    recipient's physical location or mixes modifier weather into the opener.
 
 Invariants:
     - Equal treatment: every city in the unified list receives the same full set
@@ -35,7 +38,12 @@ from typing import Final
 from loguru import logger
 
 from bot_core.application.modifier_orchestrator import CityTarget
-from bot_core.domain.formatting import format_climate_comparison, format_temp_c
+from bot_core.domain.formatting import (
+    format_climate_comparison,
+    format_signed_int,
+    format_temp_c,
+    haversine_meters,
+)
 from bot_core.domain.sunshine import DigestType, SavedPlace
 from bot_core.infrastructure.clients.geo import (
     GeoTelemetryClient,
@@ -53,7 +61,7 @@ from bot_core.infrastructure.clients.openweather import (
     WeatherSnapshot,
 )
 
-_COORD_DEDUP_DEG: Final[float] = 0.15
+_COORD_DEDUP_METERS: Final[float] = 15_000.0
 
 
 @dataclass(frozen=True)
@@ -76,8 +84,8 @@ class UnifiedCityTelemetry:
         if self.aqi_label is not None:
             parts.append(f"воздух: {self.aqi_label}")
         if self.daylight_delta_min is not None and self.daylight_delta_min != 0:
-            sign = "+" if self.daylight_delta_min > 0 else ""
-            parts.append(f"световой день: {sign}{self.daylight_delta_min} мин к предыдущему дню")
+            delta_str = format_signed_int(self.daylight_delta_min)
+            parts.append(f"световой день: {delta_str} мин к предыдущему дню")
         if self.climate_anomaly is not None:
             cmp_text = format_climate_comparison(self.climate_anomaly.delta_c)
             parts.append(
@@ -85,6 +93,15 @@ class UnifiedCityTelemetry:
                 f"{format_temp_c(self.climate_anomaly.normal_temp_c, decimals=1)} ({cmp_text})"
             )
         return "; ".join(parts)
+
+
+def _modifier_role_prefix(role: str) -> str:
+    """Returns a clear Russian placement hint for modifier-introduced cities."""
+    if role == "immich_memory":
+        return "[для блока «Фотовоспоминание» — сравни с погодой в день съёмки] "
+    if role == "world_city":
+        return "[для блока «Точка мира»] "
+    return ""
 
 
 @dataclass(frozen=True)
@@ -105,7 +122,7 @@ class UnifiedWeatherContext:
         return (self.current_city, *self.other_cities)
 
     def format_prompt_lines(self) -> list[str]:
-        """Formats the unified weather/forecast section for the LLM user prompt."""
+        """Formats weather telemetry grouped strictly by city role (`current`, `saved`, modifiers)."""
         horizon_label = (
             "Прогноз погоды на завтра"
             if self.digest_type is DigestType.EVENING
@@ -113,17 +130,35 @@ class UnifiedWeatherContext:
         )
         lines: list[str] = []
         if self.current_city is not None:
-            lines.append(f"Текущее местонахождение — {horizon_label} (главный фокус):")
+            lines.append(
+                f"Текущее местонахождение адресата (она физически здесь — "
+                f"совет по одежде и выходу из дома давать ТОЛЬКО для этого места) — {horizon_label}:"
+            )
             lines.append(f"- {self.current_city.to_prompt_line()}")
         else:
             lines.append(f"Текущее местонахождение ({horizon_label}): данные временно недоступны.")
 
-        if self.other_cities:
+        saved_cities = [city for city in self.other_cities if city.target.role == "saved"]
+        modifier_cities = [city for city in self.other_cities if city.target.role != "saved"]
+
+        if saved_cities:
             lines.append("")
             lines.append(
-                f"Остальные упомянутые города — {horizon_label} (равноправная телеметрия):"
+                f"Отслеживаемые города (родные и близкие места, адресата сейчас там НЕТ — "
+                f"только погодный контраст, БЕЗ советов по одежде) — {horizon_label}:"
             )
-            lines.extend(f"- {city.to_prompt_line()}" for city in self.other_cities)
+            lines.extend(f"- {city.to_prompt_line()}" for city in saved_cities)
+
+        if modifier_cities:
+            lines.append("")
+            lines.append(
+                f"Погода в местах из модификаторов (раскрывай строго внутри абзаца "
+                f"соответствующего модификатора, не смешивая с вводным блоком погоды) — {horizon_label}:"
+            )
+            lines.extend(
+                f"- {_modifier_role_prefix(city.target.role)}{city.to_prompt_line()}"
+                for city in modifier_cities
+            )
 
         if self.kp_index is not None:
             lines.append("")
@@ -151,8 +186,7 @@ def _is_near_existing(target: CityTarget, existing: list[CityTarget]) -> bool:
     return any(
         item.lat is not None
         and item.lon is not None
-        and abs(item.lat - target.lat) < _COORD_DEDUP_DEG
-        and abs(item.lon - target.lon) < _COORD_DEDUP_DEG
+        and haversine_meters(item.lat, item.lon, target.lat, target.lon) < _COORD_DEDUP_METERS
         for item in existing
     )
 
@@ -251,6 +285,11 @@ async def _fetch_single_city(
     )
     aqi_res, climate_res = await asyncio.gather(aqi_task, climate_task, return_exceptions=True)
 
+    if isinstance(aqi_res, BaseException):
+        logger.warning("Unexpected AQI telemetry error for '{}': {}", target.label, aqi_res)
+    if isinstance(climate_res, BaseException):
+        logger.warning("Unexpected climate telemetry error for '{}': {}", target.label, climate_res)
+
     aqi_label = aqi_res if isinstance(aqi_res, str) else None
     climate_anomaly = climate_res if isinstance(climate_res, ClimateAnomalySnapshot) else None
     daylight_delta_min = (
@@ -294,6 +333,8 @@ async def collect_unified_weather_context(
 
     city_raw = raw_results[:-1]
     kp_raw = raw_results[-1]
+    if isinstance(kp_raw, BaseException):
+        logger.warning("Unexpected Kp-index telemetry error: {}", kp_raw)
     kp_index = kp_raw if isinstance(kp_raw, float) else None
 
     current_city: UnifiedCityTelemetry | None = None

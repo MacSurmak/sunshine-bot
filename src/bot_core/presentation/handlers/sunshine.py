@@ -6,7 +6,7 @@ Responsibility:
       lookup when FSM state is idle).
     - Admin saved places management (`/places`, 1-click active `is_current` switching,
       live-validated place addition via `PlaceAddState`, and deletion).
-    - Morning digest reaction buttons (`heart`, `laugh`, `dislike`) updating DB
+    - Digest reaction buttons (`heart`, `laugh`, `dislike`) updating DB
       weights for the blind nickname sampler while keeping the digest readable.
     - Favorite digests collection (`/collection` + paginated `PageCb`).
     - Admin `/note <text>`, `/notes`, one-tap note completion, and `/test_digest`
@@ -25,7 +25,7 @@ Dependencies:
     bot_core.infrastructure.*, bot_core.lexicon.schema, bot_core.presentation.*.
 
 Extension Point:
-    Add Phase 2 map / Immich photo-memory handlers to this router or a sibling router.
+    Add future sunshine-bot feature handlers to this router or a sibling router.
 """
 
 from __future__ import annotations

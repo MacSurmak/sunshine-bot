@@ -165,14 +165,27 @@ class ReverseGeocoderClient:
                 timeout=self._timeout_sec,
             )
         except httpx.HTTPError as exc:
-            logger.debug("Nominatim reverse geocoding skipped for ({}, {}): {}", lat, lon, exc)
+            logger.warning(
+                "Nominatim reverse geocoding failed for ({}, {}): {}: {}",
+                lat,
+                lon,
+                type(exc).__name__,
+                exc,
+            )
             return []
 
         if response.status_code != HTTPStatus.OK:
+            logger.warning(
+                "Nominatim reverse geocoding returned HTTP {} for ({}, {})",
+                response.status_code,
+                lat,
+                lon,
+            )
             return []
         try:
             payload = response.json()
-        except ValueError:
+        except ValueError as exc:
+            logger.warning("Nominatim reverse geocoding JSON parse failed: {}", exc)
             return []
         if not isinstance(payload, dict):
             return []

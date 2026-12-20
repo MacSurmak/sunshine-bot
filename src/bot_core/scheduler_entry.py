@@ -14,7 +14,7 @@ Dependencies:
     asyncio, pathlib, signal, sys, aiogram, httpx, loguru, bot_core.*.
 
 Extension Point:
-    Register business cron jobs (e.g. daily morning digest) on `scheduler_manager`
+    Register business cron jobs (e.g. morning and evening digests) on `scheduler_manager`
     inside `run_scheduler()`.
 """
 

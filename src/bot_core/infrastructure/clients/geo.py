@@ -17,7 +17,7 @@ Dependencies:
     collections, dataclasses, datetime, gzip, http, math, pathlib, secrets, typing, httpx, loguru.
 
 Extension Point:
-    Add Phase 2 Open-Meteo historical weather lookups here.
+    Add future astronomical or geophysical signal helpers here.
 """
 
 from __future__ import annotations
@@ -112,7 +112,7 @@ def classify_climate_zone(city: WorldCity) -> ClimateZone:
 
 
 class WorldCityCatalog:
-    """In-memory GeoNames settlement catalog with 6-zone climate & country stratification."""
+    """In-memory GeoNames settlement catalog with 7-zone climate & country stratification."""
 
     def __init__(self, by_country: dict[str, tuple[WorldCity, ...]]) -> None:
         self._by_country: dict[str, tuple[WorldCity, ...]] = by_country
@@ -267,17 +267,17 @@ class GeoTelemetryClient:
         try:
             response = await self._http.get(_NOAA_KP_URL, timeout=self._timeout_sec)
         except httpx.HTTPError as exc:
-            logger.debug("NOAA Kp-index fetch skipped: {}", exc)
+            logger.warning("NOAA Kp-index fetch failed: {}: {}", type(exc).__name__, exc)
             return None
 
         if response.status_code != HTTPStatus.OK:
-            logger.debug("NOAA Kp-index returned HTTP {}", response.status_code)
+            logger.warning("NOAA Kp-index returned HTTP {}", response.status_code)
             return None
 
         try:
             payload = response.json()
         except ValueError as exc:
-            logger.debug("NOAA Kp-index JSON parse skipped: {}", exc)
+            logger.warning("NOAA Kp-index JSON parse failed: {}", exc)
             return None
 
         raw_val: int | float | str | None = None

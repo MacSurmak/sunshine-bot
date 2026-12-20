@@ -10,7 +10,7 @@ Responsibility:
        and optional precomputed `NicknameSpace` (`.npz`)
     5. Assemble Bot, Dispatcher, outer middleware pipeline, ScreenManager,
        BroadcastService, DigestService, NoteService
-    6. Start optional HealthServer and embedded APScheduler with daily morning digest cron
+    6. Start optional HealthServer and embedded APScheduler with morning/evening digest crons
     7. Run either polling or aiohttp webhook server with clean SIGTERM graceful shutdown
 
 Invariants:
@@ -23,8 +23,7 @@ Dependencies:
     asyncio, dataclasses, pathlib, signal, sys, aiogram, aiohttp, httpx, loguru, bot_core.*.
 
 Extension Point:
-    Register additional Phase 2 feature routers and cron jobs (e.g. evening reminder)
-    alongside `sunshine_router` and `morning_digest`.
+    Register additional feature routers and cron jobs alongside `sunshine_router`.
 """
 
 from __future__ import annotations
@@ -165,8 +164,8 @@ def _load_optional_nickname_space(space_path_str: str) -> NicknameSpace | None:
     try:
         space = load_nickname_space(space_path)
     except SamplerError as exc:
-        logger.error("Failed to load nickname space '{}': {}", space_path, exc)
-        return None
+        msg = f"Corrupted nickname space '{space_path}': {exc}"
+        raise StartupValidationError(msg) from exc
     logger.info("Loaded NicknameSpace from '{}' ({} words)", space_path, space.words.shape[0])
     return space
 
@@ -177,15 +176,15 @@ def _load_optional_world_cities(cities_path_str: str) -> WorldCityCatalog | None
     if not cities_path.is_file():
         logger.warning(
             "World cities catalog not found at '{}' — run `make fetch-cities` to enable "
-            "random GeoNames settlements in morning digests.",
+            "random GeoNames settlements in digests.",
             cities_path,
         )
         return None
     try:
         catalog = load_world_city_catalog(cities_path, include_polar_stations=True)
     except (OSError, ValueError) as exc:
-        logger.error("Failed to load world cities catalog '{}': {}", cities_path, exc)
-        return None
+        msg = f"Corrupted world cities catalog '{cities_path}': {exc}"
+        raise StartupValidationError(msg) from exc
     logger.info(
         "Loaded WorldCityCatalog from '{}' ({} settlements across {} countries)",
         cities_path,

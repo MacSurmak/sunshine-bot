@@ -157,7 +157,7 @@ class DigestSettings(_StrictModel):
 
 
 class ImmichSettings(_StrictModel):
-    """Optional Phase 2A Immich shared-album photo memory settings."""
+    """Optional Immich shared-album photo memory settings."""
 
     enabled: bool = False
     base_url: str = ""

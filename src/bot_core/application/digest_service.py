@@ -63,8 +63,6 @@ from bot_core.application.digest_trace import (
     format_admin_trace_html,
 )
 from bot_core.application.modifier_orchestrator import (
-    MONTHS_GENITIVE_RU,
-    WEEKDAYS_RU,
     DigestPhoto,
     ModifierBundle,
     ModifierKind,
@@ -73,6 +71,7 @@ from bot_core.application.modifier_orchestrator import (
 )
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
+from bot_core.domain.formatting import MONTHS_GENITIVE_RU, WEEKDAYS_RU, JsonValue
 from bot_core.domain.sunshine import (
     ContextNote,
     DailyDigest,
@@ -82,7 +81,6 @@ from bot_core.domain.sunshine import (
 from bot_core.infrastructure.clients.geo import GeoTelemetryClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
-    JsonValue,
     LlmClientError,
     LlmResponse,
     OpenWebUiClient,
@@ -138,8 +136,6 @@ _ALLOWED_TG_TAGS: Final[frozenset[str]] = frozenset(
 )
 _AGENT_PROMPT_NAME: Final[str] = "digest_agent"
 
-_WEEKDAYS_RU: Final[tuple[str, ...]] = WEEKDAYS_RU
-_MONTHS_GENITIVE_RU: Final[tuple[str, ...]] = MONTHS_GENITIVE_RU
 _SEASONS_RU: Final[tuple[str, ...]] = (
     "зима",
     "зима",
@@ -199,8 +195,8 @@ _CORE_AGENT_TOOLS: Final[tuple[ToolSchema, ...]] = (
                     "html_text": {
                         "type": "string",
                         "description": (
-                            "Готовый текст сообщения на русском (140-210 слов, 4-5 абзацев) "
-                            "с базовой строчной разметкой Telegram HTML."
+                            "Готовый текст сообщения на русском языке с базовой строчной "
+                            "разметкой Telegram HTML (читаемые абзацы, без искусственного лимита слов)."
                         ),
                     },
                 },
@@ -352,6 +348,11 @@ def sanitize_telegram_html(raw_text: str) -> str:
     return cleaned.strip()
 
 
+def _ensure_utc(value: datetime) -> datetime:
+    """Normalizes naive datetimes to UTC so `.astimezone(...)` never uses host local TZ."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
 def _reaction_weight_for(reaction: str) -> float:
     if reaction == DigestReaction.HEART.value:
         return HEART_WEIGHT
@@ -379,9 +380,7 @@ def build_sampler_state(
         idx = space.word_to_index.get(digest.base_word)
         if idx is None:
             continue
-        created = digest.created_at
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=UTC)
+        created = _ensure_utc(digest.created_at)
         age_days = max(0.0, (now_utc - created).total_seconds() / _SECONDS_PER_DAY)
         shown_indices.append(idx)
         shown_ages.append(age_days)
@@ -428,7 +427,7 @@ def _format_notes_lines(notes: list[ContextNote]) -> list[str]:
     for note in notes:
         when_parts: list[str] = []
         if note.event_date is not None:
-            note_weekday = _WEEKDAYS_RU[note.event_date.weekday()]
+            note_weekday = WEEKDAYS_RU[note.event_date.weekday()]
             when_parts.append(f"{note.event_date.strftime('%d.%m.%Y')} ({note_weekday})")
         if note.event_time is not None:
             when_parts.append(note.event_time.strftime("%H:%M"))
@@ -450,7 +449,11 @@ def _format_recent_digests_lines(
     lines: list[str] = ["", "Недавние дайджесты и реакции (не повторяй заходы, темы и формулировки):"]
     for item in recent_digests:
         slot_tag = "вечер" if item.digest_type == DigestType.EVENING.value else "утро"
-        item_dt = item.created_at.astimezone(local_tz) if local_tz is not None else item.created_at
+        item_dt = (
+            _ensure_utc(item.created_at).astimezone(local_tz)
+            if local_tz is not None
+            else _ensure_utc(item.created_at)
+        )
         is_today = item_dt.date() == local_today
         today_prefix = "[СЕГОДНЯ УТРОМ — НЕ ПОВТОРЯЙ ЭТИ ТЕМЫ] " if (is_today and slot_tag == "утро") else ""
         snippet = " ".join(item.html_text.split())[:180]
@@ -471,8 +474,8 @@ def _format_factual_context(
     modifier_bundle: ModifierBundle | None = None,
 ) -> str:
     """Assembles the clean Russian factual context for the single-pass digest agent."""
-    weekday = _WEEKDAYS_RU[local_now.weekday()]
-    month_ru = _MONTHS_GENITIVE_RU[local_now.month - 1]
+    weekday = WEEKDAYS_RU[local_now.weekday()]
+    month_ru = MONTHS_GENITIVE_RU[local_now.month - 1]
     season_ru = _SEASONS_RU[local_now.month - 1]
     slot_ru = (
         "Вечерний выпуск (прогноз на завтра, без повторения утренних тем)"
@@ -564,7 +567,7 @@ def _extract_same_day_morning_modifiers(
     """Returns modifier kinds already used in today's morning digest so evening never repeats them."""
     morning_blobs: list[str] = []
     for item in recent_digests:
-        created_local = item.created_at.astimezone(settings.tz)
+        created_local = _ensure_utc(item.created_at).astimezone(settings.tz)
         if created_local.date() == local_today and item.digest_type == DigestType.MORNING.value:
             morning_blobs.append(item.weather_json)
     if not morning_blobs:
@@ -715,8 +718,8 @@ class DigestService:
                 seed=secrets.randbits(63),
             )
         except SamplerError as exc:
-            logger.warning("Nickname sampler failed: {}", exc)
-            return None, candidate_calls
+            msg = f"Nickname sampler failed: {exc}"
+            raise DigestGenerationError(msg) from exc
 
         next_calls = candidate_calls + 1
         for cand in shortlist.candidates:
