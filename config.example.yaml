@@ -54,6 +54,8 @@ digest:
   # Daily morning digest cron time in app.timezone (Europe/Moscow)
   morning_hour: 9
   morning_minute: 0
+  evening_hour: 20
+  evening_minute: 30
   # Precomputed OpenCorpora + Qwen3-Embedding-4B space (.npz, mounted via ./data:/app/data)
   space_path: "data/nicknames_space.npz"
   # Full GeoNames cities500 settlement catalog (.tsv.gz, built via `make fetch-cities`)

@@ -45,11 +45,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.application.digest_service import DigestService
+from bot_core.application.digest_trace import build_progress_body, format_admin_trace_html
 from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
+from bot_core.domain.formatting import format_signed_int
 from bot_core.domain.models import User
-from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
+from bot_core.domain.sunshine import ContextNote, DigestReaction, DigestType, SavedPlace
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
@@ -83,6 +85,7 @@ from bot_core.presentation.keyboards.sunshine_kb import (
     place_levels_kb,
     places_manage_kb,
     post_reaction_kb,
+    test_digest_picker_kb,
     weather_card_kb,
     weather_menu_kb,
     weather_pick_kb,
@@ -92,8 +95,6 @@ from bot_core.presentation.states import NoteAddState, PlaceAddState
 
 router: Final[Router] = Router(name="sunshine")
 _COLLECTION_PAGE_SIZE: Final[int] = 4
-_PROGRESS_MAX_LINES: Final[int] = 30
-_PROGRESS_MAX_CHARS: Final[int] = 3900
 _PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
 
@@ -118,8 +119,8 @@ def _format_weather_card(l10n: LexiconSchema, snap: WeatherSnapshot) -> str:
     )
     return l10n.sunshine.weather_card.format(
         label=html.escape(snap.label),
-        temp=f"{snap.temp_c:+d}",
-        feels_like=f"{snap.feels_like_c:+d}",
+        temp=format_signed_int(snap.temp_c),
+        feels_like=format_signed_int(snap.feels_like_c),
         description=html.escape(snap.description),
         wind=snap.wind_speed_ms,
         wind_advice=_resolve_wind_advice(l10n, snap.wind_advice_key),
@@ -265,38 +266,14 @@ async def _render_notes_list(
     )
 
 
-def _build_progress_body(
-    headline: str,
-    progress_lines: list[str],
-    *,
-    max_chars: int = _PROGRESS_MAX_CHARS,
-) -> str:
-    """Formats headline plus as many recent progress lines as fit within Telegram's limit."""
-    recent = progress_lines[-_PROGRESS_MAX_LINES:]
-    kept: list[str] = []
-    used = len(headline)
-    for line in reversed(recent):
-        extra = (2 if not kept else 1) + len(line)
-        if used + extra > max_chars:
-            break
-        kept.append(line)
-        used += extra
-    if not kept:
-        return headline[:max_chars]
-    kept.reverse()
-    return f"{headline}\n\n" + "\n".join(kept)
-
-
-async def _finalize_profiling_message(
+async def _edit_or_send_profiling(
     *,
     status_msg: Message | None,
     responder: Responder,
     chat_id: int,
-    headline: str,
-    progress_lines: list[str],
+    final_body: str,
 ) -> None:
     """Preserves the live profiling trace permanently in place (falling back to a notice)."""
-    final_body = _build_progress_body(headline, progress_lines)
     if status_msg is not None:
         try:
             await status_msg.edit_text(final_body)
@@ -306,13 +283,35 @@ async def _finalize_profiling_message(
     await responder.send_to(chat_id=chat_id, text=final_body)
 
 
+async def _report_test_digest_failure(
+    *,
+    exc: BaseException,
+    context_label: str,
+    status_msg: Message | None,
+    responder: Responder,
+    chat_id: int,
+    progress_lines: list[str],
+) -> None:
+    logger.exception(context_label)
+    failed_headline = responder.l10n.sunshine.test_digest_failed.format(
+        error=html.escape(str(exc)),
+    )
+    await _edit_or_send_profiling(
+        status_msg=status_msg,
+        responder=responder,
+        chat_id=chat_id,
+        final_body=build_progress_body(failed_headline, progress_lines),
+    )
+
+
 async def _run_admin_test_digest(
     *,
     user: User,
+    digest_type: DigestType,
     digest_service: DigestService,
     responder: Responder,
 ) -> None:
-    """Generates and sends a test digest to the admin with a permanent live profiling log."""
+    """Generates and sends a dry-run test digest to the admin with a full agent trace."""
     started_at = time.monotonic()
     header = responder.l10n.sunshine.test_digest_generating
     status_msg = await responder.send_to(chat_id=user.telegram_id, text=header)
@@ -328,70 +327,64 @@ async def _run_admin_test_digest(
         )
         if status_msg is None:
             return
-        body = _build_progress_body(header, progress_lines)
+        body = build_progress_body(header, progress_lines)
         try:
             await status_msg.edit_text(body)
         except TelegramAPIError as exc:
             logger.debug("Progress edit skipped: {}", exc)
 
     try:
-        result = await digest_service.generate_and_send_digest(
+        result = await digest_service.generate_test_digest(
             user.telegram_id,
+            digest_type=digest_type,
             on_progress=_on_progress,
         )
     except (BotCoreError, SQLAlchemyError) as exc:
-        logger.exception("Manual test digest failed")
-        failed_headline = responder.l10n.sunshine.test_digest_failed.format(
-            error=html.escape(str(exc)),
-        )
-        await _finalize_profiling_message(
+        await _report_test_digest_failure(
+            exc=exc,
+            context_label="Manual test digest failed",
             status_msg=status_msg,
             responder=responder,
             chat_id=user.telegram_id,
-            headline=failed_headline,
             progress_lines=progress_lines,
         )
         return
     except (TelegramAPIError, OSError) as exc:
-        logger.exception("Manual test digest delivery failed")
-        failed_headline = responder.l10n.sunshine.test_digest_failed.format(
-            error=html.escape(str(exc)),
-        )
-        await _finalize_profiling_message(
+        await _report_test_digest_failure(
+            exc=exc,
+            context_label="Manual test digest delivery failed",
             status_msg=status_msg,
             responder=responder,
             chat_id=user.telegram_id,
-            headline=failed_headline,
             progress_lines=progress_lines,
         )
         return
     except ValueError as exc:
-        logger.exception("Manual test digest input failed")
-        failed_headline = responder.l10n.sunshine.test_digest_failed.format(
-            error=html.escape(str(exc)),
-        )
-        await _finalize_profiling_message(
+        await _report_test_digest_failure(
+            exc=exc,
+            context_label="Manual test digest input failed",
             status_msg=status_msg,
             responder=responder,
             chat_id=user.telegram_id,
-            headline=failed_headline,
             progress_lines=progress_lines,
         )
         return
 
-    total_sec = int(time.monotonic() - started_at)
-    summary_text = responder.l10n.sunshine.test_digest_sent.format(
-        base_word=html.escape(result.base_word),
-        display_word=html.escape(result.display_word),
-        source=html.escape(result.word_source),
-        elapsed_sec=total_sec,
+    final_trace = format_admin_trace_html(
+        l10n=responder.l10n,
+        digest_type=result.digest_type,
+        is_test=True,
+        base_word=result.base_word,
+        display_word=result.display_word,
+        word_source=result.word_source,
+        trace=result.trace,
+        slot_time_label=result.slot_time_label,
     )
-    await _finalize_profiling_message(
+    await _edit_or_send_profiling(
         status_msg=status_msg,
         responder=responder,
         chat_id=user.telegram_id,
-        headline=summary_text,
-        progress_lines=progress_lines,
+        final_body=final_trace,
     )
 
 
@@ -1144,15 +1137,25 @@ async def cb_note_done(
     await _render_notes_list(session=session, responder=responder, banner=banner)
 
 
+def _parse_test_digest_slot(raw_args: str | None) -> DigestType | None:
+    token = (raw_args if raw_args is not None else "").strip().casefold()
+    if token in ("morning", "утро", "m", "am"):
+        return DigestType.MORNING
+    if token in ("evening", "вечер", "e", "pm"):
+        return DigestType.EVENING
+    return None
+
+
 @router.message(Command("test_digest"))
 async def cmd_test_digest(
     message: Message,
+    command: CommandObject,
     *,
     user: User,
     digest_service: DigestService,
     responder: Responder,
 ) -> None:
-    """Admin command triggering an immediate morning digest sent to the admin chat."""
+    """Admin command triggering a dry-run morning/evening digest or showing the slot picker."""
     _ = message
     if not user.is_admin:
         await responder.show_screen(
@@ -1162,22 +1165,31 @@ async def cmd_test_digest(
         )
         return
 
+    slot = _parse_test_digest_slot(command.args)
+    if slot is None:
+        await responder.show_screen(
+            responder.l10n.sunshine.test_digest_pick_slot,
+            reply_markup=test_digest_picker_kb(responder.l10n),
+            force_new=True,
+        )
+        return
+
     await _run_admin_test_digest(
         user=user,
+        digest_type=slot,
         digest_service=digest_service,
         responder=responder,
     )
 
 
 @router.callback_query(SunshineCb.filter(F.action == "test_digest"))
-async def cb_test_digest(
+async def cb_test_digest_picker(
     callback: CallbackQuery,
     *,
     user: User,
-    digest_service: DigestService,
     responder: Responder,
 ) -> None:
-    """Admin 1-click callback generating and sending a consecutive test digest."""
+    """Admin callback opening the morning/evening dry-run test digest slot picker."""
     _ = callback
     if not user.is_admin:
         await responder.show_screen(
@@ -1185,9 +1197,55 @@ async def cb_test_digest(
             reply_markup=back_to_main_kb(responder.l10n),
         )
         return
+    await responder.show_screen(
+        responder.l10n.sunshine.test_digest_pick_slot,
+        reply_markup=test_digest_picker_kb(responder.l10n),
+    )
 
+
+@router.callback_query(SunshineCb.filter(F.action == "test_digest_morning"))
+async def cb_test_digest_morning(
+    callback: CallbackQuery,
+    *,
+    user: User,
+    digest_service: DigestService,
+    responder: Responder,
+) -> None:
+    """Admin 1-click callback generating a dry-run morning test digest."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
     await _run_admin_test_digest(
         user=user,
+        digest_type=DigestType.MORNING,
+        digest_service=digest_service,
+        responder=responder,
+    )
+
+
+@router.callback_query(SunshineCb.filter(F.action == "test_digest_evening"))
+async def cb_test_digest_evening(
+    callback: CallbackQuery,
+    *,
+    user: User,
+    digest_service: DigestService,
+    responder: Responder,
+) -> None:
+    """Admin 1-click callback generating a dry-run evening test digest."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+    await _run_admin_test_digest(
+        user=user,
+        digest_type=DigestType.EVENING,
         digest_service=digest_service,
         responder=responder,
     )

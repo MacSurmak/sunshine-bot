@@ -191,34 +191,72 @@ def digest_reaction_kb(
         ],
     ]
     if is_admin:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=l10n.sunshine.btn_test_digest_next,
-                    callback_data=SunshineCb(action="test_digest").pack(),
-                )
-            ]
-        )
+        rows.append(test_digest_slot_row(l10n))
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def post_reaction_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup:
-    """Navigation keyboard shown after reacting to a digest (with 1-click next test for admins)."""
-    row: list[InlineKeyboardButton] = []
-    if is_admin:
-        row.append(
-            InlineKeyboardButton(
-                text=l10n.sunshine.btn_test_digest_next,
-                callback_data=SunshineCb(action="test_digest").pack(),
-            )
-        )
-    row.append(
+def test_digest_slot_row(l10n: LexiconSchema) -> list[InlineKeyboardButton]:
+    """Reusable admin row with morning and evening dry-run test digest buttons."""
+    return [
         InlineKeyboardButton(
-            text=l10n.common.btn_back_main,
-            callback_data=MenuCb(action="main").pack(),
-        )
+            text=l10n.sunshine.btn_test_digest_morning,
+            callback_data=SunshineCb(action="test_digest_morning").pack(),
+        ),
+        InlineKeyboardButton(
+            text=l10n.sunshine.btn_test_digest_evening,
+            callback_data=SunshineCb(action="test_digest_evening").pack(),
+        ),
+    ]
+
+
+def test_digest_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
+    """Keyboard below a dry-run admin test digest (no DB reaction buttons)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            test_digest_slot_row(l10n),
+            [
+                InlineKeyboardButton(
+                    text=l10n.sunshine.btn_weather,
+                    callback_data=SunshineCb(action="weather").pack(),
+                ),
+                InlineKeyboardButton(
+                    text=l10n.common.btn_back_main,
+                    callback_data=MenuCb(action="main").pack(),
+                ),
+            ],
+        ]
     )
-    return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
+def test_digest_picker_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
+    """Slot picker shown when admin runs bare `/test_digest`."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            test_digest_slot_row(l10n),
+            [
+                InlineKeyboardButton(
+                    text=l10n.common.btn_back_main,
+                    callback_data=MenuCb(action="main").pack(),
+                )
+            ],
+        ]
+    )
+
+
+def post_reaction_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup:
+    """Navigation keyboard shown after reacting to a digest (with 1-click tests for admins)."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if is_admin:
+        rows.append(test_digest_slot_row(l10n))
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=l10n.common.btn_back_main,
+                callback_data=MenuCb(action="main").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def collection_kb(

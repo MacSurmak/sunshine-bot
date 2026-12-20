@@ -44,10 +44,14 @@ from bot_core.application.digest_service import (
     DigestDeliveryResult,
     DigestGenerationError,
     DigestService,
-    ProgressCallback,
     build_sampler_state,
     sanitize_telegram_html,
-    strip_rag_citations,
+)
+from bot_core.application.digest_trace import (
+    ProgressCallback,
+    ShortlistBatchRecord,
+    TraceSnapshot,
+    build_progress_body,
 )
 from bot_core.application.modifier_orchestrator import (
     DigestPhoto,
@@ -59,7 +63,7 @@ from bot_core.application.modifier_orchestrator import (
 from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
-from bot_core.domain.sunshine import DailyDigest, DigestReaction, DigestType
+from bot_core.domain.sunshine import DigestReaction, DigestType
 from bot_core.infrastructure.clients.geo import (
     compute_daylight_delta_minutes,
     describe_kp_index,
@@ -92,7 +96,6 @@ from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 from bot_core.lexicon.loader import LexiconRegistry
 from bot_core.presentation.callbacks import PlaceLevelCb
 from bot_core.presentation.handlers.sunshine import (
-    _build_progress_body,
     _run_admin_test_digest,
     cb_digest_reaction,
     cb_note_add,
@@ -167,7 +170,7 @@ def _sample_weather(label: str, temp_c: int = -4) -> WeatherSnapshot:
 def test_strip_rag_citations_removes_brackets_cleanly() -> None:
     """Strips inline `[15]` RAG markers while keeping Telegram HTML intact."""
     raw = "<b>Morning!</b> Peru lost 59% of glacier area [15] since 1962 [2]."
-    assert strip_rag_citations(raw) == "<b>Morning!</b> Peru lost 59% of glacier area since 1962."
+    assert sanitize_telegram_html(raw) == "<b>Morning!</b> Peru lost 59% of glacier area since 1962."
 
 
 def test_sanitize_telegram_html_handles_fences_markdown_and_broken_tags() -> None:
@@ -390,7 +393,7 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
         settings=test_settings,
         nickname_space=space,
     )
-    result = await service.generate_and_send_digest(777, digest_type=DigestType.MORNING)
+    result = await service.generate_test_digest(777, digest_type=DigestType.MORNING)
 
     assert result.base_word == seen_candidates[0]
     assert result.display_word == f"{seen_candidates[0]}!"
@@ -405,16 +408,16 @@ async def test_digest_service_two_pass_loop_world_spot_and_editor(
     assert recorded_flags[2] == (False, False, None)
     mock_screen.push_screen.assert_awaited_once()
 
+    # Dry-run test MUST NOT persist anything to DB
+    assert result.digest_id == 0
     async with db_manager.session_factory() as session:
         repo = SunshineRepository(session)
-        stored = await repo.get_digest_by_id(result.digest_id)
-        assert stored is not None
-        assert stored.base_word == result.base_word
+        assert await repo.list_recent_digests(limit=5) == []
         cooldown = await repo.get_recent_shortlist_words(
             ref_date=datetime.now(tz=test_settings.tz).date(),
             cooldown_days=3,
         )
-        assert result.base_word in cooldown
+        assert len(cooldown) == 0
 
 
 @pytest.mark.asyncio
@@ -468,7 +471,7 @@ async def test_digest_service_fails_fast_on_llm_error(
         nickname_space=space,
     )
     with pytest.raises(DigestGenerationError):
-        await service.generate_and_send_digest(888)
+        await service.generate_test_digest(888)
 
     assert mock_llm.complete.await_count >= 3
     mock_screen.push_screen.assert_not_awaited()
@@ -595,7 +598,7 @@ async def test_digest_service_retries_transient_llm_missing_tool_and_empty_write
         settings=test_settings,
         nickname_space=space,
     )
-    result = await service.generate_and_send_digest(889)
+    result = await service.generate_test_digest(889)
 
     assert result.base_word == seen_candidates[0]
     assert "Воробьёвых горах" in result.html_text
@@ -850,7 +853,7 @@ async def test_digest_service_uses_native_searxng_tool_without_legacy_web_search
         nickname_space=space,
         searxng_client=mock_searxng,
     )
-    result = await service.generate_and_send_digest(890)
+    result = await service.generate_test_digest(890)
     assert "Воробьёвых горах" in result.html_text
     mock_searxng.search.assert_awaited_once_with("earth observation satellite news")
 
@@ -1189,7 +1192,7 @@ async def test_digest_omits_duplicate_world_city_tool_reports_progress_and_seaso
     async def on_progress(msg: str) -> None:
         stages.append(msg)
 
-    result = await service.generate_and_send_digest(5050, on_progress=on_progress)
+    result = await service.generate_test_digest(5050, on_progress=on_progress)
     assert result.display_word in result.html_text
     assert all("get_random_world_city_weather" not in names for names in captured_tool_names)
     assert any("сезон:" in prompt for prompt in captured_user_prompts)
@@ -1197,7 +1200,7 @@ async def test_digest_omits_duplicate_world_city_tool_reports_progress_and_seaso
     assert any("Дайджест готов" in stage for stage in stages)
 
     # Scheduled morning cron broadcasts to all active authorized users (including user 5050)
-    await service.run_scheduled_morning_digest()
+    await service.run_scheduled_digest(DigestType.MORNING)
     assert mock_screen.push_screen.await_count == 2
 
 
@@ -1282,25 +1285,43 @@ async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in
     async def fake_generate(
         telegram_id: int,
         *,
+        digest_type: DigestType = DigestType.MORNING,
         on_progress: ProgressCallback | None = None,
     ) -> DigestDeliveryResult:
         assert telegram_id == 777
+        assert digest_type is DigestType.MORNING
         if on_progress is not None:
             await on_progress("Собрал погоду")
             await on_progress("Модификаторы: фото Immich")
         return DigestDeliveryResult(
-            digest_id=1,
+            digest_id=0,
+            digest_type=digest_type,
             base_word="компас",
             display_word="Компас мой",
             word_source="explore",
             html_text="Доброе утро!",
+            trace=TraceSnapshot(
+                elapsed_sec=3,
+                steps=(
+                    "• <code>1с</code> · Собрал погоду",
+                    "• <code>2с</code> · Модификаторы: фото Immich",
+                ),
+                shortlist_batches=(
+                    ShortlistBatchRecord(
+                        batch_index=1,
+                        items=(("компас", "explore"), ("маяк", "taste")),
+                    ),
+                ),
+            ),
+            slot_time_label="09:00",
         )
 
     digest_service = MagicMock(spec=DigestService)
-    digest_service.generate_and_send_digest = AsyncMock(side_effect=fake_generate)
+    digest_service.generate_test_digest = AsyncMock(side_effect=fake_generate)
 
     await _run_admin_test_digest(
         user=admin_user,
+        digest_type=DigestType.MORNING,
         digest_service=digest_service,
         responder=responder,
     )
@@ -1428,8 +1449,7 @@ async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id
         modifier_orchestrator=mock_orchestrator,
     )
 
-    result = await service.generate_and_send_digest(6060)
-    assert "летний снимок" in result.html_text
+    await service.run_scheduled_digest(DigestType.MORNING)
     expected_image_part = {
         "type": "image_url",
         "image_url": {"url": "data:image/jpeg;base64,/9j/UEhPVE8="},
@@ -1444,16 +1464,17 @@ async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id
     mock_screen.push_screen.assert_awaited_once()
 
     async with db_manager.session_factory() as session:
-        stored = await session.get(DailyDigest, result.digest_id)
-        assert stored is not None
-        parsed_weather = json.loads(stored.weather_json)
+        recent = await SunshineRepository(session).list_recent_digests(limit=5)
+        assert len(recent) == 1
+        assert "летний снимок" in recent[0].html_text
+        parsed_weather = json.loads(recent[0].weather_json)
         assert parsed_weather["immich_asset_id"] == "asset-xyz-123"
 
 
 def test_build_progress_body_respects_telegram_char_limit() -> None:
     """Truncates oldest progress lines so edit_text never exceeds Telegram's 4096-char limit."""
     lines = [f"• {idx}с · " + ("x" * 180) for idx in range(30)]
-    body = _build_progress_body("Headline", lines, max_chars=600)
+    body = build_progress_body("Headline", lines, max_chars=600)
     assert len(body) <= 600
     assert body.startswith("Headline")
     assert "• 29с ·" in body
@@ -1606,7 +1627,7 @@ async def test_scheduled_morning_digest_broadcasts_identical_content_to_admin_an
         modifier_orchestrator=mock_orchestrator,
     )
 
-    await service.run_scheduled_morning_digest()
+    await service.run_scheduled_digest(DigestType.MORNING)
 
     # LLM and modifier pre-fetch must run strictly ONCE for both recipients.
     assert mock_llm.complete.await_count == 2
@@ -1879,11 +1900,9 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
         nickname_space=space,
         modifier_orchestrator=mock_orchestrator,
     )
-    await service.generate_and_send_digest(9090)
+    await service.generate_test_digest(9090)
 
-    # AQI must NOT be fetched for Noyabrsk, and orchestrator must receive current_snap=None
-    mock_weather.get_air_quality.assert_not_awaited()
-    assert mock_orchestrator.prefetch_bundle.await_args is not None
-    assert mock_orchestrator.prefetch_bundle.await_args.kwargs["current_snap"] is None
-    assert "Текущее местонахождение: погода временно недоступна." in seen_user_prompts[0]
+    # Noyabrsk still receives equal telemetry (including AQI), while current location is NOT substituted
+    mock_weather.get_air_quality.assert_awaited_once()
+    assert "Текущее местонахождение (Текущая погода на сегодня): данные временно недоступны." in seen_user_prompts[0]
     assert "Ноябрьск" in seen_user_prompts[0]

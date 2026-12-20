@@ -34,6 +34,8 @@ from typing import Final
 import httpx
 from loguru import logger
 
+from bot_core.domain.formatting import format_climate_comparison, format_temp_c
+
 type _JsonScalar = str | int | float | bool | None
 type _JsonValue = _JsonScalar | list[_JsonValue] | dict[str, _JsonValue]
 
@@ -60,12 +62,11 @@ class ClimateAnomalySnapshot:
 
     def to_fact_line(self, location_label: str) -> str:
         """Formats a concise Russian factual line for the LLM context."""
-        sign = "+" if self.delta_c >= 0 else ""
-        direction = "теплее" if self.delta_c >= 0 else "холоднее"
+        comparison = format_climate_comparison(self.delta_c)
         return (
             f"Климатическая норма для «{location_label}» ({self.period_label}): "
-            f"среднесуточная норма {self.normal_temp_c:+.1f}°C; сейчас {self.current_temp_c:+.0f}°C "
-            f"({sign}{self.delta_c:.1f}°C, {direction} 30-летней нормы)"
+            f"среднесуточная норма {format_temp_c(self.normal_temp_c, decimals=1)}; "
+            f"факт/прогноз {format_temp_c(self.current_temp_c, decimals=0)} ({comparison})"
         )
 
 
@@ -81,9 +82,12 @@ class HistoricalDayWeather:
 
     def to_russian_summary(self) -> str:
         """Formats concise Russian historical weather metrics for LLM context."""
-        parts: list[str] = [f"средняя {self.temp_mean_c:+.1f}°C"]
+        parts: list[str] = [f"средняя {format_temp_c(self.temp_mean_c, decimals=1)}"]
         if self.temp_max_c is not None and self.temp_min_c is not None:
-            parts.append(f"от {self.temp_min_c:+.1f}°C до {self.temp_max_c:+.1f}°C")
+            parts.append(
+                f"от {format_temp_c(self.temp_min_c, decimals=1)} "
+                f"до {format_temp_c(self.temp_max_c, decimals=1)}"
+            )
         if self.precipitation_mm is not None and self.precipitation_mm > 0.0:
             parts.append(f"осадки {self.precipitation_mm:.1f} мм")
         return ", ".join(parts)

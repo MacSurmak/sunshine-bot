@@ -23,16 +23,11 @@ from __future__ import annotations
 import asyncio
 import signal
 import sys
-from pathlib import Path
 
 import httpx
-from aiogram import Bot
-from aiogram.client.default import DefaultBotProperties
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.client.telegram import TelegramAPIServer
-from aiogram.enums import ParseMode
 from loguru import logger
 
+from bot_core.bootstrap import build_bot, resolve_locales_dir
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
 from bot_core.infrastructure.crypto.fernet import FernetVault
@@ -44,34 +39,13 @@ from bot_core.logging_setup import configure_logging
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 
-def _resolve_locales_dir() -> Path:
-    """Resolves the locales directory cleanly regardless of current working directory."""
-    cwd_locales = Path("locales")
-    if cwd_locales.is_dir():
-        return cwd_locales
-    return Path(__file__).resolve().parents[2] / "locales"
-
-
-def _build_bot(settings: Settings) -> Bot:
-    """Creates the aiogram Bot, routing via Local Bot API when configured."""
-    token = settings.secrets.bot_token.get_secret_value()
-    defaults = DefaultBotProperties(parse_mode=ParseMode.HTML)
-    local_url = settings.telegram.local_api_url
-    if local_url:
-        session = AiohttpSession(
-            api=TelegramAPIServer.from_base(local_url, is_local=True),
-        )
-        return Bot(token=token, session=session, default=defaults)
-    return Bot(token=token, default=defaults)
-
-
 async def run_scheduler(settings: Settings) -> None:
     """Bootstraps DB, Redis, Bot, ScreenManager, and APScheduler until SIGTERM."""
     configure_logging(settings.app.log_level, log_file=settings.app.log_file)
     logger.info("Starting standalone scheduler worker for {}", settings.app.name)
 
     lexicon = load_lexicon(
-        _resolve_locales_dir(),
+        resolve_locales_dir(),
         languages=settings.telegram.supported_languages,
         default_language=settings.telegram.default_language,
     )
@@ -94,7 +68,7 @@ async def run_scheduler(settings: Settings) -> None:
     await db_manager.verify_connectivity()
     await redis_manager.verify_connectivity()
 
-    bot = _build_bot(settings)
+    bot = build_bot(settings)
     screen_manager = ScreenManager(
         bot=bot,
         redis_client=redis_manager.client,

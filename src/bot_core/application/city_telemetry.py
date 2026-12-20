@@ -1,0 +1,305 @@
+"""Unified equal-telemetry collector for all cities mentioned in a digest.
+
+Responsibility:
+    After modifiers are chosen, builds the unified list of all mentioned cities
+    (saved DB places + optional `world_city` + optional `immich_memory` city)
+    and concurrently fetches identical telemetry for every city:
+    - Morning slot: live current weather + AQI + today's daylight delta + optional
+      30-year climate anomaly (when `climate_anomaly` modifier is active).
+    - Evening slot: tomorrow's forecast (`/data/2.5/forecast`) + AQI + tomorrow's
+      daylight delta + optional 30-year climate anomaly against tomorrow's mean.
+    - Planetary NOAA Kp-index fetched once per run.
+
+Invariants:
+    - Equal treatment: every city in the unified list receives the same full set
+      of weather, AQI, daylight delta, and climate-anomaly queries.
+    - Never substitutes another city when the `current` location fails weather fetch.
+    - Zero `+0°C` / `-0°C` formatting artifacts (delegated to `domain.formatting`).
+
+Dependencies:
+    asyncio, dataclasses, datetime, typing, loguru,
+    bot_core.application.modifier_orchestrator, bot_core.domain.*,
+    bot_core.infrastructure.clients.*.
+
+Extension Point:
+    Add new per-city meteorological/geophysical signals inside `_fetch_single_city`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from datetime import date, timedelta
+from typing import Final
+
+from loguru import logger
+
+from bot_core.application.modifier_orchestrator import CityTarget
+from bot_core.domain.formatting import format_climate_comparison, format_temp_c
+from bot_core.domain.sunshine import DigestType, SavedPlace
+from bot_core.infrastructure.clients.geo import (
+    GeoTelemetryClient,
+    compute_daylight_delta_minutes,
+    describe_kp_index,
+)
+from bot_core.infrastructure.clients.modifiers import (
+    ClimateAnomalyClient,
+    ClimateAnomalySnapshot,
+)
+from bot_core.infrastructure.clients.openweather import (
+    OpenWeatherClient,
+    TomorrowForecast,
+    WeatherClientError,
+    WeatherSnapshot,
+)
+
+_COORD_DEDUP_DEG: Final[float] = 0.15
+
+
+@dataclass(frozen=True)
+class UnifiedCityTelemetry:
+    """Complete equal telemetry bundle for one city mentioned in a digest."""
+
+    target: CityTarget
+    weather_line: str
+    lat: float | None
+    lon: float | None
+    aqi_label: str | None
+    daylight_delta_min: int | None
+    climate_anomaly: ClimateAnomalySnapshot | None
+
+    def to_prompt_line(self) -> str:
+        """Formats all available telemetry for this city into a single clean Russian line."""
+        parts: list[str] = [self.weather_line]
+        if self.target.extra_meta:
+            parts.append(self.target.extra_meta)
+        if self.aqi_label is not None:
+            parts.append(f"воздух: {self.aqi_label}")
+        if self.daylight_delta_min is not None and self.daylight_delta_min != 0:
+            sign = "+" if self.daylight_delta_min > 0 else ""
+            parts.append(f"световой день: {sign}{self.daylight_delta_min} мин к предыдущему дню")
+        if self.climate_anomaly is not None:
+            cmp_text = format_climate_comparison(self.climate_anomaly.delta_c)
+            parts.append(
+                f"норма {self.climate_anomaly.period_label}: "
+                f"{format_temp_c(self.climate_anomaly.normal_temp_c, decimals=1)} ({cmp_text})"
+            )
+        return "; ".join(parts)
+
+
+@dataclass(frozen=True)
+class UnifiedWeatherContext:
+    """Bundled equal telemetry for all mentioned cities plus planetary Kp-index."""
+
+    current_city: UnifiedCityTelemetry | None
+    other_cities: tuple[UnifiedCityTelemetry, ...]
+    kp_index: float | None
+    digest_type: DigestType
+    target_date: date
+
+    @property
+    def all_cities(self) -> tuple[UnifiedCityTelemetry, ...]:
+        """Returns all cities with successfully fetched weather in display order."""
+        if self.current_city is None:
+            return self.other_cities
+        return (self.current_city, *self.other_cities)
+
+    def format_prompt_lines(self) -> list[str]:
+        """Formats the unified weather/forecast section for the LLM user prompt."""
+        horizon_label = (
+            "Прогноз погоды на завтра"
+            if self.digest_type is DigestType.EVENING
+            else "Текущая погода на сегодня"
+        )
+        lines: list[str] = []
+        if self.current_city is not None:
+            lines.append(f"Текущее местонахождение — {horizon_label} (главный фокус):")
+            lines.append(f"- {self.current_city.to_prompt_line()}")
+        else:
+            lines.append(f"Текущее местонахождение ({horizon_label}): данные временно недоступны.")
+
+        if self.other_cities:
+            lines.append("")
+            lines.append(
+                f"Остальные упомянутые города — {horizon_label} (равноправная телеметрия):"
+            )
+            lines.extend(f"- {city.to_prompt_line()}" for city in self.other_cities)
+
+        if self.kp_index is not None:
+            lines.append("")
+            lines.append(f"Геомагнитная обстановка: {describe_kp_index(self.kp_index)}")
+        return lines
+
+
+def _is_near_existing(target: CityTarget, existing: list[CityTarget]) -> bool:
+    if target.lat is None or target.lon is None:
+        return False
+    return any(
+        item.lat is not None
+        and item.lon is not None
+        and abs(item.lat - target.lat) < _COORD_DEDUP_DEG
+        and abs(item.lon - target.lon) < _COORD_DEDUP_DEG
+        for item in existing
+    )
+
+
+def build_unified_city_targets(
+    places: list[SavedPlace],
+    extra_cities: tuple[CityTarget, ...],
+) -> list[CityTarget]:
+    """Combines DB saved places with modifier-introduced cities (`world_city`, `immich_memory`)."""
+    targets: list[CityTarget] = []
+    for place in places:
+        targets.append(
+            CityTarget(
+                label=place.name,
+                lat=place.lat,
+                lon=place.lon,
+                query_city=place.query_city,
+                role="current" if place.is_current else "saved",
+            )
+        )
+    for extra in extra_cities:
+        if extra.role == "immich_memory" and _is_near_existing(extra, targets):
+            continue
+        targets.append(extra)
+    return targets
+
+
+async def _fetch_weather_or_forecast(
+    *,
+    weather_client: OpenWeatherClient,
+    target: CityTarget,
+    digest_type: DigestType,
+    weather_date: date,
+) -> WeatherSnapshot | TomorrowForecast:
+    if digest_type is DigestType.EVENING:
+        if target.lat is not None and target.lon is not None:
+            return await weather_client.get_tomorrow_forecast_by_coords(
+                lat=target.lat,
+                lon=target.lon,
+                target_date=weather_date,
+                label=target.label,
+            )
+        query = target.query_city if target.query_city else target.label
+        return await weather_client.get_tomorrow_forecast_by_city(
+            query,
+            target_date=weather_date,
+            label=target.label,
+        )
+    if target.lat is not None and target.lon is not None:
+        return await weather_client.get_by_coords(
+            lat=target.lat,
+            lon=target.lon,
+            label=target.label,
+        )
+    query = target.query_city if target.query_city else target.label
+    return await weather_client.get_by_city(query, label=target.label)
+
+
+async def _fetch_single_city(
+    *,
+    target: CityTarget,
+    digest_type: DigestType,
+    weather_date: date,
+    weather_client: OpenWeatherClient,
+    climate_client: ClimateAnomalyClient | None,
+    include_climate_anomaly: bool,
+) -> UnifiedCityTelemetry | None:
+    try:
+        wx = await _fetch_weather_or_forecast(
+            weather_client=weather_client,
+            target=target,
+            digest_type=digest_type,
+            weather_date=weather_date,
+        )
+    except WeatherClientError as exc:
+        logger.warning("Unified telemetry weather skipped for '{}': {}", target.label, exc)
+        return None
+
+    lat = wx.lat if wx.lat is not None else target.lat
+    lon = wx.lon if wx.lon is not None else target.lon
+    ref_temp_c = float(wx.temp_mean_c) if isinstance(wx, TomorrowForecast) else float(wx.temp_c)
+
+    aqi_task = (
+        weather_client.get_air_quality(lat=lat, lon=lon)
+        if lat is not None and lon is not None
+        else asyncio.sleep(0, result=None)
+    )
+    climate_task = (
+        climate_client.get_temperature_anomaly(
+            lat=lat,
+            lon=lon,
+            target_date=weather_date,
+            current_temp_c=ref_temp_c,
+        )
+        if include_climate_anomaly and climate_client is not None and lat is not None and lon is not None
+        else asyncio.sleep(0, result=None)
+    )
+    aqi_res, climate_res = await asyncio.gather(aqi_task, climate_task, return_exceptions=True)
+
+    aqi_label = aqi_res if isinstance(aqi_res, str) else None
+    climate_anomaly = climate_res if isinstance(climate_res, ClimateAnomalySnapshot) else None
+    daylight_delta_min = (
+        compute_daylight_delta_minutes(lat, weather_date) if lat is not None else None
+    )
+
+    return UnifiedCityTelemetry(
+        target=target,
+        weather_line=wx.to_prompt_line(),
+        lat=lat,
+        lon=lon,
+        aqi_label=aqi_label,
+        daylight_delta_min=daylight_delta_min,
+        climate_anomaly=climate_anomaly,
+    )
+
+
+async def collect_unified_weather_context(
+    *,
+    targets: list[CityTarget],
+    digest_type: DigestType,
+    local_today: date,
+    weather_client: OpenWeatherClient,
+    geo_client: GeoTelemetryClient | None,
+    climate_client: ClimateAnomalyClient | None,
+    include_climate_anomaly: bool,
+) -> UnifiedWeatherContext:
+    """Concurrently collects identical full telemetry for every city in `targets` plus Kp-index."""
+    weather_date = local_today + timedelta(days=1) if digest_type is DigestType.EVENING else local_today
+    city_tasks = [
+        _fetch_single_city(
+            target=target,
+            digest_type=digest_type,
+            weather_date=weather_date,
+            weather_client=weather_client,
+            climate_client=climate_client,
+            include_climate_anomaly=include_climate_anomaly,
+        )
+        for target in targets
+    ]
+    kp_task = geo_client.get_latest_kp_index() if geo_client is not None else asyncio.sleep(0, result=None)
+    raw_results = await asyncio.gather(*city_tasks, kp_task, return_exceptions=True)
+
+    city_raw = raw_results[:-1]
+    kp_raw = raw_results[-1]
+    kp_index = kp_raw if isinstance(kp_raw, float) else None
+
+    current_city: UnifiedCityTelemetry | None = None
+    other_cities: list[UnifiedCityTelemetry] = []
+    for target, item in zip(targets, city_raw, strict=True):
+        if isinstance(item, UnifiedCityTelemetry):
+            if target.role == "current" and current_city is None:
+                current_city = item
+            else:
+                other_cities.append(item)
+        elif isinstance(item, BaseException):
+            logger.warning("Unexpected unified telemetry error for '{}': {}", target.label, item)
+
+    return UnifiedWeatherContext(
+        current_city=current_city,
+        other_cities=tuple(other_cities),
+        kp_index=kp_index,
+        digest_type=digest_type,
+        target_date=weather_date,
+    )

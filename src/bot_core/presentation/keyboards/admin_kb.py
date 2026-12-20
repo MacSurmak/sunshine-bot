@@ -28,8 +28,9 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from bot_core.domain.enums import AuthMode
 from bot_core.domain.models import Invite, User
 from bot_core.lexicon.schema import LexiconSchema
-from bot_core.presentation.callbacks import AdminCb, MenuCb, SunshineCb
+from bot_core.presentation.callbacks import AdminCb, MenuCb
 from bot_core.presentation.keyboards.paginator import build_pagination_row
+from bot_core.presentation.keyboards.sunshine_kb import test_digest_slot_row
 
 ADMIN_USERS_PAGE_SCOPE: Final[str] = "admin_users"
 _TOKEN_PREVIEW_LEN: Final[int] = 10
@@ -72,11 +73,8 @@ def admin_panel_kb(
                     text=l10n.admin.btn_broadcast,
                     callback_data=AdminCb(action="broadcast").pack(),
                 ),
-                InlineKeyboardButton(
-                    text=l10n.sunshine.btn_test_digest,
-                    callback_data=SunshineCb(action="test_digest").pack(),
-                ),
             ],
+            test_digest_slot_row(l10n),
             [
                 InlineKeyboardButton(
                     text=l10n.common.btn_back_main,
