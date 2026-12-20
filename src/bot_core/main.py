@@ -257,6 +257,7 @@ def _build_sunshine_bundle(
         geo_client=geo_client,
         searxng_client=searxng_client,
         modifier_orchestrator=modifier_orchestrator,
+        climate_client=climate_client,
     )
     return _SunshineBundle(
         openweather_client=openweather_client,

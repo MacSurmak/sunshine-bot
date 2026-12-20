@@ -90,6 +90,7 @@ from bot_core.infrastructure.clients.llm import (
     make_tool_result_message,
     make_user_message,
 )
+from bot_core.infrastructure.clients.modifiers import ClimateAnomalyClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.clients.searxng import SearxngClient, SearxngClientError
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
@@ -591,6 +592,7 @@ class DigestService:
         geo_client: GeoTelemetryClient | None = None,
         searxng_client: SearxngClient | None = None,
         modifier_orchestrator: ModifierOrchestrator | None = None,
+        climate_client: ClimateAnomalyClient | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._weather = weather_client
@@ -602,6 +604,7 @@ class DigestService:
         self._geo = geo_client
         self._searxng = searxng_client
         self._modifiers = modifier_orchestrator
+        self._climate = climate_client
 
     def resolve_reference_time(
         self,
@@ -1058,11 +1061,9 @@ class DigestService:
             if digest_type is DigestType.EVENING
             else frozenset()
         )
-        has_any_coords = any(p.lat is not None and p.lon is not None for p in places)
         if self._modifiers is not None:
             await trace.emit(l10n.sunshine.progress_modifiers_loading)
             modifier_bundle = await self._modifiers.prefetch_bundle(
-                has_any_coords=has_any_coords,
                 target_date=local_today,
                 recent_weather_json=[item.weather_json for item in recent_digests],
                 exclude_kinds=exclude_kinds,
@@ -1075,9 +1076,6 @@ class DigestService:
 
         # Step 2: Assemble unified city list (saved + world_city + immich) and fetch equal telemetry.
         extra_cities = modifier_bundle.extra_cities if modifier_bundle is not None else ()
-        include_climate = (
-            modifier_bundle.include_climate_anomaly if modifier_bundle is not None else False
-        )
         city_targets = build_unified_city_targets(places, extra_cities)
         city_names = ", ".join(target.label for target in city_targets)
         await trace.emit(
@@ -1086,15 +1084,13 @@ class DigestService:
                 cities=city_names,
             )
         )
-        climate_client = self._modifiers.climate_client if self._modifiers is not None else None
         weather_ctx = await collect_unified_weather_context(
             targets=city_targets,
             digest_type=digest_type,
             local_today=local_today,
             weather_client=self._weather,
             geo_client=self._geo,
-            climate_client=climate_client,
-            include_climate_anomaly=include_climate,
+            climate_client=self._climate,
         )
 
         base_state = (

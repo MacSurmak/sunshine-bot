@@ -204,7 +204,6 @@ async def _fetch_single_city(
     weather_date: date,
     weather_client: OpenWeatherClient,
     climate_client: ClimateAnomalyClient | None,
-    include_climate_anomaly: bool,
 ) -> UnifiedCityTelemetry | None:
     try:
         wx = await _fetch_weather_or_forecast(
@@ -233,7 +232,7 @@ async def _fetch_single_city(
             target_date=weather_date,
             current_temp_c=ref_temp_c,
         )
-        if include_climate_anomaly and climate_client is not None and lat is not None and lon is not None
+        if climate_client is not None and lat is not None and lon is not None
         else asyncio.sleep(0, result=None)
     )
     aqi_res, climate_res = await asyncio.gather(aqi_task, climate_task, return_exceptions=True)
@@ -263,7 +262,6 @@ async def collect_unified_weather_context(
     weather_client: OpenWeatherClient,
     geo_client: GeoTelemetryClient | None,
     climate_client: ClimateAnomalyClient | None,
-    include_climate_anomaly: bool,
 ) -> UnifiedWeatherContext:
     """Concurrently collects identical full telemetry for every city in `targets` plus Kp-index."""
     weather_date = local_today + timedelta(days=1) if digest_type is DigestType.EVENING else local_today
@@ -274,7 +272,6 @@ async def collect_unified_weather_context(
             weather_date=weather_date,
             weather_client=weather_client,
             climate_client=climate_client,
-            include_climate_anomaly=include_climate_anomaly,
         )
         for target in targets
     ]

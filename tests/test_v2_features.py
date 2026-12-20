@@ -38,6 +38,7 @@ from bot_core.domain.formatting import (
 )
 from bot_core.domain.sunshine import DigestType, SavedPlace
 from bot_core.infrastructure.clients.geo import WorldCity, WorldCityCatalog
+from bot_core.infrastructure.clients.immich import ImmichClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     LlmResponse,
@@ -242,7 +243,6 @@ async def test_unified_city_telemetry_fetches_climate_anomaly_for_every_city() -
         weather_client=mock_weather,
         geo_client=None,
         climate_client=mock_climate,
-        include_climate_anomaly=True,
     )
     assert len(ctx.all_cities) == 4
     assert mock_weather.get_air_quality.await_count == 4
@@ -266,13 +266,14 @@ def test_evening_modifier_selection_excludes_morning_kinds() -> None:
     )
     orchestrator = ModifierOrchestrator(
         world_cities=WorldCityCatalog({"AR": (city,)}),
-        climate_client=MagicMock(spec=ClimateAnomalyClient),
+        immich_client=MagicMock(spec=ImmichClient),
+        immich_album_id='album-1',
         search_enabled=True,
         min_modifiers=2,
         max_modifiers=2,
     )
-    available = orchestrator.available_modifiers(has_any_coords=True)
-    morning_used = frozenset({ModifierKind.CLIMATE_ANOMALY, ModifierKind.EARTH_NEWS})
+    available = orchestrator.available_modifiers()
+    morning_used = frozenset({ModifierKind.WORLD_CITY, ModifierKind.EARTH_NEWS})
     picked = orchestrator.select_modifiers(
         available=available,
         recent_sets=[morning_used],
