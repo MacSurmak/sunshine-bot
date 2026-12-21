@@ -3,25 +3,27 @@
 Responsibility:
     Converts composer prose containing basic Telegram inline HTML and standalone
     `[[section:<id>]]` markers into typed `aiogram` `InputRichMessage` blocks,
-    and constructs native tables, maps, photo/slideshow carousels, and collapsible
-    `<details>` sections without any legacy `sendMessage` fallback.
+    inserting thin native `InputRichBlockDivider` separators between semantic
+    sections, and constructs native maps, photo/slideshow carousels with captions,
+    and collapsible `<details>` sections without any legacy `sendMessage` fallback.
 
 Invariants:
     - All `RichText` and `InputRichBlock` nodes are constructed via typed `aiogram`
-      Pydantic models (`InputRichBlockParagraph`, `InputRichBlockTable`,
+      Pydantic models (`InputRichBlockParagraph`, `InputRichBlockDivider`,
       `InputRichBlockMap`, `InputRichBlockPhoto`, `InputRichBlockSlideshow`,
       `InputRichBlockDetails`).
     - Every produced `RichSection` is guaranteed to appear in the output: sections
       referenced via `[[section:<id>]]` are placed inline; any omitted sections are
       appended cleanly at the end; unknown markers are stripped.
+    - Never emits leading, trailing, or consecutive `InputRichBlockDivider` blocks.
     - Zero `Any`, zero `object`, zero module-level mutable state.
 
 Dependencies:
     collections.abc, html.parser, re, typing, aiogram.types,
-    bot_core.application.pipeline.artifacts, bot_core.domain.formatting.
+    bot_core.application.pipeline.artifacts.
 
 Extension Point:
-    Add new rich block builders (e.g. `InputRichBlockList`, `InputRichBlockDivider`)
+    Add new rich block builders (e.g. `InputRichBlockList`, `InputRichBlockSectionHeading`)
     here for future modifiers.
 """
 
@@ -36,6 +38,7 @@ from aiogram.types import (
     BufferedInputFile,
     InputMediaPhoto,
     InputRichBlockDetails,
+    InputRichBlockDivider,
     InputRichBlockMap,
     InputRichBlockParagraph,
     InputRichBlockPhoto,
@@ -152,6 +155,12 @@ def _text_chunk_to_paragraphs(chunk: str) -> list[InputRichBlockParagraph]:
     return paragraphs
 
 
+def _append_divider_if_needed(blocks: list[InputRichBlockUnion]) -> None:
+    """Appends one `InputRichBlockDivider` unless `blocks` is empty or already ends with one."""
+    if blocks and not isinstance(blocks[-1], InputRichBlockDivider):
+        blocks.append(InputRichBlockDivider())
+
+
 def strip_section_markers(composer_text: str) -> str:
     """Removes `[[section:<id>]]` markers for clean plain/HTML preview persistence in DB."""
     without_markers = _SECTION_MARKER_RE.sub("", composer_text)
@@ -163,26 +172,47 @@ def build_rich_digest(
     composer_text: str,
     sections: Sequence[RichSection],
 ) -> InputRichMessage:
-    """Assembles composer prose and inline `RichSection`s into a single `InputRichMessage`."""
+    """Assembles composer prose, inline `RichSection`s, and thin dividers into `InputRichMessage`."""
     section_map: dict[str, RichSection] = {sec.section_id: sec for sec in sections}
     placed_ids: set[str] = set()
     blocks: list[InputRichBlockUnion] = []
+    after_section = False
 
     cursor = 0
     for match in _SECTION_MARKER_RE.finditer(composer_text):
-        before = composer_text[cursor : match.start()]
-        blocks.extend(_text_chunk_to_paragraphs(before))
+        before_paras = _text_chunk_to_paragraphs(composer_text[cursor : match.start()])
         section_id = match.group(1)
         section = section_map.get(section_id)
-        if section is not None and section_id not in placed_ids:
+        is_valid_section = section is not None and section_id not in placed_ids
+
+        if before_paras:
+            if after_section:
+                _append_divider_if_needed(blocks)
+            if is_valid_section and len(before_paras) > 1:
+                blocks.extend(before_paras[:-1])
+                _append_divider_if_needed(blocks)
+                blocks.append(before_paras[-1])
+            else:
+                blocks.extend(before_paras)
+            after_section = False
+
+        if is_valid_section and section is not None:
+            if not before_paras and after_section:
+                _append_divider_if_needed(blocks)
             blocks.extend(section.blocks)
             placed_ids.add(section_id)
+            after_section = True
         cursor = match.end()
 
-    blocks.extend(_text_chunk_to_paragraphs(composer_text[cursor:]))
+    trailing_paras = _text_chunk_to_paragraphs(composer_text[cursor:])
+    if trailing_paras:
+        if after_section:
+            _append_divider_if_needed(blocks)
+        blocks.extend(trailing_paras)
 
     for section in sections:
         if section.section_id not in placed_ids:
+            _append_divider_if_needed(blocks)
             blocks.extend(section.blocks)
             placed_ids.add(section.section_id)
 
@@ -191,7 +221,6 @@ def build_rich_digest(
         raise ValueError(msg)
 
     return InputRichMessage(blocks=blocks)
-
 
 
 def build_map_block(
@@ -211,6 +240,8 @@ def build_map_block(
 
 def build_photo_or_slideshow_block(
     assets: Sequence[MediaAsset],
+    *,
+    slideshow_caption: str = "",
 ) -> InputRichBlockPhoto | InputRichBlockSlideshow:
     """Builds a single `InputRichBlockPhoto` or swipeable `InputRichBlockSlideshow` carousel."""
     if not assets:
@@ -228,7 +259,10 @@ def build_photo_or_slideshow_block(
     ]
     if len(photo_blocks) == 1:
         return photo_blocks[0]
-    return InputRichBlockSlideshow(blocks=list(photo_blocks))
+    return InputRichBlockSlideshow(
+        blocks=list(photo_blocks),
+        caption=RichBlockCaption(text=slideshow_caption) if slideshow_caption else None,
+    )
 
 
 def build_details_block(
