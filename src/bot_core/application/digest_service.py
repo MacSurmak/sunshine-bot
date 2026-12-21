@@ -11,7 +11,7 @@ Responsibility:
        without any modifier-specific branches in this service.
     3. Executes the final `DigestComposer` LLM loop with a 100% static system
        prompt (`prompts/composer.md`), zero verbatim past digest texts, blind
-       nickname sampling (`get_nickname_candidates`), optional `search_web`, and
+       nickname sampling (`get_nickname_candidates`) and
        `submit_digest`.
     4. Assembles a native Telegram Bot API 10+ `InputRichMessage` via
        `build_rich_digest` and delivers it strictly via `send_rich_notice`
@@ -514,10 +514,13 @@ class DigestService:
         *,
         tools: Sequence[ToolSchema],
         use_web_search: bool,
+        on_llm_call: Callable[[], None] | None = None,
     ) -> LlmResponse:
         last_error: LlmClientError | None = None
         for attempt in range(_TRANSIENT_LLM_RETRIES + 1):
             try:
+                if on_llm_call is not None:
+                    on_llm_call()
                 return await self._llm.complete(
                     messages,
                     tools=tools,
@@ -634,6 +637,7 @@ class DigestService:
                 messages,
                 tools=tools,
                 use_web_search=False,
+                on_llm_call=trace.record_llm_call,
             )
             messages.append(response.to_assistant_message())
 
@@ -739,6 +743,7 @@ class DigestService:
             history=history,
             session_factory=self._session_factory,
             on_progress=_notify,
+            on_llm_call=trace.record_llm_call,
         )
         await _notify(
             "Запуск DAG (" + ", ".join(adapter.title_ru for adapter in adapters) + ")…"

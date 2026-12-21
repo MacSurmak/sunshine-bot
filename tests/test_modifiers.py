@@ -26,6 +26,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -109,8 +110,9 @@ def _make_stub_subagent() -> SubagentRunner:
         user_prompt: str,
         images: tuple[bytes, ...] = (),
         on_step: ProgressCallback | None = None,
+        on_llm_call: Callable[[], None] | None = None,
     ) -> BaseModel:
-        _ = (user_prompt, images, on_step)
+        _ = (user_prompt, images, on_step, on_llm_call)
         if spec.name == "world_city":
             return WorldCitySubagentOutput(
                 russian_name="Киров",

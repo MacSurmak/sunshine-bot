@@ -132,15 +132,36 @@ class _ResolvedStop:
     photo_count: int
 
 
+_MAX_FALLBACK_PLACE_LEVELS: Final[int] = 2
+
+
 def _format_place_from_levels(
     *,
     levels: list[PlaceLevel],
     exif_city: str,
     exif_country: str,
 ) -> str:
-    """Builds a concise Russian place label from Nominatim hierarchy or EXIF metadata."""
+    """Builds a Russian place label that always preserves the city and drops noisy districts."""
     if levels:
-        return ", ".join(level.label for level in levels[:2])
+        by_kind: dict[str, str] = {}
+        for level in levels:
+            if level.kind not in by_kind and level.label.strip():
+                by_kind[level.kind] = level.label.strip()
+        city = by_kind.get("city", "")
+        spot = by_kind.get("spot", "")
+        if city:
+            if spot and spot.casefold() != city.casefold():
+                return f"{spot}, {city}"
+            return city
+        picked: list[str] = []
+        for level in levels:
+            label = level.label.strip()
+            if label and all(label.casefold() != prev.casefold() for prev in picked):
+                picked.append(label)
+            if len(picked) == _MAX_FALLBACK_PLACE_LEVELS:
+                break
+        if picked:
+            return ", ".join(picked)
     exif_parts = [part for part in (exif_city, exif_country) if part]
     return ", ".join(exif_parts)
 
@@ -354,6 +375,7 @@ class WorldCityModifier:
             spec,
             user_prompt=user_prompt,
             on_step=ctx.on_progress,
+            on_llm_call=ctx.on_llm_call,
         )
 
         ctx.bus.publish(
@@ -691,6 +713,7 @@ class ImmichMemoryModifier:
             user_prompt="\n".join(lines),
             images=tuple(raw for _, raw in selected),
             on_step=ctx.on_progress,
+            on_llm_call=ctx.on_llm_call,
         )
 
     def _publish_artifacts(
@@ -839,6 +862,7 @@ class EarthNewsModifier:
             spec,
             user_prompt=user_prompt,
             on_step=ctx.on_progress,
+            on_llm_call=ctx.on_llm_call,
         )
 
         norm_doi = normalize_doi(result.paper_doi)
@@ -949,6 +973,7 @@ class ThisDayInHistoryModifier:
             spec,
             user_prompt=user_prompt,
             on_step=ctx.on_progress,
+            on_llm_call=ctx.on_llm_call,
         )
 
         event_key = result.event_key.strip().lower()

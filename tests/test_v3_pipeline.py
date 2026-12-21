@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -17,7 +18,6 @@ from aiogram.types import (
     InputRichBlockParagraph,
     InputRichBlockPhoto,
     InputRichBlockSlideshow,
-    InputRichBlockTable,
     RichTextBold,
     RichTextItalic,
     RichTextSpoiler,
@@ -27,7 +27,11 @@ from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
 from bot_core.application.digest_service import DigestService
-from bot_core.application.digest_trace import ProgressCallback
+from bot_core.application.digest_trace import (
+    DigestTraceRecorder,
+    ProgressCallback,
+    format_admin_trace_html,
+)
 from bot_core.application.pipeline import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
@@ -51,12 +55,10 @@ from bot_core.application.pipeline import (
     SubagentRunner,
     SubagentSpec,
     SubagentTool,
-    WeatherReport,
     build_details_block,
     build_map_block,
     build_photo_or_slideshow_block,
     build_rich_digest,
-    build_weather_table_block,
     html_to_rich_text,
     parse_digest_history,
     resolve_dag_layers,
@@ -83,6 +85,7 @@ from bot_core.application.pipeline.thematic_modifiers import (
     ImmichMemoryModifier,
     ThisDayInHistoryModifier,
     WorldCityModifier,
+    _format_place_from_levels,
 )
 from bot_core.config.settings import DigestSettings, DigestSlotSettings
 from bot_core.domain.exceptions import BotCoreError
@@ -96,6 +99,7 @@ from bot_core.infrastructure.clients.llm import (
     OpenWebUiClient,
     ToolSchema,
 )
+from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openalex import (
     OpenAlexClient,
     OpenAlexPaper,
@@ -226,25 +230,6 @@ def test_rich_builder_converts_html_expands_inline_sections_and_builds_all_block
     assert any(isinstance(node, RichTextUrl) for node in parsed)
     assert any(isinstance(node, RichTextSpoiler) for node in parsed)
 
-    table_block = build_weather_table_block(
-        (
-            WeatherReport(
-                label="МГУ",
-                role="current",
-                temp_c=-2,
-                temp_min_c=None,
-                temp_max_c=None,
-                feels_like_c=-6,
-                description="снег",
-                climate_mean_c=-6.0,
-                anomaly_c=4.0,
-                is_forecast=False,
-            ),
-        ),
-        caption="Погода сегодня",
-    )
-    assert isinstance(table_block, InputRichBlockTable)
-
     map_block = build_map_block(lat=64.15, lon=-21.94, caption="Рейкьявик", zoom=10)
     assert isinstance(map_block, InputRichBlockMap)
 
@@ -268,13 +253,13 @@ def test_rich_builder_converts_html_expands_inline_sections_and_builds_all_block
     assert isinstance(details, InputRichBlockDetails)
 
     sections = (
-        RichSection(section_id="weather_table", title="Сводка погоды", blocks=(table_block,)),
+        RichSection(section_id="immich_memory", title="Фото", blocks=(carousel,)),
         RichSection(section_id="world_city", title="Точка на карте", blocks=(map_block,)),
         RichSection(section_id="unplaced_details", title="Подробнее", blocks=(details,)),
     )
     composer_text = (
         "<b>Доброе утро!</b>\n\n"
-        "[[section:weather_table]]\n\n"
+        "[[section:immich_memory]]\n\n"
         "А теперь перенесёмся в Рейкьявик.\n\n"
         "[[section:world_city]]\n\n"
         "[[section:nonexistent_id]]"
@@ -283,7 +268,7 @@ def test_rich_builder_converts_html_expands_inline_sections_and_builds_all_block
     block_types = [type(b) for b in rich_msg.blocks]
     assert block_types == [
         InputRichBlockParagraph,
-        InputRichBlockTable,
+        InputRichBlockSlideshow,
         InputRichBlockParagraph,
         InputRichBlockMap,
         InputRichBlockDetails,
@@ -478,7 +463,7 @@ async def test_test_builder_checklist_toggle_empty_guard_and_random(
             base_word="компас",
             display_word="компас",
             word_source="explore",
-            trace=MagicMock(elapsed_sec=1, steps=(), shortlist_batches=()),
+            trace=MagicMock(elapsed_sec=1, steps=(), shortlist_batches=(), llm_calls=2),
             slot_time_label="09:00",
         )
     )
@@ -663,8 +648,9 @@ async def test_earth_news_modifier_verifies_doi_and_rejects_hallucinated_doi() -
         *,
         user_prompt: str,
         on_step: ProgressCallback | None = None,
+        on_llm_call: Callable[[], None] | None = None,
     ) -> EarthScienceSubagentOutput:
-        _ = (user_prompt, on_step)
+        _ = (user_prompt, on_step, on_llm_call)
         await spec.tools[0].handler({"query": "deep ocean"})
         return EarthScienceSubagentOutput(
             paper_doi=paper.doi,
@@ -693,8 +679,9 @@ async def test_earth_news_modifier_verifies_doi_and_rejects_hallucinated_doi() -
         *,
         user_prompt: str,
         on_step: ProgressCallback | None = None,
+        on_llm_call: Callable[[], None] | None = None,
     ) -> EarthScienceSubagentOutput:
-        _ = (spec, user_prompt, on_step)
+        _ = (spec, user_prompt, on_step, on_llm_call)
         return EarthScienceSubagentOutput(
             paper_doi="10.9999/fake.doi.2026",
             title_ru="Выдуманная статья",
@@ -740,8 +727,9 @@ async def test_immich_memory_modifier_builds_slideshow_for_diverse_same_day_phot
         user_prompt: str,
         images: tuple[bytes, ...] = (),
         on_step: ProgressCallback | None = None,
+        on_llm_call: Callable[[], None] | None = None,
     ) -> ImmichMemorySubagentOutput:
-        _ = (spec, user_prompt, on_step)
+        _ = (spec, user_prompt, on_step, on_llm_call)
         received_images.append(len(images))
         return ImmichMemorySubagentOutput(
             day_narrative_brief="Летняя прогулка по Москве с двумя разными ракурсами.",
@@ -785,8 +773,9 @@ async def test_world_city_and_history_verify_footer_urls_against_searxng() -> No
         *,
         user_prompt: str,
         on_step: ProgressCallback | None = None,
+        on_llm_call: Callable[[], None] | None = None,
     ) -> WorldCitySubagentOutput:
-        _ = (user_prompt, on_step)
+        _ = (user_prompt, on_step, on_llm_call)
         await spec.tools[0].handler({"query": "Ushuaia"})
         return WorldCitySubagentOutput(
             russian_name="Ушуая",
@@ -813,8 +802,9 @@ async def test_world_city_and_history_verify_footer_urls_against_searxng() -> No
         *,
         user_prompt: str,
         on_step: ProgressCallback | None = None,
+        on_llm_call: Callable[[], None] | None = None,
     ) -> HistorySubagentOutput:
-        _ = (spec, user_prompt, on_step)
+        _ = (spec, user_prompt, on_step, on_llm_call)
         return HistorySubagentOutput(
             year=1911,
             event_key="1911_amundsen_south_pole",
@@ -833,3 +823,144 @@ async def test_world_city_and_history_verify_footer_urls_against_searxng() -> No
     hist_sec = ctx_hist.bus.get(RICH_SECTIONS)[0]
     assert isinstance(hist_sec.blocks[0], InputRichBlockDetails)
     assert len(hist_sec.blocks[0].blocks) == 1
+
+
+def test_format_place_from_levels_preserves_city_and_drops_noisy_district() -> None:
+    """City is always kept over administrative district so Kostroma/Tula are never truncated."""
+    kostroma = _format_place_from_levels(
+        levels=[
+            PlaceLevel(kind="spot", label="Советская улица"),
+            PlaceLevel(kind="district", label="Центральный район"),
+            PlaceLevel(kind="city", label="Кострома"),
+        ],
+        exif_city="",
+        exif_country="",
+    )
+    assert kostroma == "Советская улица, Кострома"
+
+    tula = _format_place_from_levels(
+        levels=[
+            PlaceLevel(kind="district", label="Советский территориальный округ"),
+            PlaceLevel(kind="city", label="Тула"),
+        ],
+        exif_city="",
+        exif_country="",
+    )
+    assert tula == "Тула"
+
+    district_only = _format_place_from_levels(
+        levels=[
+            PlaceLevel(kind="spot", label="Парк Горького"),
+            PlaceLevel(kind="district", label="Якиманка"),
+        ],
+        exif_city="",
+        exif_country="",
+    )
+    assert district_only == "Парк Горького, Якиманка"
+
+
+@pytest.mark.asyncio
+async def test_subagent_runner_reports_detailed_tool_trace_and_llm_call_count(
+    tmp_path: Path,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """SubagentRunner logs concrete tool actions and increments total LLM calls in admin trace."""
+    prompts_dir = tmp_path / "trace_prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "earth_science.md").write_text("Test prompt.", encoding="utf-8")
+
+    responses = [
+        LlmResponse(
+            content="",
+            tool_calls=(
+                LlmToolCall(
+                    call_id="c1",
+                    name="search_papers",
+                    arguments={"query": "media landscape mapping"},
+                    raw_arguments="{}",
+                ),
+            ),
+            finish_reason="tool_calls",
+        ),
+        LlmResponse(
+            content="",
+            tool_calls=(
+                LlmToolCall(
+                    call_id="c2",
+                    name="submit_result",
+                    arguments={"headline": "Медиаландшафт регионов", "score": 9},
+                    raw_arguments="{}",
+                ),
+            ),
+            finish_reason="tool_calls",
+        ),
+    ]
+    idx = {"i": 0}
+
+    async def fake_complete(
+        messages: list[ChatMessage],
+        *,
+        tools: list[ToolSchema] | None = None,
+        use_web_search: bool = False,
+        use_knowledge: bool = False,
+    ) -> LlmResponse:
+        _ = (messages, tools, use_web_search, use_knowledge)
+        out = responses[idx["i"]]
+        idx["i"] += 1
+        return out
+
+    llm = MagicMock(spec=OpenWebUiClient)
+    llm.complete = AsyncMock(side_effect=fake_complete)
+
+    async def fake_search_papers(args: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        _ = args
+        return {"papers": [{"doi": "10.1000/a"}, {"doi": "10.1000/b"}]}
+
+    recorder = DigestTraceRecorder()
+
+    async def _on_step(stage: str) -> None:
+        recorder.record_step(stage)
+
+    runner = SubagentRunner(llm_client=llm, prompt_loader=PromptLoader(prompts_dir))
+    spec = SubagentSpec(
+        name="earth_science",
+        prompt_name="earth_science",
+        output_schema=_SampleSubagentOutput,
+        tools=(
+            SubagentTool(
+                name="search_papers",
+                schema={
+                    "type": "function",
+                    "function": {
+                        "name": "search_papers",
+                        "description": "Search OpenAlex papers.",
+                        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+                    },
+                },
+                handler=fake_search_papers,
+            ),
+        ),
+    )
+
+    result = await runner.run(
+        spec,
+        user_prompt="Find paper.",
+        on_step=_on_step,
+        on_llm_call=recorder.record_llm_call,
+    )
+    assert isinstance(result, _SampleSubagentOutput)
+    snap = recorder.snapshot()
+    assert snap.llm_calls == 2
+    assert any("search_papers(«media landscape mapping») → 2 статей" in line for line in snap.steps)
+    assert any("готово ✓" in line for line in snap.steps)
+    trace_html = format_admin_trace_html(
+        l10n=test_lexicon.get("ru"),
+        slot_label="Тестовый конструктор",
+        is_test=True,
+        base_word="компас",
+        display_word="Компас",
+        word_source="taste",
+        trace=snap,
+        slot_time_label="16:00",
+    )
+    assert "LLM: 2" in trace_html
