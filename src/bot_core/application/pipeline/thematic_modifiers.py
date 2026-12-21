@@ -149,10 +149,15 @@ def _format_place_from_levels(
                 by_kind[level.kind] = level.label.strip()
         city = by_kind.get("city", "")
         spot = by_kind.get("spot", "")
+        area = by_kind.get("area", "")
         if city:
+            parts: list[str] = []
             if spot and spot.casefold() != city.casefold():
-                return f"{spot}, {city}"
-            return city
+                parts.append(spot)
+            parts.append(city)
+            if area and all(area.casefold() != part.casefold() for part in parts):
+                parts.append(area)
+            return ", ".join(parts)
         picked: list[str] = []
         for level in levels:
             label = level.label.strip()
