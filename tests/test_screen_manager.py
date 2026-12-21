@@ -346,12 +346,13 @@ def test_split_html_text_preserves_nested_tags_and_entities() -> None:
 
 
 @pytest.mark.asyncio
-async def test_screen_manager_preserves_content_on_callback_navigation(
+async def test_screen_manager_send_card_is_never_overwritten_on_navigation(
     db_manager: DatabaseManager,
     fake_redis: Redis,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """Navigating away from a preserved digest strips only buttons and sends new screen below."""
+    """send_card clears active_screen so clicking a button on the card strips buttons and opens menu below."""
+    await fake_redis.set(RedisKeys.active_screen(1007), "500")
     mock_bot = MagicMock(spec=Bot)
     mock_bot.send_message = AsyncMock(
         side_effect=[_make_sent_message(1007, 501), _make_sent_message(1007, 502)]
@@ -367,13 +368,18 @@ async def test_screen_manager_preserves_content_on_callback_navigation(
         lexicon=test_lexicon,
     )
 
-    digest_msg = await sm.push_screen(
+    card_msg = await sm.send_card(
         chat_id=1007,
-        text="<b>Доброе утро!</b>",
-        preserve_content=True,
+        text="<b>Погода в Москве</b>",
     )
-    assert digest_msg is not None
-    assert await fake_redis.get(RedisKeys.active_screen(1007)) == "501:keep"
+    assert card_msg is not None
+    assert card_msg.message_id == 501
+    assert await fake_redis.get(RedisKeys.active_screen(1007)) is None
+    mock_bot.edit_message_reply_markup.assert_awaited_once_with(
+        chat_id=1007,
+        message_id=500,
+        reply_markup=None,
+    )
 
     cb = MagicMock(spec=CallbackQuery)
     cb.message = _make_sent_message(1007, 501)
@@ -382,7 +388,7 @@ async def test_screen_manager_preserves_content_on_callback_navigation(
     assert menu_msg.message_id == 502
     mock_bot.edit_message_text.assert_not_awaited()
     mock_bot.delete_message.assert_not_awaited()
-    mock_bot.edit_message_reply_markup.assert_awaited_once_with(
+    mock_bot.edit_message_reply_markup.assert_awaited_with(
         chat_id=1007,
         message_id=501,
         reply_markup=None,
@@ -391,16 +397,14 @@ async def test_screen_manager_preserves_content_on_callback_navigation(
 
 
 @pytest.mark.asyncio
-async def test_screen_manager_allows_reaction_edit_and_still_preserves_on_next_push(
+async def test_screen_manager_edit_message_updates_card_in_place_without_touching_active_screen(
     db_manager: DatabaseManager,
     fake_redis: Redis,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """Explicit `allow_edit_preserved` updates digest in place while keeping `:keep` protection."""
+    """edit_message updates a card in place without registering it as an editable navigation screen."""
     mock_bot = MagicMock(spec=Bot)
-    mock_bot.send_message = AsyncMock(
-        side_effect=[_make_sent_message(1008, 601), _make_sent_message(1008, 602)]
-    )
+    mock_bot.send_message = AsyncMock(return_value=_make_sent_message(1008, 601))
     mock_bot.edit_message_text = AsyncMock(return_value=True)
     mock_bot.edit_message_reply_markup = AsyncMock(return_value=True)
     mock_bot.delete_message = AsyncMock()
@@ -412,35 +416,17 @@ async def test_screen_manager_allows_reaction_edit_and_still_preserves_on_next_p
         lexicon=test_lexicon,
     )
 
-    await sm.push_screen(chat_id=1008, text="<b>Дайджест 1</b>", preserve_content=True)
+    await sm.send_card(chat_id=1008, text="<b>Дайджест 1</b>")
+    assert await fake_redis.get(RedisKeys.active_screen(1008)) is None
 
-    cb = MagicMock(spec=CallbackQuery)
-    cb.message = _make_sent_message(1008, 601)
-    edited = await sm.show_screen(
-        chat_id=1008,
-        text="<b>Дайджест 1</b>\n\n<i>❤️ Сохранено</i>",
-        source_callback=cb,
-        preserve_content=True,
-        allow_edit_preserved=True,
-    )
-    assert edited is None
-    mock_bot.edit_message_text.assert_awaited_once()
-    assert await fake_redis.get(RedisKeys.active_screen(1008)) == "601:keep"
-
-    next_digest = await sm.push_screen(
-        chat_id=1008,
-        text="<b>Дайджест 2</b>",
-        preserve_content=True,
-    )
-    assert next_digest is not None
-    assert next_digest.message_id == 602
-    mock_bot.delete_message.assert_not_awaited()
-    mock_bot.edit_message_reply_markup.assert_awaited_once_with(
+    await sm.edit_message(
         chat_id=1008,
         message_id=601,
-        reply_markup=None,
+        text="<b>Дайджест 1</b>\n\n<i>❤️ Сохранено</i>",
     )
-    assert await fake_redis.get(RedisKeys.active_screen(1008)) == "602:keep"
+    mock_bot.edit_message_text.assert_awaited_once()
+    mock_bot.delete_message.assert_not_awaited()
+    assert await fake_redis.get(RedisKeys.active_screen(1008)) is None
 
 
 @pytest.mark.asyncio

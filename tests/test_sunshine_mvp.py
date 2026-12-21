@@ -810,6 +810,7 @@ async def test_button_driven_note_add_flow(
         mock_responder.lang = "ru"
         mock_responder.l10n = test_lexicon.get("ru")
         mock_responder.show_screen = AsyncMock()
+        mock_responder.send_card = AsyncMock()
 
         await cb_note_add(
             MagicMock(spec=CallbackQuery),
@@ -845,7 +846,7 @@ async def test_button_driven_note_add_flow(
         active_notes = await SunshineRepository(session).list_all_active_notes(limit=10)
         assert len(active_notes) == 1
         assert active_notes[0].summary == "Предзащита курсовой"
-        assert mock_responder.show_screen.call_args.kwargs.get("preserve_content") is True
+        mock_responder.send_card.assert_awaited_once()
 
 
 def test_keyboard_button_placement_for_weather_notes_and_roles(
@@ -933,7 +934,7 @@ async def test_free_location_pin_renders_weather_card(
         mock_responder = MagicMock(spec=Responder)
         mock_responder.lang = "ru"
         mock_responder.l10n = test_lexicon.get("ru")
-        mock_responder.show_screen = AsyncMock()
+        mock_responder.send_card = AsyncMock()
 
         msg = MagicMock(spec=Message)
         msg.location = Location(latitude=55.7029, longitude=37.5308)
@@ -947,8 +948,8 @@ async def test_free_location_pin_renders_weather_card(
             responder=mock_responder,
         )
         mock_owm.get_by_coords.assert_awaited_once()
-        assert mock_responder.show_screen.call_args.kwargs.get("preserve_content") is True
-        assert "Воробьёвы горы" in mock_responder.show_screen.call_args.args[0]
+        mock_responder.send_card.assert_awaited_once()
+        assert "Воробьёвы горы" in mock_responder.send_card.call_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -1218,20 +1219,24 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
             responder=mock_responder,
         )
 
-        # Partner's own message updated via show_screen; Admin's message updated via edit_message
-        mock_responder.show_screen.assert_awaited_once()
-        mock_responder.edit_message.assert_awaited_once()
-        edit_kwargs = mock_responder.edit_message.await_args.kwargs
-        assert edit_kwargs["chat_id"] == 8001
-        assert edit_kwargs["message_id"] == 501
-        assert "Арина" in edit_kwargs["text"]
+        # Both deliveries (admin + partner) are updated uniformly via edit_message (never show_screen)
+        mock_responder.show_screen.assert_not_awaited()
+        assert mock_responder.edit_message.await_count == 2
+        by_chat = {
+            call.kwargs["chat_id"]: call.kwargs
+            for call in mock_responder.edit_message.await_args_list
+        }
+        admin_kwargs = by_chat[8001]
+        assert admin_kwargs["message_id"] == 501
+        assert "Арина" in admin_kwargs["text"]
         admin_cbs = [
             btn.callback_data or ""
-            for row in edit_kwargs["reply_markup"].inline_keyboard
+            for row in admin_kwargs["reply_markup"].inline_keyboard
             for btn in row
         ]
         assert any("test_digest" in cb for cb in admin_cbs)
         assert not any(":heart" in cb for cb in admin_cbs)
+        assert by_chat[8002]["message_id"] == 502
 
 
 @pytest.mark.asyncio
