@@ -1,0 +1,99 @@
+"""Unified v3.0 Modifier DAG pipeline package.
+
+Responsibility:
+    Exports the generic `ArtifactBus`, topological DAG scheduler, canonical
+    typed artifacts, `SubagentRunner`, `RichMessage` builder, and
+    `ModifierRegistry`. Concrete modifier adapters live in `core_modifiers`
+    and `thematic_modifiers` to prevent circular imports with application helpers.
+"""
+
+from __future__ import annotations
+
+from bot_core.application.pipeline.artifacts import (
+    COMPOSER_BRIEFS,
+    GEO_TARGETS,
+    HISTORY_TAGS,
+    MEDIA_ASSETS,
+    RICH_SECTIONS,
+    WEATHER_REPORTS,
+    ComposerBrief,
+    DigestHistory,
+    GeoTarget,
+    HistoryTag,
+    MediaAsset,
+    RichSection,
+    WeatherReport,
+    parse_digest_history,
+    serialize_run_metadata,
+)
+from bot_core.application.pipeline.bus import (
+    ArtifactBus,
+    ArtifactKey,
+    ArtifactPayload,
+    ArtifactTypeError,
+    DagCycleError,
+    DagExecutionReport,
+    ModifierAdapter,
+    PipelineRunContext,
+    resolve_dag_layers,
+    run_modifier_dag,
+)
+from bot_core.application.pipeline.context import PipelineContext
+from bot_core.application.pipeline.registry import ModifierDescriptor, ModifierRegistry
+from bot_core.application.pipeline.rich_builder import (
+    build_details_block,
+    build_map_block,
+    build_photo_or_slideshow_block,
+    build_rich_digest,
+    build_weather_table_block,
+    html_to_rich_text,
+    strip_section_markers,
+)
+from bot_core.application.pipeline.subagent import (
+    SubagentError,
+    SubagentRunner,
+    SubagentSpec,
+    SubagentTool,
+)
+
+__all__ = [
+    "COMPOSER_BRIEFS",
+    "GEO_TARGETS",
+    "HISTORY_TAGS",
+    "MEDIA_ASSETS",
+    "RICH_SECTIONS",
+    "WEATHER_REPORTS",
+    "ArtifactBus",
+    "ArtifactKey",
+    "ArtifactPayload",
+    "ArtifactTypeError",
+    "ComposerBrief",
+    "DagCycleError",
+    "DagExecutionReport",
+    "DigestHistory",
+    "GeoTarget",
+    "HistoryTag",
+    "MediaAsset",
+    "ModifierAdapter",
+    "ModifierDescriptor",
+    "ModifierRegistry",
+    "PipelineContext",
+    "PipelineRunContext",
+    "RichSection",
+    "SubagentError",
+    "SubagentRunner",
+    "SubagentSpec",
+    "SubagentTool",
+    "WeatherReport",
+    "build_details_block",
+    "build_map_block",
+    "build_photo_or_slideshow_block",
+    "build_rich_digest",
+    "build_weather_table_block",
+    "html_to_rich_text",
+    "parse_digest_history",
+    "resolve_dag_layers",
+    "run_modifier_dag",
+    "serialize_run_metadata",
+    "strip_section_markers",
+]

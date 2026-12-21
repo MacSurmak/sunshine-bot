@@ -72,3 +72,10 @@ class WeatherPickCb(CallbackData, prefix="wp"):
 
     lat: str
     lon: str
+
+
+class TestBuilderCb(CallbackData, prefix="tb"):
+    """Interactive admin test-digest modifier checklist actions (toggle, run, random)."""
+
+    action: str
+    value: str = ""

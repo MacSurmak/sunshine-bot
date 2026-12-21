@@ -23,7 +23,7 @@ import pytest
 from pydantic import SecretStr
 
 from bot_core.domain.models import User
-from bot_core.domain.sunshine import DigestReaction, DigestType
+from bot_core.domain.sunshine import DigestReaction
 from bot_core.infrastructure.clients.geo import (
     ClimateZone,
     WorldCity,
@@ -64,7 +64,7 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
         repo = SunshineRepository(session)
         d1 = await repo.create_digest(
             user_id=user.id,
-            digest_type=DigestType.MORNING,
+            slot_id="morning",
             base_word="черника",
             display_word="черника",
             word_source=SOURCE_TASTE,
@@ -73,7 +73,7 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
         )
         d2 = await repo.create_digest(
             user_id=user.id,
-            digest_type=DigestType.MORNING,
+            slot_id="morning",
             base_word="мамонт",
             display_word="мамонт",
             word_source=SOURCE_EXPLORE,

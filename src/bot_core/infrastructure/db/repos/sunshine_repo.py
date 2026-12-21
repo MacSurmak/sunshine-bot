@@ -30,7 +30,6 @@ from bot_core.domain.sunshine import (
     DailyDigest,
     DigestDelivery,
     DigestReaction,
-    DigestType,
     SavedPlace,
     ShortlistLog,
 )
@@ -51,7 +50,7 @@ class SunshineRepository:
         self,
         *,
         user_id: int,
-        digest_type: DigestType,
+        slot_id: str,
         base_word: str,
         display_word: str,
         word_source: str,
@@ -61,7 +60,7 @@ class SunshineRepository:
         """Persists a newly generated digest and returns the flushed ORM instance."""
         record = DailyDigest(
             user_id=user_id,
-            digest_type=digest_type.value,
+            digest_type=slot_id,
             base_word=base_word,
             display_word=display_word,
             word_source=word_source,

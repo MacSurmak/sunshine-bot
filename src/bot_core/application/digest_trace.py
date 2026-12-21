@@ -12,7 +12,7 @@ Invariants:
     - Zero module-level mutable state.
 
 Dependencies:
-    html, time, collections.abc, dataclasses, typing, bot_core.domain.sunshine,
+    html, time, collections.abc, dataclasses, typing,
     bot_core.infrastructure.nicknames.sampler, bot_core.lexicon.schema.
 
 Extension Point:
@@ -28,7 +28,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final
 
-from bot_core.domain.sunshine import DigestType
 from bot_core.infrastructure.nicknames.sampler import SOURCE_TASTE
 from bot_core.lexicon.schema import LexiconSchema
 
@@ -37,8 +36,6 @@ type ProgressCallback = Callable[[str], Awaitable[None]]
 _MAX_TG_CHARS: Final[int] = 3950
 _MAX_TRACE_LINES: Final[int] = 35
 _MIN_BLOCKQUOTE_INNER_CHARS: Final[int] = 64
-_SLOT_LABEL_MORNING_RU: Final[str] = "Утренний"
-_SLOT_LABEL_EVENING_RU: Final[str] = "Вечерний"
 
 
 @dataclass(frozen=True)
@@ -58,17 +55,10 @@ class TraceSnapshot:
     shortlist_batches: tuple[ShortlistBatchRecord, ...]
 
 
-class DigestTraceCollector:
-    """Accumulates timestamped agent steps and forwards live updates to optional callbacks."""
+class DigestTraceRecorder:
+    """Accumulates timestamped execution steps and nickname batches for a digest run."""
 
-    def __init__(
-        self,
-        *,
-        l10n: LexiconSchema,
-        on_progress: ProgressCallback | None = None,
-    ) -> None:
-        self._l10n = l10n
-        self._on_progress = on_progress
+    def __init__(self) -> None:
         self._started_at = time.monotonic()
         self._steps: list[str] = []
         self._batches: list[ShortlistBatchRecord] = []
@@ -78,26 +68,18 @@ class DigestTraceCollector:
         """Returns whole seconds elapsed since the digest run started."""
         return int(time.monotonic() - self._started_at)
 
-    async def emit(self, stage: str) -> None:
-        """Records a formatted step line and forwards it to the live progress callback."""
-        elapsed = self.elapsed_sec
-        line = self._l10n.sunshine.progress_line.format(
-            elapsed_sec=elapsed,
-            stage=html.escape(stage),
-        )
+    def record_step(self, stage: str) -> None:
+        """Records a formatted timestamped HTML step line."""
+        line = f"<code>[{self.elapsed_sec:>2}s]</code> {html.escape(stage)}"
         self._steps.append(line)
-        if self._on_progress is not None:
-            await self._on_progress(stage)
 
     def record_shortlist_batch(
         self,
         *,
         batch_index: int,
-        words: list[str],
-        source_by_word: dict[str, str],
+        items: tuple[tuple[str, str], ...],
     ) -> None:
         """Stores a full candidate batch with `(word, source)` pairs for admin inspection."""
-        items = tuple((word, source_by_word.get(word, "explore")) for word in words)
         self._batches.append(ShortlistBatchRecord(batch_index=batch_index, items=items))
 
     def snapshot(self) -> TraceSnapshot:
@@ -162,7 +144,7 @@ def _format_batch_lines(
 def format_admin_trace_html(
     *,
     l10n: LexiconSchema,
-    digest_type: DigestType,
+    slot_label: str,
     is_test: bool,
     base_word: str,
     display_word: str,
@@ -171,12 +153,9 @@ def format_admin_trace_html(
     slot_time_label: str,
 ) -> str:
     """Renders the complete admin debug report (steps + expandable full candidate list)."""
-    slot_ru = (
-        _SLOT_LABEL_EVENING_RU if digest_type is DigestType.EVENING else _SLOT_LABEL_MORNING_RU
-    )
     mode_tag = "ТЕСТ · без записи в БД" if is_test else "ПРОД"
     headline = l10n.sunshine.admin_trace_header.format(
-        slot=html.escape(slot_ru),
+        slot=html.escape(slot_label),
         mode=html.escape(mode_tag),
         slot_time=html.escape(slot_time_label),
         elapsed_sec=trace.elapsed_sec,

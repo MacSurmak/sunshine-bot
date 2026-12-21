@@ -43,13 +43,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 from bot_core.domain.base import Base, TimestampMixin
 
 
-class DigestType(StrEnum):
-    """Scheduled digest slot type (extensible to evening reminders)."""
-
-    MORNING = "morning"
-    EVENING = "evening"
-
-
 class DigestReaction(StrEnum):
     """User reaction attached to a delivered digest."""
 
@@ -73,7 +66,7 @@ class DailyDigest(TimestampMixin, Base):
     )
     digest_type: Mapped[str] = mapped_column(
         String(16),
-        default=DigestType.MORNING.value,
+        default="morning",
         nullable=False,
         index=True,
     )
