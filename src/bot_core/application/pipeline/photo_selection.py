@@ -1,18 +1,18 @@
-"""Perceptual dHash computation and diverse multi-photo day selection for Immich.
+"""Perceptual dHash computation and chronological multi-photo day selection for Immich.
 
 Responsibility:
-    Selects a visually diverse subset of 1..N photographs from the same calendar
-    day so Rich Message slideshows capture different moments/locations rather
-    than near-duplicate burst shots from a single series.
+    Selects a visually diverse chronological subset of up to 5 photographs from
+    one chosen calendar day so Rich Message slideshows capture the full arc of
+    the day without near-duplicate burst shots.
 
 Invariants:
     - All Pillow decoding/resizing is pure and synchronous; callers invoke
       `deduplicate_by_dhash_async` to offload CPU work via `asyncio.to_thread`.
-    - Anchor photo is always preserved first in the selected output.
+    - Returned photos are strictly ordered chronologically by capture time.
     - Zero `Any`, zero `object`, zero module-level mutable state.
 
 Dependencies:
-    asyncio, collections.abc, datetime, io, typing, PIL.Image,
+    asyncio, collections.abc, datetime, io, typing, loguru, PIL.Image,
     bot_core.infrastructure.clients.immich.
 
 Extension Point:
@@ -34,8 +34,8 @@ from bot_core.infrastructure.clients.immich import ImmichAsset
 
 _DHASH_WIDTH: Final[int] = 9
 _DHASH_HEIGHT: Final[int] = 8
-_DEFAULT_MAX_CANDIDATES: Final[int] = 8
-_DEFAULT_MAX_SELECTED: Final[int] = 3
+_DEFAULT_MAX_CANDIDATES: Final[int] = 12
+_DEFAULT_MAX_SELECTED: Final[int] = 5
 _DEFAULT_MIN_HAMMING: Final[int] = 10
 
 
@@ -72,28 +72,25 @@ def _sort_key(asset: ImmichAsset) -> tuple[bool, datetime, str]:
 def select_spread_day_candidates(
     same_day_assets: Sequence[ImmichAsset],
     *,
-    anchor: ImmichAsset,
     max_candidates: int = _DEFAULT_MAX_CANDIDATES,
 ) -> tuple[ImmichAsset, ...]:
-    """Picks up to `max_candidates` same-day photos evenly spread across the day timeline."""
+    """Picks up to `max_candidates` same-day photos evenly spread in chronological order."""
     ordered = sorted(same_day_assets, key=_sort_key)
-    others = [item for item in ordered if item.asset_id != anchor.asset_id]
-    if not others or max_candidates <= 1:
-        return (anchor,)
+    if not ordered or max_candidates <= 0:
+        return ()
+    if len(ordered) <= max_candidates:
+        return tuple(ordered)
+    if max_candidates == 1:
+        return (ordered[len(ordered) // 2],)
 
-    slots = max_candidates - 1
-    if len(others) <= slots:
-        return (anchor, *others)
-
-    picked: list[ImmichAsset] = [anchor]
-    step = (len(others) - 1) / max(1, slots - 1) if slots > 1 else 0.0
+    step = (len(ordered) - 1) / (max_candidates - 1)
+    picked: list[ImmichAsset] = []
     used_indices: set[int] = set()
-    for i in range(slots):
-        idx = round(i * step) if slots > 1 else len(others) // 2
-        idx = max(0, min(len(others) - 1, idx))
+    for i in range(max_candidates):
+        idx = max(0, min(len(ordered) - 1, round(i * step)))
         if idx not in used_indices:
             used_indices.add(idx)
-            picked.append(others[idx])
+            picked.append(ordered[idx])
     return tuple(picked)
 
 
@@ -103,7 +100,7 @@ def deduplicate_by_dhash(
     max_selected: int = _DEFAULT_MAX_SELECTED,
     min_hamming: int = _DEFAULT_MIN_HAMMING,
 ) -> tuple[tuple[ImmichAsset, bytes], ...]:
-    """Greedily selects up to `max_selected` visually distinct photos using 64-bit dHash."""
+    """Greedily selects up to `max_selected` visually distinct photos in chronological order."""
     if not downloaded or max_selected <= 0:
         return ()
 

@@ -124,7 +124,9 @@ def _make_stub_subagent() -> SubagentRunner:
                 source_url="",
             )
         if spec.name == "immich_memory":
+            title = "Парк Горького & Набережная" if "Парк Горького" in user_prompt else "Тульский кремль, Тула"
             return ImmichMemorySubagentOutput(
+                place_title=title,
                 day_narrative_brief="Тёплый летний день у воды и прогулка по набережной.",
                 notable_details=("мягкий вечерний свет",),
                 photo_captions=("Прогулка по набережной",),
@@ -569,9 +571,9 @@ async def test_immich_memory_modifier_enriches_emits_rich_photo_and_avoids_repea
         )
     )
 
-    recent_blobs = ['{"modifiers": ["immich_memory"], "history_tags": [{"modifier_id": "immich_memory", "key": "immich_asset_id", "value": "asset-old"}]}']
+    recent_blobs = ['{"modifiers": ["immich_memory"], "history_tags": [{"modifier_id": "immich_memory", "key": "immich_day_date", "value": "2023-05-01"}]}']
     history = parse_digest_history(recent_blobs)
-    assert history.values_for("immich_asset_id") == frozenset({"asset-old"})
+    assert history.values_for("immich_day_date") == frozenset({"2023-05-01"})
 
     modifier = ImmichMemoryModifier(
         immich_client=mock_immich,
@@ -595,7 +597,7 @@ async def test_immich_memory_modifier_enriches_emits_rich_photo_and_avoids_repea
     assert sections[0].section_id == "immich_memory"
 
     tags = ctx.bus.get(HISTORY_TAGS)
-    assert any(tag.key == "immich_asset_id" and tag.value == "asset-fresh" for tag in tags)
+    assert any(tag.key == "immich_day_date" and tag.value == "2024-07-14" for tag in tags)
 
     briefs = ctx.bus.get(COMPOSER_BRIEFS)
     assert len(briefs) == 1
@@ -606,20 +608,10 @@ async def test_immich_memory_modifier_enriches_emits_rich_photo_and_avoids_repea
     assert "55.7298" not in briefs[0].body
 
 
-def test_cluster_day_stay_points_merges_within_500m_and_caps_at_4_preserving_chosen() -> None:
-    """Clusters nearby consecutive GPS photos (~500m) and caps stops at 4 while keeping chosen."""
+def test_cluster_day_stay_points_merges_within_500m_in_chronological_order() -> None:
+    """Clusters nearby consecutive GPS photos (~500m) for one chosen day in chronological order."""
     day = date(2026, 8, 17)
-    chosen = ImmichAsset(
-        asset_id="stop-5-chosen",
-        shot_date=day,
-        shot_at=datetime(2026, 8, 17, 19, 30),
-        lat=55.7500,
-        lon=37.6500,
-        exif_city="Москва",
-        exif_country="Россия",
-        description="",
-    )
-    assets = (
+    day_assets = (
         # Stop 1: 2 photos ~100m apart
         ImmichAsset("s1-a", day, datetime(2026, 8, 17, 10, 0), 55.7000, 37.5000, "", "", ""),
         ImmichAsset("s1-b", day, datetime(2026, 8, 17, 10, 20), 55.7008, 37.5005, "", "", ""),
@@ -627,21 +619,16 @@ def test_cluster_day_stay_points_merges_within_500m_and_caps_at_4_preserving_cho
         ImmichAsset("s2-a", day, datetime(2026, 8, 17, 12, 0), 55.7200, 37.5500, "", "", ""),
         ImmichAsset("s2-b", day, datetime(2026, 8, 17, 12, 10), 55.7205, 37.5502, "", "", ""),
         ImmichAsset("s2-c", day, datetime(2026, 8, 17, 12, 30), 55.7202, 37.5508, "", "", ""),
-        # Stop 3: 1 photo (lowest count, should be dropped by 4-stop cap)
+        # Stop 3: 1 photo
         ImmichAsset("s3-a", day, datetime(2026, 8, 17, 14, 0), 55.7350, 37.5900, "", "", ""),
         # Stop 4: 2 photos
         ImmichAsset("s4-a", day, datetime(2026, 8, 17, 16, 0), 55.7420, 37.6200, "", "", ""),
         ImmichAsset("s4-b", day, datetime(2026, 8, 17, 16, 40), 55.7422, 37.6203, "", "", ""),
-        # Stop 5: chosen (1 photo, MUST be preserved)
-        chosen,
-        # Different day photo (must be ignored)
-        ImmichAsset("other-day", date(2026, 8, 18), datetime(2026, 8, 18, 11, 0), 55.76, 37.66, "", "", ""),
     )
 
-    stops = cluster_day_stay_points(assets, chosen=chosen)
+    stops = cluster_day_stay_points(day_assets)
     assert len(stops) == 4
-    assert [s.photo_count for s in stops] == [2, 3, 2, 1]
-    assert stops[-1].contains_chosen is True
+    assert [s.photo_count for s in stops] == [2, 3, 1, 2]
     assert stops[0].start_time == datetime(2026, 8, 17, 10, 0)
     assert stops[0].end_time == datetime(2026, 8, 17, 10, 20)
 
@@ -702,7 +689,6 @@ async def test_immich_day_route_reuses_anchor_geocode_and_handles_no_gps_chosen_
 
     media = ctx.bus.get(MEDIA_ASSETS)
     assert len(media) == 1
-    assert media[0].asset_id == "chosen-no-gps"
     assert mock_geo.reverse_levels.await_count == 2
     targets = ctx.bus.get(GEO_TARGETS)
     assert len(targets) == 1
@@ -710,7 +696,7 @@ async def test_immich_day_route_reuses_anchor_geocode_and_handles_no_gps_chosen_
     mock_climate.fetch_day_weather.assert_awaited_once()
 
     brief = ctx.bus.get(COMPOSER_BRIEFS)[0]
-    assert "маршрут этого дня по альбому (4 фото)" in brief.body
+    assert "маршрут дня (4 фото)" in brief.body
     assert "11:00–12:30: Тульский кремль, Тула (2 фото)" in brief.body
     assert "17:15: Центральный парк, Тула (1 фото)" in brief.body
     assert "54.19" not in brief.body

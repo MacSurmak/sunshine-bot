@@ -328,6 +328,7 @@ def _make_mvp_subagent() -> SubagentRunner:
             )
         if spec.name == "immich_memory":
             return ImmichMemorySubagentOutput(
+                place_title="Москва",
                 day_narrative_brief="Тёплый августовский вечер в Москве.",
                 notable_details=("ясное небо",),
                 photo_captions=("Август в Москве",),

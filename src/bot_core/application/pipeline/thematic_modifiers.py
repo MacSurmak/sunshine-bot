@@ -96,15 +96,15 @@ from bot_core.infrastructure.clients.searxng import SearxngClient
 
 _RECENT_ZONES_WINDOW: Final[int] = 2
 _RECENT_COUNTRIES_WINDOW: Final[int] = 5
-_RECENT_IMMICH_IDS_WINDOW: Final[int] = 30
+_RECENT_IMMICH_DAYS_WINDOW: Final[int] = 20
 _RECENT_DOIS_WINDOW: Final[int] = 20
 _RECENT_HISTORY_WINDOW: Final[int] = 20
 _STAY_POINT_RADIUS_M: Final[float] = 500.0
-_MAX_ROUTE_STOPS: Final[int] = 4
+_MAX_ROUTE_STOPS: Final[int] = 6
 _DEFAULT_GEOCODE_DELAY_SEC: Final[float] = 0.8
 _WORLD_CITY_MAP_ZOOM: Final[int] = 10
-_MAX_DAY_CANDIDATES: Final[int] = 8
-_MAX_CAROUSEL_PHOTOS: Final[int] = 3
+_MAX_DAY_CANDIDATES: Final[int] = 12
+_MAX_CAROUSEL_PHOTOS: Final[int] = 5
 _DHASH_MIN_HAMMING: Final[int] = 10
 
 
@@ -119,7 +119,6 @@ class DayRouteStop:
     photo_count: int
     exif_city: str
     exif_country: str
-    contains_chosen: bool
 
 
 @dataclass(frozen=True)
@@ -132,41 +131,22 @@ class _ResolvedStop:
     photo_count: int
 
 
-_MAX_FALLBACK_PLACE_LEVELS: Final[int] = 2
-
-
 def _format_place_from_levels(
     *,
     levels: list[PlaceLevel],
     exif_city: str,
     exif_country: str,
 ) -> str:
-    """Builds a Russian place label that always preserves the city and drops noisy districts."""
-    if levels:
-        by_kind: dict[str, str] = {}
-        for level in levels:
-            if level.kind not in by_kind and level.label.strip():
-                by_kind[level.kind] = level.label.strip()
-        city = by_kind.get("city", "")
-        spot = by_kind.get("spot", "")
-        area = by_kind.get("area", "")
-        if city:
-            parts: list[str] = []
-            if spot and spot.casefold() != city.casefold():
-                parts.append(spot)
-            parts.append(city)
-            if area and all(area.casefold() != part.casefold() for part in parts):
-                parts.append(area)
-            return ", ".join(parts)
-        picked: list[str] = []
-        for level in levels:
-            label = level.label.strip()
-            if label and all(label.casefold() != prev.casefold() for prev in picked):
-                picked.append(label)
-            if len(picked) == _MAX_FALLBACK_PLACE_LEVELS:
-                break
-        if picked:
-            return ", ".join(picked)
+    """Joins all deduplicated geocoder address levels cleanly without city-size heuristics."""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for level in levels:
+        label = level.label.strip()
+        if label and label.casefold() not in seen:
+            seen.add(label.casefold())
+            parts.append(label)
+    if parts:
+        return ", ".join(parts)
     exif_parts = [part for part in (exif_city, exif_country) if part]
     return ", ".join(exif_parts)
 
@@ -178,11 +158,7 @@ def _wall_clock_key(item: ImmichAsset) -> tuple[bool, datetime, str]:
     return (False, item.shot_at.replace(tzinfo=None), item.asset_id)
 
 
-def _finalize_stop(
-    cluster: list[tuple[ImmichAsset, float, float]],
-    *,
-    chosen_id: str,
-) -> DayRouteStop:
+def _finalize_stop(cluster: list[tuple[ImmichAsset, float, float]]) -> DayRouteStop:
     """Aggregates one GPS cluster into an immutable `DayRouteStop`."""
     count = len(cluster)
     mean_lat = sum(lat for _, lat, _ in cluster) / count
@@ -198,33 +174,24 @@ def _finalize_stop(
         photo_count=count,
         exif_city=exif_city,
         exif_country=exif_country,
-        contains_chosen=any(asset.asset_id == chosen_id for asset, _, _ in cluster),
     )
 
 
 def _select_key_stops(stops: list[DayRouteStop]) -> list[DayRouteStop]:
-    """Caps route stops to `_MAX_ROUTE_STOPS`, preserving chosen stop and chronological order."""
+    """Caps route stops to `_MAX_ROUTE_STOPS` by photo count while preserving chronological order."""
     if len(stops) <= _MAX_ROUTE_STOPS:
         return stops
-    chosen_indices = [idx for idx, stop in enumerate(stops) if stop.contains_chosen]
-    remaining_indices = [idx for idx in range(len(stops)) if idx not in chosen_indices]
-    remaining_indices.sort(key=lambda idx: (-stops[idx].photo_count, idx))
-    keep_indices = sorted((chosen_indices + remaining_indices)[:_MAX_ROUTE_STOPS])
+    ranked_indices = sorted(range(len(stops)), key=lambda idx: (-stops[idx].photo_count, idx))
+    keep_indices = sorted(ranked_indices[:_MAX_ROUTE_STOPS])
     return [stops[idx] for idx in keep_indices]
 
 
-def cluster_day_stay_points(
-    assets: tuple[ImmichAsset, ...],
-    *,
-    chosen: ImmichAsset,
-) -> list[DayRouteStop]:
-    """Clusters all same-day GPS album assets into chronological stay-point stops (~500 m)."""
-    if chosen.shot_date is None:
-        return []
+def cluster_day_stay_points(day_assets: tuple[ImmichAsset, ...]) -> list[DayRouteStop]:
+    """Clusters all GPS assets of one chosen day into chronological stay-point stops (~500 m)."""
     same_day_gps: list[tuple[ImmichAsset, float, float]] = [
         (item, item.lat, item.lon)
-        for item in assets
-        if item.shot_date == chosen.shot_date and item.lat is not None and item.lon is not None
+        for item in day_assets
+        if item.lat is not None and item.lon is not None
     ]
     if not same_day_gps:
         return []
@@ -244,12 +211,12 @@ def cluster_day_stay_points(
             sum_lat += lat
             sum_lon += lon
         else:
-            stops.append(_finalize_stop(current, chosen_id=chosen.asset_id))
+            stops.append(_finalize_stop(current))
             current = [entry]
             sum_lat = lat
             sum_lon = lon
 
-    stops.append(_finalize_stop(current, chosen_id=chosen.asset_id))
+    stops.append(_finalize_stop(current))
     return _select_key_stops(stops)
 
 
@@ -465,8 +432,30 @@ class WorldCityModifier:
         )
 
 
+def _pick_random_day_group(
+    assets: tuple[ImmichAsset, ...],
+    *,
+    excluded_days: frozenset[str],
+) -> tuple[str | None, tuple[ImmichAsset, ...]]:
+    """Groups album assets by calendar day and picks one day uniformly at random."""
+    by_day: dict[str, list[ImmichAsset]] = {}
+    undated: list[ImmichAsset] = []
+    for item in assets:
+        if item.shot_date is not None:
+            by_day.setdefault(item.shot_date.isoformat(), []).append(item)
+        else:
+            undated.append(item)
+
+    if by_day:
+        eligible = [day_key for day_key in by_day if day_key not in excluded_days]
+        pool = eligible if eligible else list(by_day.keys())
+        chosen_day = pool[secrets.randbelow(len(pool))]
+        return chosen_day, tuple(by_day[chosen_day])
+    return None, tuple(undated)
+
+
 class ImmichMemoryModifier:
-    """Picks up to 3 visually distinct same-day Immich photos and analyzes them via vision subagent."""
+    """Picks one random day uniformly, maps its full route, and sends 1..5 chronological photos."""
 
     def __init__(
         self,
@@ -482,7 +471,7 @@ class ImmichMemoryModifier:
         self._reverse_geocoder = reverse_geocoder
         self._climate = climate_client
         self._geocode_delay_sec = geocode_delay_sec
-        self._recent_immich_ids: deque[str] = deque(maxlen=_RECENT_IMMICH_IDS_WINDOW)
+        self._recent_days: deque[str] = deque(maxlen=_RECENT_IMMICH_DAYS_WINDOW)
 
     @property
     def id(self) -> str:
@@ -500,26 +489,19 @@ class ImmichMemoryModifier:
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
 
-    async def _resolve_day_route_summary(
+    async def _resolve_day_route(
         self,
         *,
         stops: list[DayRouteStop],
-        anchor_stop: DayRouteStop | None,
-        anchor_label: str,
         same_day_total: int,
-        chosen_has_gps: bool,
-    ) -> str:
+    ) -> tuple[str, str]:
+        """Geocodes every stop of the day in chronological order, returning `(route_text, fallback_place)`."""
         if not stops:
-            return ""
+            return "", ""
         resolved: list[_ResolvedStop] = []
-        for stop in stops:
-            reuses_anchor = (stop.contains_chosen and chosen_has_gps) or (
-                anchor_stop is not None and stop == anchor_stop
-            )
-            if reuses_anchor:
-                label = anchor_label
-            elif self._reverse_geocoder is not None:
-                if self._geocode_delay_sec > 0.0:
+        for idx, stop in enumerate(stops):
+            if self._reverse_geocoder is not None:
+                if idx > 0 and self._geocode_delay_sec > 0.0:
                     await asyncio.sleep(self._geocode_delay_sec)
                 levels = await self._reverse_geocoder.reverse_levels(
                     lat=stop.centroid_lat,
@@ -547,25 +529,19 @@ class ImmichMemoryModifier:
                 )
 
         merged = _merge_adjacent_resolved_stops(resolved)
-        if not merged or (len(merged) == 1 and same_day_total <= 1 and chosen_has_gps):
-            return ""
+        if not merged:
+            return "", ""
+        primary_stop = max(merged, key=lambda item: item.photo_count)
         parts = [_format_resolved_stop(stop) for stop in merged]
-        return f"маршрут этого дня по альбому ({same_day_total} фото): " + " → ".join(parts)
+        route_text = f"маршрут дня ({same_day_total} фото): " + " → ".join(parts)
+        return route_text, primary_stop.label
 
     async def _download_diverse_day_photos(
         self,
-        *,
-        assets: tuple[ImmichAsset, ...],
-        anchor: ImmichAsset,
+        day_assets: tuple[ImmichAsset, ...],
     ) -> tuple[tuple[ImmichAsset, bytes], ...]:
-        same_day = (
-            tuple(item for item in assets if item.shot_date == anchor.shot_date)
-            if anchor.shot_date is not None
-            else (anchor,)
-        )
         candidates = select_spread_day_candidates(
-            same_day,
-            anchor=anchor,
+            day_assets,
             max_candidates=_MAX_DAY_CANDIDATES,
         )
         raw_results = await asyncio.gather(
@@ -598,105 +574,85 @@ class ImmichMemoryModifier:
             logger.warning("Modifier immich_memory album '{}' returned 0 images", self._album_id)
             return
 
-        excluded = ctx.history.values_for(
-            "immich_asset_id", limit=_RECENT_IMMICH_IDS_WINDOW
-        ) | frozenset(self._recent_immich_ids)
-        pool = [item for item in assets if item.asset_id not in excluded]
-        candidates = pool if pool else list(assets)
-        chosen = candidates[secrets.randbelow(len(candidates))]
+        excluded_days = ctx.history.values_for(
+            "immich_day_date", limit=_RECENT_IMMICH_DAYS_WINDOW
+        ) | frozenset(self._recent_days)
+        day_key, day_assets = _pick_random_day_group(assets, excluded_days=excluded_days)
+        if not day_assets:
+            return
 
-        chosen_has_gps = chosen.lat is not None and chosen.lon is not None
-        day_stops = cluster_day_stay_points(assets, chosen=chosen)
-        anchor_stop: DayRouteStop | None = None
-        anchor_lat = chosen.lat
-        anchor_lon = chosen.lon
-        if not chosen_has_gps and day_stops:
-            anchor_stop = max(day_stops, key=lambda item: item.photo_count)
-            anchor_lat = anchor_stop.centroid_lat
-            anchor_lon = anchor_stop.centroid_lon
+        day_stops = cluster_day_stay_points(day_assets)
+        rep_lat: float | None = None
+        rep_lon: float | None = None
+        if day_stops:
+            main_stop = max(day_stops, key=lambda item: item.photo_count)
+            rep_lat = main_stop.centroid_lat
+            rep_lon = main_stop.centroid_lon
+        else:
+            first_gps = next(
+                (item for item in day_assets if item.lat is not None and item.lon is not None),
+                None,
+            )
+            if first_gps is not None:
+                rep_lat = first_gps.lat
+                rep_lon = first_gps.lon
 
-        photos_task = self._download_diverse_day_photos(assets=assets, anchor=chosen)
-        geo_task = (
-            self._reverse_geocoder.reverse_levels(lat=anchor_lat, lon=anchor_lon)
-            if self._reverse_geocoder is not None
-            and anchor_lat is not None
-            and anchor_lon is not None
-            else asyncio.sleep(0, result=[])
-        )
+        shot_date = day_assets[0].shot_date
+        photos_task = self._download_diverse_day_photos(day_assets)
+        route_task = self._resolve_day_route(stops=day_stops, same_day_total=len(day_assets))
         hist_task = (
             self._climate.fetch_day_weather(
-                lat=anchor_lat,
-                lon=anchor_lon,
-                target_date=chosen.shot_date,
+                lat=rep_lat,
+                lon=rep_lon,
+                target_date=shot_date,
                 today=ctx.local_today,
             )
             if self._climate is not None
-            and anchor_lat is not None
-            and anchor_lon is not None
-            and chosen.shot_date is not None
+            and rep_lat is not None
+            and rep_lon is not None
+            and shot_date is not None
             else asyncio.sleep(0, result=None)
         )
-        photos_res, geo_res, hist_res = await asyncio.gather(
+        photos_res, route_res, hist_res = await asyncio.gather(
             photos_task,
-            geo_task,
+            route_task,
             hist_task,
             return_exceptions=True,
         )
         if not isinstance(photos_res, tuple) or not photos_res:
             logger.warning(
-                "Modifier immich_memory failed to fetch photos for '{}': {}",
-                chosen.asset_id,
+                "Modifier immich_memory failed to fetch photos for day '{}': {}",
+                day_key,
                 photos_res,
             )
             return
 
-        levels: list[PlaceLevel] = geo_res if isinstance(geo_res, list) else []
-        exif_city = (
-            chosen.exif_city
-            if chosen.exif_city
-            else (anchor_stop.exif_city if anchor_stop is not None else "")
-        )
-        exif_country = (
-            chosen.exif_country
-            if chosen.exif_country
-            else (anchor_stop.exif_country if anchor_stop is not None else "")
-        )
-        place_label = _format_place_from_levels(
-            levels=levels,
-            exif_city=exif_city,
-            exif_country=exif_country,
-        )
-        same_day_total = (
-            sum(1 for item in assets if item.shot_date == chosen.shot_date)
-            if chosen.shot_date is not None
-            else 1
-        )
-        day_route = await self._resolve_day_route_summary(
-            stops=day_stops,
-            anchor_stop=anchor_stop,
-            anchor_label=place_label,
-            same_day_total=same_day_total,
-            chosen_has_gps=chosen_has_gps,
-        )
+        day_route, fallback_place = route_res if isinstance(route_res, tuple) else ("", "")
+        if not fallback_place:
+            exif_city = next((item.exif_city for item in day_assets if item.exif_city), "")
+            exif_country = next((item.exif_country for item in day_assets if item.exif_country), "")
+            fallback_place = ", ".join(part for part in (exif_city, exif_country) if part)
         hist_weather = hist_res if isinstance(hist_res, HistoricalDayWeather) else None
 
         vision = await self._run_vision_subagent(
             ctx=ctx,
             selected=photos_res,
-            place_label=place_label,
             day_route=day_route,
+            fallback_place=fallback_place,
             hist_weather=hist_weather,
         )
-        for asset, _ in photos_res:
-            self._recent_immich_ids.append(asset.asset_id)
+        if day_key is not None:
+            self._recent_days.append(day_key)
 
+        place_title = vision.place_title.strip() or fallback_place
         self._publish_artifacts(
             ctx=ctx,
+            day_key=day_key,
             selected=photos_res,
             vision=vision,
-            place_label=place_label,
-            anchor_lat=anchor_lat,
-            anchor_lon=anchor_lon,
+            place_title=place_title,
+            rep_lat=rep_lat,
+            rep_lon=rep_lon,
             hist_weather=hist_weather,
             day_route=day_route,
         )
@@ -706,25 +662,25 @@ class ImmichMemoryModifier:
         *,
         ctx: PipelineContext,
         selected: tuple[tuple[ImmichAsset, bytes], ...],
-        place_label: str,
         day_route: str,
+        fallback_place: str,
         hist_weather: HistoricalDayWeather | None,
     ) -> ImmichMemorySubagentOutput:
-        lines: list[str] = [f"Передано фотографий: {len(selected)}"]
+        lines: list[str] = [f"Передано фотографий (в хронологическом порядке): {len(selected)}"]
         first_asset = selected[0][0]
         if first_asset.shot_date is not None:
             lines.append(f"Дата съёмки: {format_russian_date(first_asset.shot_date)}")
-        if place_label:
-            lines.append(f"Место: {place_label}")
         if day_route:
-            lines.append(f"Маршрут дня: {day_route}")
+            lines.append(f"Полный маршрут дня: {day_route}")
+        elif fallback_place:
+            lines.append(f"Адрес по EXIF: {fallback_place}")
         if hist_weather is not None:
-            lines.append(f"Погода в день съёмки: {hist_weather.to_russian_summary()}")
+            lines.append(f"Архивная погода в день съёмки: {hist_weather.to_russian_summary()}")
         for idx, (asset, _) in enumerate(selected, start=1):
             t_str = asset.shot_at.strftime("%H:%M") if asset.shot_at is not None else "время неизвестно"
             desc = f" · подпись: {asset.description}" if asset.description else ""
             lines.append(f"Кадр {idx}: {t_str}{desc}")
-        lines.append("Проанализируй кадры честно и вызови `submit_result`.")
+        lines.append("Проанализируй весь маршрут дня и кадры честно и вызови `submit_result`.")
 
         spec = SubagentSpec(
             name="immich_memory",
@@ -745,11 +701,12 @@ class ImmichMemoryModifier:
         self,
         *,
         ctx: PipelineContext,
+        day_key: str | None,
         selected: tuple[tuple[ImmichAsset, bytes], ...],
         vision: ImmichMemorySubagentOutput,
-        place_label: str,
-        anchor_lat: float | None,
-        anchor_lon: float | None,
+        place_title: str,
+        rep_lat: float | None,
+        rep_lon: float | None,
         hist_weather: HistoricalDayWeather | None,
         day_route: str,
     ) -> None:
@@ -760,8 +717,8 @@ class ImmichMemoryModifier:
                 prefix_parts.append(asset.shot_date.strftime("%d.%m.%Y"))
             if asset.shot_at is not None:
                 prefix_parts.append(asset.shot_at.strftime("%H:%M"))
-            if place_label:
-                prefix_parts.append(place_label)
+            if place_title:
+                prefix_parts.append(place_title)
             sub_cap = vision.photo_captions[idx].strip() if idx < len(vision.photo_captions) else ""
             prefix = " · ".join(prefix_parts)
             caption = f"{prefix} — {sub_cap}" if prefix and sub_cap else (sub_cap if sub_cap else prefix)
@@ -776,31 +733,33 @@ class ImmichMemoryModifier:
             )
             media_assets.append(media_item)
             ctx.bus.publish(MEDIA_ASSETS, media_item)
+
+        if day_key is not None:
             ctx.bus.publish(
                 HISTORY_TAGS,
-                HistoryTag(modifier_id=self.id, key="immich_asset_id", value=asset.asset_id),
+                HistoryTag(modifier_id=self.id, key="immich_day_date", value=day_key),
             )
 
         ctx.bus.publish(
             RICH_SECTIONS,
             RichSection(
                 section_id=self.id,
-                title=f"Фото из общего альбома ({len(media_assets)} шт., {place_label if place_label else 'Immich'})",
+                title=f"Фото из общего альбома ({len(media_assets)} шт., {place_title if place_title else 'Immich'})",
                 blocks=(
                     build_photo_or_slideshow_block(
                         media_assets,
-                        slideshow_caption=_build_slideshow_caption(selected, place_label),
+                        slideshow_caption=_build_slideshow_caption(selected, place_title),
                     ),
                 ),
             ),
         )
-        if anchor_lat is not None and anchor_lon is not None and place_label:
+        if rep_lat is not None and rep_lon is not None and place_title:
             ctx.bus.publish(
                 GEO_TARGETS,
                 GeoTarget(
-                    label=place_label,
-                    lat=anchor_lat,
-                    lon=anchor_lon,
+                    label=place_title,
+                    lat=rep_lat,
+                    lon=rep_lon,
                     query_city=None,
                     role="immich_memory",
                     source_modifier=self.id,
@@ -814,13 +773,13 @@ class ImmichMemoryModifier:
         meta_lines: list[str] = []
         if first_asset.shot_date is not None:
             meta_lines.append(f"Дата съёмки: {format_russian_date(first_asset.shot_date)}")
-        if place_label:
-            meta_lines.append(f"Место: {place_label}")
+        if place_title:
+            meta_lines.append(f"Место: {place_title}")
         if day_route:
             meta_lines.append(day_route)
         if hist_weather is not None:
             meta_lines.append(f"Погода в день съёмки: {hist_weather.to_russian_summary()}")
-        meta_lines.append(f"Описание кадров ({len(media_assets)} фото): {vision.day_narrative_brief}")
+        meta_lines.append(f"Описание дня и кадров ({len(media_assets)} фото): {vision.day_narrative_brief}")
         if vision.notable_details:
             meta_lines.append("Детали: " + "; ".join(vision.notable_details))
 
@@ -830,7 +789,7 @@ class ImmichMemoryModifier:
                 modifier_id=self.id,
                 heading="Общее фотовоспоминание (кадры встроены в сообщение)",
                 body="\n".join(meta_lines),
-                summary_label=f"фото Immich ({len(media_assets)} шт., {place_label if place_label else 'альбом'})",
+                summary_label=f"фото Immich ({len(media_assets)} шт., {place_title if place_title else 'альбом'})",
                 priority=30,
             ),
         )

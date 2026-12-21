@@ -63,6 +63,7 @@ class ImmichMemorySubagentOutput(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    place_title: str = Field(min_length=1)
     day_narrative_brief: str = Field(min_length=30)
     photo_captions: tuple[str, ...] = Field(min_length=1, max_length=5)
     notable_details: tuple[str, ...] = Field(min_length=1, max_length=5)

@@ -589,9 +589,10 @@ async def test_photo_selection_spreads_day_and_deduplicates_visually_similar_dha
         ImmichAsset(f"a{i}", day, datetime(2026, 7, 14, 9 + i, 0), 55.7, 37.6, "", "", "")
         for i in range(10)
     )
-    spread = select_spread_day_candidates(assets, anchor=assets[5], max_candidates=4)
+    spread = select_spread_day_candidates(assets, max_candidates=4)
     assert len(spread) == 4
-    assert spread[0].asset_id == "a5"
+    assert spread[0].asset_id == "a0"
+    assert spread[-1].asset_id == "a9"
 
     deduped = await deduplicate_by_dhash_async(
         [(assets[0], jpg_a), (assets[1], jpg_a_dup), (assets[2], jpg_b), (assets[3], jpg_c)],
@@ -746,6 +747,7 @@ async def test_immich_memory_modifier_builds_slideshow_for_diverse_same_day_phot
         _ = (spec, user_prompt, on_step, on_llm_call)
         received_images.append(len(images))
         return ImmichMemorySubagentOutput(
+            place_title="Парк Горького, Москва",
             day_narrative_brief="Летняя прогулка по Москве с двумя разными ракурсами.",
             notable_details=("солнечный свет", "река"),
             photo_captions=("Утренний кадр", "Дневной кадр"),
@@ -839,8 +841,8 @@ async def test_world_city_and_history_verify_footer_urls_against_searxng() -> No
     assert len(hist_sec.blocks[0].blocks) == 1
 
 
-def test_format_place_from_levels_preserves_city_and_drops_noisy_district() -> None:
-    """City is always kept over administrative district so Kostroma/Tula are never truncated."""
+def test_format_place_from_levels_joins_all_deduplicated_levels() -> None:
+    """_format_place_from_levels preserves the complete deduplicated address chain for the vision subagent."""
     kostroma = _format_place_from_levels(
         levels=[
             PlaceLevel(kind="spot", label="Советская улица"),
@@ -850,27 +852,18 @@ def test_format_place_from_levels_preserves_city_and_drops_noisy_district() -> N
         exif_city="",
         exif_country="",
     )
-    assert kostroma == "Советская улица, Кострома"
+    assert kostroma == "Советская улица, Центральный район, Кострома"
 
     tula = _format_place_from_levels(
         levels=[
             PlaceLevel(kind="district", label="Советский территориальный округ"),
             PlaceLevel(kind="city", label="Тула"),
+            PlaceLevel(kind="area", label="Тульская область"),
         ],
         exif_city="",
         exif_country="",
     )
-    assert tula == "Тула"
-
-    district_only = _format_place_from_levels(
-        levels=[
-            PlaceLevel(kind="spot", label="Парк Горького"),
-            PlaceLevel(kind="district", label="Якиманка"),
-        ],
-        exif_city="",
-        exif_country="",
-    )
-    assert district_only == "Парк Горького, Якиманка"
+    assert tula == "Советский территориальный округ, Тула, Тульская область"
 
 
 @pytest.mark.asyncio
