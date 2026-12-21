@@ -425,6 +425,13 @@ async def test_screen_manager_edit_message_updates_card_in_place_without_touchin
         text="<b>Дайджест 1</b>\n\n<i>❤️ Сохранено</i>",
     )
     mock_bot.edit_message_text.assert_awaited_once()
+    mock_bot.edit_message_reply_markup = AsyncMock(return_value=True)
+    await sm.edit_reply_markup(chat_id=1008, message_id=601, reply_markup=None)
+    mock_bot.edit_message_reply_markup.assert_awaited_once_with(
+        chat_id=1008,
+        message_id=601,
+        reply_markup=None,
+    )
     mock_bot.delete_message.assert_not_awaited()
     assert await fake_redis.get(RedisKeys.active_screen(1008)) is None
 

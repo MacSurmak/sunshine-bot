@@ -279,9 +279,23 @@ def test_builder_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def post_reaction_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup:
-    """Navigation keyboard shown after reacting to a digest (with test builder entry for admins)."""
+def post_reaction_kb(
+    l10n: LexiconSchema,
+    *,
+    is_admin: bool,
+    reaction_badge: str | None = None,
+) -> InlineKeyboardMarkup:
+    """Navigation keyboard shown after reacting to a digest without touching Rich Message content."""
     rows: list[list[InlineKeyboardButton]] = []
+    if reaction_badge:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=reaction_badge,
+                    callback_data=SunshineCb(action="noop").pack(),
+                )
+            ]
+        )
     if is_admin:
         rows.append(test_digest_entry_row(l10n))
     rows.append(

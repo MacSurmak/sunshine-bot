@@ -355,10 +355,8 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
         messages: list[ChatMessage],
         *,
         tools: list[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
     ) -> LlmResponse:
-        del tools, use_web_search, use_knowledge
+        del tools
         if len(messages) == 2:
             seen_prompts.append(str(messages[1]["content"]))
             return LlmResponse(

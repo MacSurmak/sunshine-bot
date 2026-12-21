@@ -482,7 +482,7 @@ class ScreenManager:
         text: str,
         reply_markup: InlineKeyboardMarkup | None = None,
     ) -> None:
-        """Edits a specific message or card in place (e.g. syncing shared digest reactions)."""
+        """Edits a specific plain-text message or card in place."""
         try:
             await self._bot.edit_message_text(
                 chat_id=chat_id,
@@ -494,6 +494,31 @@ class ScreenManager:
             if _NOT_MODIFIED_MARKER not in str(exc).lower():
                 logger.warning(
                     "Message edit failed for chat_id={} message_id={}: {}",
+                    chat_id,
+                    message_id,
+                    exc,
+                )
+        except TelegramForbiddenError:
+            await self._mark_inactive(chat_id)
+
+    async def edit_reply_markup(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        """Updates only the inline keyboard of a message (safe for Bot API 10+ Rich Messages)."""
+        try:
+            await self._bot.edit_message_reply_markup(
+                chat_id=chat_id,
+                message_id=message_id,
+                reply_markup=reply_markup,
+            )
+        except TelegramBadRequest as exc:
+            if _NOT_MODIFIED_MARKER not in str(exc).lower():
+                logger.warning(
+                    "Reply markup edit failed for chat_id={} message_id={}: {}",
                     chat_id,
                     message_id,
                     exc,
@@ -596,10 +621,24 @@ class Responder:
         text: str,
         reply_markup: InlineKeyboardMarkup | None = None,
     ) -> None:
-        """Edits a specific message or card in any chat (e.g. syncing shared reactions)."""
+        """Edits a specific plain-text message or card in any chat."""
         await self._screen_manager.edit_message(
             chat_id=chat_id,
             message_id=message_id,
             text=text,
+            reply_markup=reply_markup,
+        )
+
+    async def edit_reply_markup(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        """Updates only the inline keyboard of a message without altering Rich Message blocks."""
+        await self._screen_manager.edit_reply_markup(
+            chat_id=chat_id,
+            message_id=message_id,
             reply_markup=reply_markup,
         )

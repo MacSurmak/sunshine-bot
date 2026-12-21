@@ -1,4 +1,4 @@
-"""Async Immich REST API client for Phase 2A shared-album photo memories.
+"""Async Immich REST API client for shared-album photo memories.
 
 Responsibility:
     Queries a configured Immich shared album via paginated

@@ -312,10 +312,8 @@ async def test_subagent_runner_executes_tools_retries_invalid_submit_and_validat
         messages: list[ChatMessage],
         *,
         tools: list[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
     ) -> LlmResponse:
-        _ = (messages, tools, use_web_search, use_knowledge)
+        _ = (messages, tools)
         step["n"] += 1
         if step["n"] == 1:
             return LlmResponse(
@@ -908,10 +906,8 @@ async def test_subagent_runner_reports_detailed_tool_trace_and_llm_call_count(
         messages: list[ChatMessage],
         *,
         tools: list[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
     ) -> LlmResponse:
-        _ = (messages, tools, use_web_search, use_knowledge)
+        _ = (messages, tools)
         out = responses[idx["i"]]
         idx["i"] += 1
         return out

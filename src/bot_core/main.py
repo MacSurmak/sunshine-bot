@@ -276,7 +276,6 @@ def _build_sunshine_bundle(
         api_key=settings.secrets.llm_api_key,
         model=settings.llm.model,
         timeout_sec=float(settings.llm.timeout_sec),
-        knowledge_collection_id=settings.llm.knowledge_collection_id,
     )
     prompt_loader = PromptLoader(resolve_prompts_dir())
     geo_client = GeoTelemetryClient(http_client=http_client)

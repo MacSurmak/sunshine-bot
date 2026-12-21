@@ -17,7 +17,7 @@ Dependencies:
     datetime, enum, sqlalchemy, bot_core.domain.base.
 
 Extension Point:
-    Add Phase 2/3 tables (e.g. cartographic data logs, Immich photo memory history)
+    Add new domain ORM tables (e.g. structured inbound context and feedback logs)
     in this module or sibling files under `bot_core/domain/`.
 """
 
