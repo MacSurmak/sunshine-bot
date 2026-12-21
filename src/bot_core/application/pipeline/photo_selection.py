@@ -27,6 +27,7 @@ from datetime import datetime
 from io import BytesIO
 from typing import Final
 
+from loguru import logger
 from PIL import Image, UnidentifiedImageError
 
 from bot_core.infrastructure.clients.immich import ImmichAsset
@@ -112,7 +113,8 @@ def deduplicate_by_dhash(
     for asset, raw_bytes in downloaded:
         try:
             digest = compute_dhash(raw_bytes)
-        except (UnidentifiedImageError, OSError, ValueError):
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            logger.warning("Skipping undecodable Immich asset {}: {}", asset.asset_id, exc)
             if not selected:
                 selected.append((asset, raw_bytes))
             continue

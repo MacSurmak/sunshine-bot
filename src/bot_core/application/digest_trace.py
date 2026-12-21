@@ -53,6 +53,7 @@ class TraceSnapshot:
     elapsed_sec: int
     steps: tuple[str, ...]
     shortlist_batches: tuple[ShortlistBatchRecord, ...]
+    llm_calls: int = 0
 
 
 class DigestTraceRecorder:
@@ -62,11 +63,16 @@ class DigestTraceRecorder:
         self._started_at = time.monotonic()
         self._steps: list[str] = []
         self._batches: list[ShortlistBatchRecord] = []
+        self._llm_calls = 0
 
     @property
     def elapsed_sec(self) -> int:
         """Returns whole seconds elapsed since the digest run started."""
         return int(time.monotonic() - self._started_at)
+
+    def record_llm_call(self) -> None:
+        """Increments total LLM request counter (subagents + composer)."""
+        self._llm_calls += 1
 
     def record_step(self, stage: str) -> None:
         """Records a formatted timestamped HTML step line."""
@@ -88,6 +94,7 @@ class DigestTraceRecorder:
             elapsed_sec=self.elapsed_sec,
             steps=tuple(self._steps),
             shortlist_batches=tuple(self._batches),
+            llm_calls=self._llm_calls,
         )
 
 
@@ -163,6 +170,9 @@ def format_admin_trace_html(
         display_word=html.escape(display_word),
         source=html.escape(word_source),
     )
+    if trace.llm_calls > 0:
+        first_line, sep, rest = headline.partition("\n")
+        headline = f"{first_line} · LLM: {trace.llm_calls}{sep}{rest}"
     words_block = _format_batch_lines(
         trace.shortlist_batches,
         chosen_base_word=base_word,

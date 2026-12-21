@@ -46,6 +46,7 @@ class PipelineContext:
     history: DigestHistory
     session_factory: async_sessionmaker[AsyncSession]
     on_progress: Callable[[str], Awaitable[None]] | None = None
+    on_llm_call: Callable[[], None] | None = None
 
     @property
     def local_today(self) -> date:

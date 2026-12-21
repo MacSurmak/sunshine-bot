@@ -109,6 +109,7 @@ class SubagentRunner:
         user_prompt: str,
         images: Sequence[bytes] = (),
         on_step: Callable[[str], Awaitable[None]] | None = None,
+        on_llm_call: Callable[[], None] | None = None,
     ) -> OutputT:
         """Executes `spec` in isolation and returns a validated `OutputT` instance."""
         try:
@@ -134,7 +135,34 @@ class SubagentRunner:
                 tool_map=tool_map,
                 all_schemas=all_schemas,
                 on_step=on_step,
+                on_llm_call=on_llm_call,
             )
+
+    @staticmethod
+    def _format_tool_trace(
+        *,
+        spec_name: str,
+        tool_name: str,
+        arguments: dict[str, JsonValue],
+        payload: dict[str, JsonValue],
+    ) -> str:
+        err = payload.get("error")
+        if isinstance(err, str) and err:
+            return f"Субагент {spec_name}: {tool_name} → ошибка"
+        query = arguments.get("query")
+        if isinstance(query, str) and query.strip():
+            short_q = query.strip()[:48]
+            results = payload.get("results")
+            if isinstance(results, list):
+                return f"Субагент {spec_name}: {tool_name}(«{short_q}») → {len(results)} снипп."
+            papers = payload.get("papers")
+            if isinstance(papers, list):
+                return f"Субагент {spec_name}: {tool_name}(«{short_q}») → {len(papers)} статей"
+            return f"Субагент {spec_name}: {tool_name}(«{short_q}»)"
+        doi = arguments.get("doi")
+        if isinstance(doi, str) and doi.strip():
+            return f"Субагент {spec_name}: {tool_name}({doi.strip()}) → ok"
+        return f"Субагент {spec_name}: {tool_name} → ok"
 
     async def _execute_loop[OutputT: BaseModel](
         self,
@@ -144,10 +172,13 @@ class SubagentRunner:
         tool_map: dict[str, SubagentTool],
         all_schemas: tuple[ToolSchema, ...],
         on_step: Callable[[str], Awaitable[None]] | None,
+        on_llm_call: Callable[[], None] | None,
     ) -> OutputT:
         for step in range(1, spec.max_steps + 1):
             if on_step is not None:
-                await on_step(f"Субагент {spec.name} (шаг {step})…")
+                await on_step(f"Субагент {spec.name} (шаг {step}): запрос к LLM…")
+            if on_llm_call is not None:
+                on_llm_call()
             try:
                 response = await self._llm.complete(messages, tools=all_schemas)
             except LlmClientError as exc:
@@ -170,6 +201,8 @@ class SubagentRunner:
                         tool_call.arguments,
                     )
                     if validated is not None:
+                        if on_step is not None:
+                            await on_step(f"Субагент {spec.name}: готово ✓")
                         return validated
                     logger.warning(
                         "Subagent '{}' submitted invalid output on step {}: {}",
@@ -177,6 +210,8 @@ class SubagentRunner:
                         step,
                         error_text,
                     )
+                    if on_step is not None:
+                        await on_step(f"Субагент {spec.name}: ошибка валидации → повтор")
                     messages.append(
                         make_tool_result_message(
                             tool_call.call_id,
@@ -196,6 +231,15 @@ class SubagentRunner:
                     continue
 
                 tool_payload = await tool.handler(tool_call.arguments)
+                if on_step is not None:
+                    await on_step(
+                        self._format_tool_trace(
+                            spec_name=spec.name,
+                            tool_name=tool_call.name,
+                            arguments=tool_call.arguments,
+                            payload=tool_payload,
+                        )
+                    )
                 messages.append(make_tool_result_message(tool_call.call_id, tool_payload))
 
         msg = f"Subagent '{spec.name}' exhausted max_steps={spec.max_steps} without valid output"

@@ -40,12 +40,10 @@ from aiogram.types import (
     InputRichBlockParagraph,
     InputRichBlockPhoto,
     InputRichBlockSlideshow,
-    InputRichBlockTable,
     InputRichBlockUnion,
     InputRichMessage,
     Location,
     RichBlockCaption,
-    RichBlockTableCell,
     RichTextBold,
     RichTextCode,
     RichTextItalic,
@@ -56,8 +54,7 @@ from aiogram.types import (
     RichTextUrl,
 )
 
-from bot_core.application.pipeline.artifacts import MediaAsset, RichSection, WeatherReport
-from bot_core.domain.formatting import format_signed_float, format_signed_int, format_temp_c
+from bot_core.application.pipeline.artifacts import MediaAsset, RichSection
 
 _SECTION_MARKER_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*\[\[section:([a-z0-9_]+)\]\]\s*$",
@@ -195,58 +192,6 @@ def build_rich_digest(
 
     return InputRichMessage(blocks=blocks)
 
-
-def _format_report_temp(report: WeatherReport) -> str:
-    if report.is_forecast and report.temp_min_c is not None and report.temp_max_c is not None:
-        if report.temp_min_c == report.temp_max_c:
-            return format_temp_c(report.temp_max_c)
-        return f"{format_signed_int(report.temp_min_c)}..{format_temp_c(report.temp_max_c)}"
-    if report.temp_c is not None:
-        return format_temp_c(report.temp_c)
-    return "—"
-
-
-def _format_report_anomaly(report: WeatherReport) -> str:
-    if report.anomaly_c is None:
-        return "—"
-    return f"{format_signed_float(report.anomaly_c)}°C"
-
-
-def build_weather_table_block(
-    reports: Sequence[WeatherReport],
-    *,
-    caption: str = "",
-) -> InputRichBlockTable:
-    """Builds a compact bordered Telegram Rich Table summarizing all tracked cities."""
-    rows: list[list[RichBlockTableCell]] = [
-        [
-            RichBlockTableCell(align="left", valign="middle", text="Место", is_header=True),
-            RichBlockTableCell(align="right", valign="middle", text="Темп.", is_header=True),
-            RichBlockTableCell(align="right", valign="middle", text="Ощущ.", is_header=True),
-            RichBlockTableCell(align="right", valign="middle", text="К норме", is_header=True),
-        ]
-    ]
-    for report in reports:
-        feels = format_temp_c(report.feels_like_c) if report.feels_like_c is not None else "—"
-        rows.append(
-            [
-                RichBlockTableCell(align="left", valign="middle", text=report.label),
-                RichBlockTableCell(align="right", valign="middle", text=_format_report_temp(report)),
-                RichBlockTableCell(align="right", valign="middle", text=feels),
-                RichBlockTableCell(
-                    align="right",
-                    valign="middle",
-                    text=_format_report_anomaly(report),
-                ),
-            ]
-        )
-    return InputRichBlockTable(
-        cells=rows,
-        is_bordered=True,
-        is_striped=True,
-        is_compact=True,
-        caption=caption if caption else None,
-    )
 
 
 def build_map_block(

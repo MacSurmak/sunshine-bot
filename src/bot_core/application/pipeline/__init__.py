@@ -45,7 +45,6 @@ from bot_core.application.pipeline.rich_builder import (
     build_map_block,
     build_photo_or_slideshow_block,
     build_rich_digest,
-    build_weather_table_block,
     html_to_rich_text,
     strip_section_markers,
 )
@@ -89,7 +88,6 @@ __all__ = [
     "build_map_block",
     "build_photo_or_slideshow_block",
     "build_rich_digest",
-    "build_weather_table_block",
     "html_to_rich_text",
     "parse_digest_history",
     "resolve_dag_layers",

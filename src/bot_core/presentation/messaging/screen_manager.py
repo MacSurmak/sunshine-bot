@@ -141,35 +141,12 @@ class ScreenManager:
         chat_id: int,
         previous_msg_id: int | None,
         *,
-        preserve_content: bool = False,
+        preserve_content: bool = True,
     ) -> None:
-        """Retires the prior screen: strips only buttons if preserved, else deletes."""
+        """Retires the prior screen by stripping its inline keyboard while preserving message history."""
+        _ = preserve_content
         if previous_msg_id is None:
             return
-        if preserve_content:
-            await self._strip_reply_markup(chat_id, previous_msg_id)
-            return
-        try:
-            await self._bot.delete_message(chat_id=chat_id, message_id=previous_msg_id)
-            return
-        except TelegramBadRequest as exc:
-            logger.debug(
-                "Cannot delete screen {} in chat {} ({}), falling back to removing markup",
-                previous_msg_id,
-                chat_id,
-                exc,
-            )
-        except TelegramForbiddenError:
-            await self._mark_inactive(chat_id)
-            return
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after)
-            try:
-                await self._bot.delete_message(chat_id=chat_id, message_id=previous_msg_id)
-                return
-            except TelegramBadRequest as retry_exc:
-                logger.debug("Retry delete failed for {}: {}", previous_msg_id, retry_exc)
-
         await self._strip_reply_markup(chat_id, previous_msg_id)
 
     async def _safe_send(
@@ -346,6 +323,7 @@ class ScreenManager:
         document: str | InputFile | None = None,
         preserve_content: bool = False,
         allow_edit_preserved: bool = False,
+        keep_source_markup: bool = False,
     ) -> Message | None:
         """Renders the single active interactive screen (text, photo, or document) for `chat_id`."""
         if photo is not None and document is not None:
@@ -387,7 +365,8 @@ class ScreenManager:
 
             await self._retire_previous(chat_id, prev_id, preserve_content=prev_keep)
             if (
-                source_callback is not None
+                not keep_source_markup
+                and source_callback is not None
                 and isinstance(source_callback.message, Message)
                 and source_callback.message.message_id != prev_id
             ):
@@ -565,6 +544,7 @@ class Responder:
         document: str | InputFile | None = None,
         preserve_content: bool = False,
         allow_edit_preserved: bool = False,
+        keep_source_markup: bool = False,
     ) -> Message | None:
         """Renders the active bottom screen (text, photo, or document) for the current chat."""
         return await self._screen_manager.show_screen(
@@ -577,6 +557,7 @@ class Responder:
             document=document,
             preserve_content=preserve_content,
             allow_edit_preserved=allow_edit_preserved,
+            keep_source_markup=keep_source_markup,
         )
 
     async def send_to(

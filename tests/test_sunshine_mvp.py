@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Final
@@ -313,8 +313,9 @@ def _make_mvp_subagent() -> SubagentRunner:
         user_prompt: str,
         images: tuple[bytes, ...] = (),
         on_step: ProgressCallback | None = None,
+        on_llm_call: Callable[[], None] | None = None,
     ) -> BaseModel:
-        _ = (user_prompt, images, on_step)
+        _ = (user_prompt, images, on_step, on_llm_call)
         if spec.name == "world_city":
             return WorldCitySubagentOutput(
                 russian_name="Рейкьявик",

@@ -268,6 +268,7 @@ async def test_screen_manager_media_transitions_and_caption_overflow(
         side_effect=[_sample_msg(500, 20, with_photo=True), _sample_msg(500, 40, with_photo=True)]
     )
     mock_bot.delete_message = AsyncMock()
+    mock_bot.edit_message_reply_markup = AsyncMock()
     mock_bot.edit_message_text = AsyncMock()
 
     sm = ScreenManager(
@@ -282,17 +283,27 @@ async def test_screen_manager_media_transitions_and_caption_overflow(
 
     # 1. Text screen -> msg 10
     await sm.show_screen(chat_id=500, text="Initial", reply_markup=_sample_kb())
-    # 2. Photo screen -> deletes msg 10, sends photo msg 20
+    # 2. Photo screen -> strips markup on msg 10 without deleting it, sends photo msg 20
     await sm.show_screen(chat_id=500, text="Caption", photo="file_photo_1", reply_markup=_sample_kb())
-    mock_bot.delete_message.assert_awaited_with(chat_id=500, message_id=10)
+    mock_bot.edit_message_reply_markup.assert_awaited_with(
+        chat_id=500,
+        message_id=10,
+        reply_markup=None,
+    )
+    mock_bot.delete_message.assert_not_awaited()
     mock_bot.send_photo.assert_awaited()
 
-    # 3. Callback on photo msg 20 switching back to text -> retires photo 20 (no edit_message_text!)
+    # 3. Callback on photo msg 20 switching back to text -> strips markup on photo 20 (no edit_message_text!)
     cb = MagicMock(spec=CallbackQuery)
     cb.message = _sample_msg(500, 20, with_photo=True)
     await sm.show_screen(chat_id=500, text="Back to text", reply_markup=_sample_kb(), source_callback=cb)
     mock_bot.edit_message_text.assert_not_awaited()
-    mock_bot.delete_message.assert_awaited_with(chat_id=500, message_id=20)
+    mock_bot.edit_message_reply_markup.assert_awaited_with(
+        chat_id=500,
+        message_id=20,
+        reply_markup=None,
+    )
+    mock_bot.delete_message.assert_not_awaited()
 
     # 4. Photo with caption > 1024 chars -> sends photo without caption + text message 41 with markup
     long_text = "A" * _LONG_CAPTION_LEN
