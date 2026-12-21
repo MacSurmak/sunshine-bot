@@ -1,10 +1,10 @@
 """Async OpenStreetMap Nominatim reverse-geocoding client for hierarchical place levels.
 
 Responsibility:
-    Resolves WGS84 coordinates into a clean, deduplicated scale hierarchy from the
-    nearest meaningful object/spot up to the city level (and enclosing municipality
-    or county when the settlement is a small village/hamlet without a major city),
-    reusable for both pin-based saved-place onboarding and Phase 2 photo memories.
+    Resolves WGS84 coordinates into a simple, deduplicated flat hierarchy of
+    address levels (`spot`, `district`, `city`, `area`) directly from OSM
+    Nominatim `address` fields, reusable for both pin-based saved-place
+    onboarding and full-day route geocoding in `immich_memory`.
 
 Invariants:
     - Zero synchronous HTTP calls; uses the shared managed `httpx.AsyncClient`.
@@ -15,7 +15,7 @@ Dependencies:
     dataclasses, http, typing, httpx, loguru.
 
 Extension Point:
-    Reuse `reverse_levels()` in Phase 2A (`immich_memory`) to describe EXIF photo spots.
+    Reuse `reverse_levels()` in `immich_memory` to geocode every stop along a day's route.
 """
 
 from __future__ import annotations
@@ -50,14 +50,13 @@ _DISTRICT_ADDRESS_KEYS: Final[tuple[str, ...]] = (
     "borough",
     "district",
 )
-_MAJOR_CITY_ADDRESS_KEYS: Final[tuple[str, ...]] = (
+_CITY_ADDRESS_KEYS: Final[tuple[str, ...]] = (
     "city",
     "town",
-)
-_SMALL_SETTLEMENT_ADDRESS_KEYS: Final[tuple[str, ...]] = (
     "village",
     "hamlet",
     "isolated_dwelling",
+    "municipality",
 )
 _AREA_ADDRESS_KEYS: Final[tuple[str, ...]] = (
     "municipality",
@@ -118,31 +117,15 @@ def _extract_levels_from_payload(payload: dict[str, str | dict[str, str]]) -> li
         else _first_address_value(address, _SPOT_ADDRESS_KEYS)
     )
     district_label = _first_address_value(address, _DISTRICT_ADDRESS_KEYS)
-    major_city_label = _first_address_value(address, _MAJOR_CITY_ADDRESS_KEYS)
-    small_settlement_label = _first_address_value(address, _SMALL_SETTLEMENT_ADDRESS_KEYS)
-    area_label = (
-        None
-        if major_city_label is not None
-        else _first_address_value(address, _AREA_ADDRESS_KEYS)
-    )
-    city_label = (
-        major_city_label
-        if major_city_label is not None
-        else (
-            small_settlement_label
-            if small_settlement_label is not None
-            else area_label
-        )
-    )
+    city_label = _first_address_value(address, _CITY_ADDRESS_KEYS)
+    area_label = _first_address_value(address, _AREA_ADDRESS_KEYS)
 
     candidates: list[tuple[str, str | None]] = [
         ("spot", spot_label),
         ("district", district_label),
         ("city", city_label),
+        ("area", area_label),
     ]
-    if major_city_label is None and small_settlement_label is not None and area_label is not None:
-        candidates.append(("area", area_label))
-
     levels: list[PlaceLevel] = []
     seen: set[str] = set()
     for kind, label in candidates:
@@ -157,7 +140,7 @@ def _extract_levels_from_payload(payload: dict[str, str | dict[str, str]]) -> li
 
 
 class ReverseGeocoderClient:
-    """Fail-safe OSM Nominatim reverse-geocoding client returning spot-to-city scale levels."""
+    """Fail-safe OSM Nominatim reverse-geocoding client returning flat address levels."""
 
     def __init__(
         self,
@@ -175,7 +158,7 @@ class ReverseGeocoderClient:
         lon: float,
         lang: str = "ru",
     ) -> list[PlaceLevel]:
-        """Returns deduplicated geographic scale options from nearest spot up to city."""
+        """Returns deduplicated geographic scale options from nearest spot up to area."""
         params: dict[str, str | float | int] = {
             "format": "jsonv2",
             "lat": lat,
