@@ -149,3 +149,28 @@ def test_resolve_city_candidates_disambiguates_only_real_homonyms() -> None:
     winner3, options3 = resolve_city_candidates("Киров, Калужская", [kirov_kaluga, kirov_kirov])
     assert winner3 == kirov_kaluga
     assert options3 == []
+
+
+@pytest.mark.asyncio
+async def test_nominatim_preserves_enclosing_area_for_small_village() -> None:
+    """Small village without city/town keeps its municipality/county as an area level."""
+    payload = {
+        "name": "",
+        "address": {
+            "village": "Толстоухово",
+            "county": "Калязинский муниципальный округ",
+            "state": "Тверская область",
+        },
+    }
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        geocoder = ReverseGeocoderClient(http)
+        levels = await geocoder.reverse_levels(lat=57.24, lon=37.86, lang="ru")
+
+    assert levels == [
+        PlaceLevel(kind="city", label="Толстоухово"),
+        PlaceLevel(kind="area", label="Калязинский муниципальный округ"),
+    ]

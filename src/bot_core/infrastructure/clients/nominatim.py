@@ -2,7 +2,8 @@
 
 Responsibility:
     Resolves WGS84 coordinates into a clean, deduplicated scale hierarchy from the
-    nearest meaningful object/spot up to the city level (never coarser than city),
+    nearest meaningful object/spot up to the city level (and enclosing municipality
+    or county when the settlement is a small village/hamlet without a major city),
     reusable for both pin-based saved-place onboarding and Phase 2 photo memories.
 
 Invariants:
@@ -49,12 +50,20 @@ _DISTRICT_ADDRESS_KEYS: Final[tuple[str, ...]] = (
     "borough",
     "district",
 )
-_CITY_ADDRESS_KEYS: Final[tuple[str, ...]] = (
+_MAJOR_CITY_ADDRESS_KEYS: Final[tuple[str, ...]] = (
     "city",
     "town",
+)
+_SMALL_SETTLEMENT_ADDRESS_KEYS: Final[tuple[str, ...]] = (
     "village",
-    "municipality",
     "hamlet",
+    "isolated_dwelling",
+)
+_AREA_ADDRESS_KEYS: Final[tuple[str, ...]] = (
+    "municipality",
+    "county",
+    "state_district",
+    "state",
 )
 
 
@@ -109,13 +118,31 @@ def _extract_levels_from_payload(payload: dict[str, str | dict[str, str]]) -> li
         else _first_address_value(address, _SPOT_ADDRESS_KEYS)
     )
     district_label = _first_address_value(address, _DISTRICT_ADDRESS_KEYS)
-    city_label = _first_address_value(address, _CITY_ADDRESS_KEYS)
+    major_city_label = _first_address_value(address, _MAJOR_CITY_ADDRESS_KEYS)
+    small_settlement_label = _first_address_value(address, _SMALL_SETTLEMENT_ADDRESS_KEYS)
+    area_label = (
+        None
+        if major_city_label is not None
+        else _first_address_value(address, _AREA_ADDRESS_KEYS)
+    )
+    city_label = (
+        major_city_label
+        if major_city_label is not None
+        else (
+            small_settlement_label
+            if small_settlement_label is not None
+            else area_label
+        )
+    )
 
     candidates: list[tuple[str, str | None]] = [
         ("spot", spot_label),
         ("district", district_label),
         ("city", city_label),
     ]
+    if major_city_label is None and small_settlement_label is not None and area_label is not None:
+        candidates.append(("area", area_label))
+
     levels: list[PlaceLevel] = []
     seen: set[str] = set()
     for kind, label in candidates:

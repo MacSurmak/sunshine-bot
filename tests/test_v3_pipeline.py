@@ -27,7 +27,7 @@ from aiogram.types import (
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
-from bot_core.application.digest_service import DigestService
+from bot_core.application.digest_service import DigestService, _validate_submitted_digest
 from bot_core.application.digest_trace import (
     DigestTraceRecorder,
     ProgressCallback,
@@ -978,3 +978,42 @@ async def test_subagent_runner_reports_detailed_tool_trace_and_llm_call_count(
         slot_time_label="16:00",
     )
     assert "LLM: 2" in trace_html
+
+
+def test_format_place_from_levels_keeps_area_for_small_village() -> None:
+    """Small village place labels retain their enclosing municipality/county area."""
+    label = _format_place_from_levels(
+        levels=[
+            PlaceLevel(kind="city", label="Толстоухово"),
+            PlaceLevel(kind="area", label="Калязинский муниципальный округ"),
+        ],
+        exif_city="",
+        exif_country="",
+    )
+    assert label == "Толстоухово, Калязинский муниципальный округ"
+
+
+def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
+    """submit_digest rejects unambiguous first-person feminine verbs while allowing normal prose."""
+    offered = {"микрочип": "taste"}
+    bad_text = (
+        "Привет, <b>микрочипчик</b>! Сегодня у нас мягкая погода. "
+        "Кстати, нашла кое-что невероятно интересное для тебя в свежем журнале."
+    )
+    submitted, err = _validate_submitted_digest(
+        arguments={"base_word": "микрочип", "display_word": "микрочипчик", "html_text": bad_text},
+        offered_sources=offered,
+    )
+    assert submitted is None
+    assert "gender slip" in err.lower()
+
+    good_text = (
+        "Привет, <b>микрочипчик</b>! Ты видела свежее исследование? "
+        "Наша прогулка была такой уютной, и я нашёл кое-что классное для тебя."
+    )
+    submitted_ok, err_ok = _validate_submitted_digest(
+        arguments={"base_word": "микрочип", "display_word": "микрочипчик", "html_text": good_text},
+        offered_sources=offered,
+    )
+    assert submitted_ok is not None
+    assert err_ok == ""

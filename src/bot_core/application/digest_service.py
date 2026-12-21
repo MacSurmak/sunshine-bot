@@ -228,6 +228,15 @@ _CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _MARKDOWN_BOLD_RE: Final[re.Pattern[str]] = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
 _RAG_CITATION_RE: Final[re.Pattern[str]] = re.compile(r"(?<!\[)\s*\[\d+(?:\s*,\s*\d+)*\](?!\])")
+_FIRST_PERSON_FEMININE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"\bя\s+(?:тут\s+|сегодня\s+|вчера\s+|уже\s+|ещё\s+|еще\s+|тоже\s+|сама\s+|просто\s+|недавно\s+|только\s+что\s+)?"
+    r"(?:нашла|вспомнила|подумала|решила|увидела|заметила|посмотрела|наткнулась|хотела|листала|прочитала|почитала|выбрала|собрала|рада)\b"
+    r"|(?:^|[.!?\n]\s*)(?:кстати,\s*|а\s+ещё\s+|а\s+еще\s+|сегодня\s+|просто\s+)?"
+    r"(?:нашла|вспомнила|подумала|решила|увидела|заметила|посмотрела|наткнулась|хотела|листала|прочитала|почитала)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 class _TelegramHtmlSanitizer(HTMLParser):
@@ -409,6 +418,22 @@ def _format_composer_user_prompt(
     return "\n".join(lines)
 
 
+def _check_digest_body(sanitized: str) -> str | None:
+    """Validates minimum length and masculine first-person consistency of sanitized digest HTML."""
+    plain = strip_section_markers(sanitized)
+    if len(plain) < _MIN_DIGEST_TEXT_CHARS:
+        return "html_text is too short; write a complete warm digest covering all active blocks."
+    plain_no_tags = re.sub(r"<[^>]+>", "", plain)
+    gender_match = _FIRST_PERSON_FEMININE_RE.search(plain_no_tags)
+    if gender_match is not None:
+        slip = gender_match.group(0).strip()
+        return (
+            f"First-person feminine gender slip detected ('{slip}'). "
+            "Author is strictly masculine first-person; rewrite the verb in masculine form and resubmit."
+        )
+    return None
+
+
 def _validate_submitted_digest(
     *,
     arguments: dict[str, JsonValue],
@@ -436,9 +461,9 @@ def _validate_submitted_digest(
             None,
             f"base_word '{base_word}' was not in any offered batch. Pick an exact word from get_nickname_candidates.",
         )
-    plain_len = len(strip_section_markers(sanitized))
-    if plain_len < _MIN_DIGEST_TEXT_CHARS:
-        return None, "html_text is too short; write a complete warm digest covering all active blocks."
+    body_err = _check_digest_body(sanitized)
+    if body_err is not None:
+        return None, body_err
 
     return (
         _SubmittedDigest(
