@@ -1,19 +1,27 @@
-"""Thematic DAG modifiers: world city, Immich photo memory, Earth science, and history.
+"""Thematic DAG modifiers powered by dedicated isolated subagents and rich blocks.
 
 Responsibility:
     Implements the 4 thematic `ModifierAdapter` plugins on top of `ArtifactBus`:
-    - `WorldCityModifier` (`world_city`): GeoNames settlement pick + `GEO_TARGETS` +
-      interactive `InputRichBlockMap` in `RICH_SECTIONS` + anti-repeat `HISTORY_TAGS`.
-    - `ImmichMemoryModifier` (`immich_memory`): Immich album pick + Haversine
-      stay-point day route + Nominatim + ERA5 historical day weather + `GEO_TARGETS` +
-      `MEDIA_ASSETS` + inline `InputRichBlockPhoto` in `RICH_SECTIONS` + `HISTORY_TAGS`.
-    - `EarthNewsModifier` (`earth_news`): Earth science brief for the current date.
-    - `ThisDayInHistoryModifier` (`this_day_in_history`): calendar-day history brief.
+    - `WorldCityModifier` (`world_city`): GeoNames pick + geography subagent
+      (`subagent_world_city`) -> `GEO_TARGETS`, `InputRichBlockMap` +
+      `InputRichBlockDetails`, `COMPOSER_BRIEFS`, `HISTORY_TAGS`.
+    - `ImmichMemoryModifier` (`immich_memory`): Immich album pick + spread
+      same-day selection + 64-bit `dHash` deduplication (up to 3 diverse photos) +
+      Haversine stay-point route + ERA5 day weather + multimodal vision subagent
+      (`subagent_immich_memory`) -> `GEO_TARGETS`, `MEDIA_ASSETS`,
+      `InputRichBlockSlideshow` / `InputRichBlockPhoto`, `COMPOSER_BRIEFS`, `HISTORY_TAGS`.
+    - `EarthNewsModifier` (`earth_news`): OpenAlex API (`search_papers` + `get_paper`) +
+      scientific subagent (`subagent_earth_science`) with strict DOI verification ->
+      `InputRichBlockDetails` (Methods / Results / Conclusions + verified DOI link),
+      `COMPOSER_BRIEFS`, `HISTORY_TAGS`.
+    - `ThisDayInHistoryModifier` (`this_day_in_history`): SearXNG + history subagent
+      (`subagent_history`) with URL verification -> `InputRichBlockDetails`,
+      `COMPOSER_BRIEFS`, `HISTORY_TAGS`.
 
 Invariants:
     - Strictly implements `ModifierAdapter[PipelineContext]` with zero hidden flags.
-    - Zero module-level mutable state; in-memory cooldown deques live on instances.
-    - Zero `Any`, zero `object`.
+    - Never publishes an unverified DOI or hallucinated external URL.
+    - Zero module-level mutable state; zero `Any`, zero `object`.
 
 Dependencies:
     asyncio, collections, dataclasses, datetime, secrets, typing, loguru,
@@ -21,8 +29,7 @@ Dependencies:
     bot_core.infrastructure.clients.*.
 
 Extension Point:
-    Plug dedicated `SubagentSpec` calls inside each modifier's `run(ctx)` method
-    without altering `ArtifactBus` or `DigestService`.
+    Add new thematic `ModifierAdapter` plugins with their own `prompts/subagent_*.md`.
 """
 
 from __future__ import annotations
@@ -50,9 +57,23 @@ from bot_core.application.pipeline.artifacts import (
 )
 from bot_core.application.pipeline.bus import ArtifactKey, ArtifactPayload
 from bot_core.application.pipeline.context import PipelineContext
+from bot_core.application.pipeline.photo_selection import (
+    deduplicate_by_dhash_async,
+    select_spread_day_candidates,
+)
 from bot_core.application.pipeline.rich_builder import (
+    build_details_block,
     build_map_block,
     build_photo_or_slideshow_block,
+)
+from bot_core.application.pipeline.subagent import SubagentError, SubagentSpec
+from bot_core.application.pipeline.subagent_tools import (
+    EarthScienceSubagentOutput,
+    HistorySubagentOutput,
+    ImmichMemorySubagentOutput,
+    WorldCitySubagentOutput,
+    make_openalex_tools,
+    make_searxng_search_tool,
 )
 from bot_core.domain.formatting import MONTHS_GENITIVE_RU, format_russian_date, haversine_meters
 from bot_core.infrastructure.clients.geo import (
@@ -66,14 +87,25 @@ from bot_core.infrastructure.clients.modifiers import (
     HistoricalDayWeather,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
+from bot_core.infrastructure.clients.openalex import (
+    OpenAlexClient,
+    OpenAlexPaper,
+    normalize_doi,
+)
+from bot_core.infrastructure.clients.searxng import SearxngClient
 
 _RECENT_ZONES_WINDOW: Final[int] = 2
 _RECENT_COUNTRIES_WINDOW: Final[int] = 5
 _RECENT_IMMICH_IDS_WINDOW: Final[int] = 30
+_RECENT_DOIS_WINDOW: Final[int] = 20
+_RECENT_HISTORY_WINDOW: Final[int] = 20
 _STAY_POINT_RADIUS_M: Final[float] = 500.0
 _MAX_ROUTE_STOPS: Final[int] = 4
 _DEFAULT_GEOCODE_DELAY_SEC: Final[float] = 0.8
 _WORLD_CITY_MAP_ZOOM: Final[int] = 10
+_MAX_DAY_CANDIDATES: Final[int] = 8
+_MAX_CAROUSEL_PHOTOS: Final[int] = 3
+_DHASH_MIN_HAMMING: Final[int] = 10
 
 
 @dataclass(frozen=True)
@@ -106,7 +138,7 @@ def _format_place_from_levels(
     exif_city: str,
     exif_country: str,
 ) -> str:
-    """Builds a concise Russian place label from Nominatim hierarchy or EXIF fallback."""
+    """Builds a concise Russian place label from Nominatim hierarchy or EXIF metadata."""
     if levels:
         return ", ".join(level.label for level in levels[:2])
     exif_parts = [part for part in (exif_city, exif_country) if part]
@@ -227,11 +259,31 @@ def _format_resolved_stop(stop: _ResolvedStop) -> str:
     return f"{prefix}{stop.label} ({stop.photo_count} фото)"
 
 
-class WorldCityModifier:
-    """Picks a random world settlement, emits a GeoTarget, interactive map, and brief."""
+def _verified_footer_link(
+    *,
+    label: str,
+    url: str,
+    verified_urls: set[str],
+) -> tuple[str, str] | None:
+    """Returns `(label, url)` only if `url` was verbatim returned by an external tool."""
+    clean_url = url.strip()
+    if clean_url and clean_url in verified_urls:
+        clean_label = label.strip() if label.strip() else clean_url
+        return (clean_label, clean_url)
+    return None
 
-    def __init__(self, *, world_cities: WorldCityCatalog) -> None:
+
+class WorldCityModifier:
+    """Picks a random world settlement, researches it via subagent, and emits map + details."""
+
+    def __init__(
+        self,
+        *,
+        world_cities: WorldCityCatalog,
+        searxng_client: SearxngClient | None = None,
+    ) -> None:
         self._world_cities = world_cities
+        self._searxng = searxng_client
         self._recent_zones: deque[ClimateZone] = deque(maxlen=_RECENT_ZONES_WINDOW)
         self._recent_countries: deque[str] = deque(maxlen=_RECENT_COUNTRIES_WINDOW)
 
@@ -258,7 +310,9 @@ class WorldCityModifier:
                 history_zones.add(ClimateZone(zone_raw))
             except ValueError:
                 continue
-        exclude_countries = ctx.history.values_for("world_city_country", limit=_RECENT_COUNTRIES_WINDOW) | frozenset(self._recent_countries)
+        exclude_countries = ctx.history.values_for(
+            "world_city_country", limit=_RECENT_COUNTRIES_WINDOW
+        ) | frozenset(self._recent_countries)
 
         city = self._world_cities.pick_random_city(
             exclude_zones=frozenset(history_zones),
@@ -274,17 +328,45 @@ class WorldCityModifier:
             f"высота: {city.elevation_m} м, "
             f"климатический пояс: {zone.value}"
         )
+        verified_urls: set[str] = set()
+        tools = (
+            (make_searxng_search_tool(self._searxng, verified_urls=verified_urls),)
+            if self._searxng is not None
+            else ()
+        )
+        spec = SubagentSpec(
+            name="world_city",
+            prompt_name="subagent_world_city",
+            output_schema=WorldCitySubagentOutput,
+            tools=tools,
+            max_steps=5,
+        )
+        user_prompt = (
+            f"Населённый пункт: {city.name}\n"
+            f"Код страны: {city.country_code}\n"
+            f"Координаты: {city.lat:.4f}, {city.lon:.4f}\n"
+            f"Население: ~{city.population:,}\n"
+            f"Высота над уровнем моря: {city.elevation_m} м\n"
+            f"Климатический пояс: {zone.value}\n"
+            "Собери достоверную географическую и региональную справку и вызови `submit_result`."
+        )
+        result = await ctx.subagent.run(
+            spec,
+            user_prompt=user_prompt,
+            on_step=ctx.on_progress,
+        )
+
         ctx.bus.publish(
             GEO_TARGETS,
             GeoTarget(
-                label=city.name,
+                label=result.russian_name,
                 lat=city.lat,
                 lon=city.lon,
                 query_city=None,
                 role="world_city",
                 source_modifier=self.id,
-                extra_meta=extra_meta,
-                placement_hint="[для блока «Точка мира»]",
+                extra_meta=f"{result.region_ru}, {extra_meta}",
+                placement_hint="[для рассказа об этом далёком месте]",
             ),
         )
         ctx.bus.publish(
@@ -295,40 +377,49 @@ class WorldCityModifier:
             HISTORY_TAGS,
             HistoryTag(modifier_id=self.id, key="world_city_zone", value=zone.value),
         )
+
         map_block = build_map_block(
             city.lat,
             city.lon,
-            caption=f"{city.name} ({city.country_code})",
+            caption=f"{result.russian_name} · {result.region_ru}",
             zoom=_WORLD_CITY_MAP_ZOOM,
+        )
+        details_block = build_details_block(
+            summary=result.details_title,
+            paragraphs=result.details_paragraphs,
+            footer_link=_verified_footer_link(
+                label=result.source_label,
+                url=result.source_url,
+                verified_urls=verified_urls,
+            ),
+            is_open=False,
         )
         ctx.bus.publish(
             RICH_SECTIONS,
             RichSection(
                 section_id=self.id,
-                title=f"Интерактивная карта точки мира: {city.name} ({city.country_code})",
-                blocks=(map_block,),
+                title=f"Карта и подробная справка: {result.russian_name} ({result.region_ru})",
+                blocks=(map_block, details_block),
             ),
         )
         ctx.bus.publish(
             COMPOSER_BRIEFS,
             ComposerBrief(
                 modifier_id=self.id,
-                heading="Точка мира",
+                heading=f"Далёкое место на карте: {result.russian_name} ({result.region_ru})",
                 body=(
-                    f"{city.name} ({extra_meta}) — полная погода и показатели среды переданы "
-                    "в блоке погоды. Сделай прицельный запрос через `search_web` "
-                    "(название населённого пункта + страна/регион) по энциклопедическим, "
-                    "географическим или официальным региональным источникам и найди живую "
-                    "достоверную особенность именно этого места (отсеивая одноимённые города)."
+                    f"{result.russian_name} ({result.region_ru}; население ~{city.population:,}, "
+                    f"высота {city.elevation_m} м). Погода этого места передана в погодной сводке.\n"
+                    f"{result.brief_summary}"
                 ),
-                summary_label=f"город мира: {city.name} ({city.country_code})",
+                summary_label=f"география: {result.russian_name} ({city.country_code})",
                 priority=40,
             ),
         )
 
 
 class ImmichMemoryModifier:
-    """Picks an unseen Immich photo memory, clusters same-day route, and emits inline media."""
+    """Picks up to 3 visually distinct same-day Immich photos and analyzes them via vision subagent."""
 
     def __init__(
         self,
@@ -414,6 +505,40 @@ class ImmichMemoryModifier:
         parts = [_format_resolved_stop(stop) for stop in merged]
         return f"маршрут этого дня по альбому ({same_day_total} фото): " + " → ".join(parts)
 
+    async def _download_diverse_day_photos(
+        self,
+        *,
+        assets: tuple[ImmichAsset, ...],
+        anchor: ImmichAsset,
+    ) -> tuple[tuple[ImmichAsset, bytes], ...]:
+        same_day = (
+            tuple(item for item in assets if item.shot_date == anchor.shot_date)
+            if anchor.shot_date is not None
+            else (anchor,)
+        )
+        candidates = select_spread_day_candidates(
+            same_day,
+            anchor=anchor,
+            max_candidates=_MAX_DAY_CANDIDATES,
+        )
+        raw_results = await asyncio.gather(
+            *(self._immich.download_photo(item.asset_id) for item in candidates),
+            return_exceptions=True,
+        )
+        downloaded: list[tuple[ImmichAsset, bytes]] = []
+        for item, res in zip(candidates, raw_results, strict=True):
+            if isinstance(res, bytes):
+                downloaded.append((item, res))
+            else:
+                logger.warning("Immich download failed for '{}': {}", item.asset_id, res)
+        if not downloaded:
+            return ()
+        return await deduplicate_by_dhash_async(
+            downloaded,
+            max_selected=_MAX_CAROUSEL_PHOTOS,
+            min_hamming=_DHASH_MIN_HAMMING,
+        )
+
     async def run(self, ctx: PipelineContext) -> None:
         if not self._album_id:
             return
@@ -426,7 +551,9 @@ class ImmichMemoryModifier:
             logger.warning("Modifier immich_memory album '{}' returned 0 images", self._album_id)
             return
 
-        excluded = ctx.history.values_for("immich_asset_id", limit=_RECENT_IMMICH_IDS_WINDOW) | frozenset(self._recent_immich_ids)
+        excluded = ctx.history.values_for(
+            "immich_asset_id", limit=_RECENT_IMMICH_IDS_WINDOW
+        ) | frozenset(self._recent_immich_ids)
         pool = [item for item in assets if item.asset_id not in excluded]
         candidates = pool if pool else list(assets)
         chosen = candidates[secrets.randbelow(len(candidates))]
@@ -441,10 +568,12 @@ class ImmichMemoryModifier:
             anchor_lat = anchor_stop.centroid_lat
             anchor_lon = anchor_stop.centroid_lon
 
-        preview_task = self._immich.download_photo(chosen.asset_id)
+        photos_task = self._download_diverse_day_photos(assets=assets, anchor=chosen)
         geo_task = (
             self._reverse_geocoder.reverse_levels(lat=anchor_lat, lon=anchor_lon)
-            if self._reverse_geocoder is not None and anchor_lat is not None and anchor_lon is not None
+            if self._reverse_geocoder is not None
+            and anchor_lat is not None
+            and anchor_lon is not None
             else asyncio.sleep(0, result=[])
         )
         hist_task = (
@@ -460,30 +589,35 @@ class ImmichMemoryModifier:
             and chosen.shot_date is not None
             else asyncio.sleep(0, result=None)
         )
-        preview_res, geo_res, hist_res = await asyncio.gather(
-            preview_task,
+        photos_res, geo_res, hist_res = await asyncio.gather(
+            photos_task,
             geo_task,
             hist_task,
             return_exceptions=True,
         )
-        if not isinstance(preview_res, bytes):
-            logger.warning("Modifier immich_memory photo failed for '{}': {}", chosen.asset_id, preview_res)
+        if not isinstance(photos_res, tuple) or not photos_res:
+            logger.warning(
+                "Modifier immich_memory failed to fetch photos for '{}': {}",
+                chosen.asset_id,
+                photos_res,
+            )
             return
 
-        if isinstance(geo_res, BaseException):
-            logger.warning("Immich reverse geocoding failed for '{}': {}", chosen.asset_id, geo_res)
-        if isinstance(hist_res, BaseException):
-            logger.warning("Immich historical weather failed for '{}': {}", chosen.asset_id, hist_res)
-
         levels: list[PlaceLevel] = geo_res if isinstance(geo_res, list) else []
-        fallback_city = chosen.exif_city if chosen.exif_city else (anchor_stop.exif_city if anchor_stop else "")
-        fallback_country = (
-            chosen.exif_country if chosen.exif_country else (anchor_stop.exif_country if anchor_stop else "")
+        exif_city = (
+            chosen.exif_city
+            if chosen.exif_city
+            else (anchor_stop.exif_city if anchor_stop is not None else "")
+        )
+        exif_country = (
+            chosen.exif_country
+            if chosen.exif_country
+            else (anchor_stop.exif_country if anchor_stop is not None else "")
         )
         place_label = _format_place_from_levels(
             levels=levels,
-            exif_city=fallback_city,
-            exif_country=fallback_country,
+            exif_city=exif_city,
+            exif_country=exif_country,
         )
         same_day_total = (
             sum(1 for item in assets if item.shot_date == chosen.shot_date)
@@ -497,71 +631,114 @@ class ImmichMemoryModifier:
             same_day_total=same_day_total,
             chosen_has_gps=chosen_has_gps,
         )
-        self._recent_immich_ids.append(chosen.asset_id)
+        hist_weather = hist_res if isinstance(hist_res, HistoricalDayWeather) else None
+
+        vision = await self._run_vision_subagent(
+            ctx=ctx,
+            selected=photos_res,
+            place_label=place_label,
+            day_route=day_route,
+            hist_weather=hist_weather,
+        )
+        for asset, _ in photos_res:
+            self._recent_immich_ids.append(asset.asset_id)
 
         self._publish_artifacts(
             ctx=ctx,
-            chosen=chosen,
-            image_bytes=preview_res,
+            selected=photos_res,
+            vision=vision,
             place_label=place_label,
             anchor_lat=anchor_lat,
             anchor_lon=anchor_lon,
-            hist_weather=hist_res if isinstance(hist_res, HistoricalDayWeather) else None,
+            hist_weather=hist_weather,
             day_route=day_route,
+        )
+
+    async def _run_vision_subagent(
+        self,
+        *,
+        ctx: PipelineContext,
+        selected: tuple[tuple[ImmichAsset, bytes], ...],
+        place_label: str,
+        day_route: str,
+        hist_weather: HistoricalDayWeather | None,
+    ) -> ImmichMemorySubagentOutput:
+        lines: list[str] = [f"Передано фотографий: {len(selected)}"]
+        first_asset = selected[0][0]
+        if first_asset.shot_date is not None:
+            lines.append(f"Дата съёмки: {format_russian_date(first_asset.shot_date)}")
+        if place_label:
+            lines.append(f"Место: {place_label}")
+        if day_route:
+            lines.append(f"Маршрут дня: {day_route}")
+        if hist_weather is not None:
+            lines.append(f"Погода в день съёмки: {hist_weather.to_russian_summary()}")
+        for idx, (asset, _) in enumerate(selected, start=1):
+            t_str = asset.shot_at.strftime("%H:%M") if asset.shot_at is not None else "время неизвестно"
+            desc = f" · подпись: {asset.description}" if asset.description else ""
+            lines.append(f"Кадр {idx}: {t_str}{desc}")
+        lines.append("Проанализируй кадры честно и вызови `submit_result`.")
+
+        spec = SubagentSpec(
+            name="immich_memory",
+            prompt_name="subagent_immich_memory",
+            output_schema=ImmichMemorySubagentOutput,
+            tools=(),
+            max_steps=3,
+        )
+        return await ctx.subagent.run(
+            spec,
+            user_prompt="\n".join(lines),
+            images=tuple(raw for _, raw in selected),
+            on_step=ctx.on_progress,
         )
 
     def _publish_artifacts(
         self,
         *,
         ctx: PipelineContext,
-        chosen: ImmichAsset,
-        image_bytes: bytes,
+        selected: tuple[tuple[ImmichAsset, bytes], ...],
+        vision: ImmichMemorySubagentOutput,
         place_label: str,
         anchor_lat: float | None,
         anchor_lon: float | None,
         hist_weather: HistoricalDayWeather | None,
         day_route: str,
     ) -> None:
-        facts: list[str] = [
-            "К этому дайджесту встроено общее фото из альбома Immich "
-            "(изображение передано тебе напрямую — опирайся на то, что реально видно в кадре)"
-        ]
-        caption_parts: list[str] = []
-        if chosen.shot_date is not None:
-            facts.append(f"дата съёмки: {format_russian_date(chosen.shot_date)}")
-            caption_parts.append(chosen.shot_date.strftime("%d.%m.%Y"))
-        if chosen.shot_at is not None:
-            facts.append(f"время съёмки: {chosen.shot_at.strftime('%H:%M')}")
-        if place_label:
-            facts.append(f"место: {place_label}")
-            caption_parts.append(place_label)
-        if day_route:
-            facts.append(day_route)
-        if hist_weather is not None:
-            facts.append(f"погода в день съёмки: {hist_weather.to_russian_summary()}")
-        if chosen.description:
-            facts.append(f"подпись в альбоме: {chosen.description}")
+        media_assets: list[MediaAsset] = []
+        for idx, (asset, raw_bytes) in enumerate(selected):
+            prefix_parts: list[str] = []
+            if asset.shot_date is not None:
+                prefix_parts.append(asset.shot_date.strftime("%d.%m.%Y"))
+            if asset.shot_at is not None:
+                prefix_parts.append(asset.shot_at.strftime("%H:%M"))
+            if place_label:
+                prefix_parts.append(place_label)
+            sub_cap = vision.photo_captions[idx].strip() if idx < len(vision.photo_captions) else ""
+            prefix = " · ".join(prefix_parts)
+            caption = f"{prefix} — {sub_cap}" if prefix and sub_cap else (sub_cap if sub_cap else prefix)
 
-        caption = " · ".join(caption_parts)
-        media_asset = MediaAsset(
-            asset_id=chosen.asset_id,
-            image_bytes=image_bytes,
-            filename=f"memory_{chosen.asset_id[:8]}.jpg",
-            caption=caption,
-            source_modifier=self.id,
-            shot_at=chosen.shot_at,
-        )
-        ctx.bus.publish(MEDIA_ASSETS, media_asset)
-        ctx.bus.publish(
-            HISTORY_TAGS,
-            HistoryTag(modifier_id=self.id, key="immich_asset_id", value=chosen.asset_id),
-        )
+            media_item = MediaAsset(
+                asset_id=asset.asset_id,
+                image_bytes=raw_bytes,
+                filename=f"memory_{idx + 1}_{asset.asset_id[:8]}.jpg",
+                caption=caption,
+                source_modifier=self.id,
+                shot_at=asset.shot_at,
+            )
+            media_assets.append(media_item)
+            ctx.bus.publish(MEDIA_ASSETS, media_item)
+            ctx.bus.publish(
+                HISTORY_TAGS,
+                HistoryTag(modifier_id=self.id, key="immich_asset_id", value=asset.asset_id),
+            )
+
         ctx.bus.publish(
             RICH_SECTIONS,
             RichSection(
                 section_id=self.id,
-                title=f"Фотовоспоминание из альбома ({place_label if place_label else 'Immich'})",
-                blocks=(build_photo_or_slideshow_block((media_asset,)),),
+                title=f"Фото из общего альбома ({len(media_assets)} шт., {place_label if place_label else 'Immich'})",
+                blocks=(build_photo_or_slideshow_block(media_assets),),
             ),
         )
         if anchor_lat is not None and anchor_lon is not None and place_label:
@@ -575,24 +752,43 @@ class ImmichMemoryModifier:
                     role="immich_memory",
                     source_modifier=self.id,
                     extra_meta="место съёмки фотовоспоминания",
-                    placement_hint="[для блока «Фотовоспоминание» — сравни с погодой в день съёмки]",
+                    placement_hint="[для воспоминания по фото — сравни с погодой в день съёмки]",
                     dedup_near_existing=True,
                 ),
             )
+
+        first_asset = selected[0][0]
+        meta_lines: list[str] = []
+        if first_asset.shot_date is not None:
+            meta_lines.append(f"Дата съёмки: {format_russian_date(first_asset.shot_date)}")
+        if place_label:
+            meta_lines.append(f"Место: {place_label}")
+        if day_route:
+            meta_lines.append(day_route)
+        if hist_weather is not None:
+            meta_lines.append(f"Погода в день съёмки: {hist_weather.to_russian_summary()}")
+        meta_lines.append(f"Описание кадров ({len(media_assets)} фото): {vision.day_narrative_brief}")
+        if vision.notable_details:
+            meta_lines.append("Детали: " + "; ".join(vision.notable_details))
+
         ctx.bus.publish(
             COMPOSER_BRIEFS,
             ComposerBrief(
                 modifier_id=self.id,
-                heading="Фотовоспоминание (снимок встроен в дайджест)",
-                body="; ".join(facts),
-                summary_label=f"фото Immich ({place_label if place_label else 'альбом Immich'})",
+                heading="Общее фотовоспоминание (кадры встроены в сообщение)",
+                body="\n".join(meta_lines),
+                summary_label=f"фото Immich ({len(media_assets)} шт., {place_label if place_label else 'альбом'})",
                 priority=30,
             ),
         )
 
 
 class EarthNewsModifier:
-    """Publishes an Earth-science research assignment for the current date."""
+    """Researches one peer-reviewed Earth-science paper via OpenAlex subagent with DOI verification."""
+
+    def __init__(self, *, openalex_client: OpenAlexClient) -> None:
+        self._openalex = openalex_client
+        self._recent_dois: deque[str] = deque(maxlen=_RECENT_DOIS_WINDOW)
 
     @property
     def id(self) -> str:
@@ -604,35 +800,104 @@ class EarthNewsModifier:
 
     @property
     def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (COMPOSER_BRIEFS,)
+        return (COMPOSER_BRIEFS, RICH_SECTIONS, HISTORY_TAGS)
 
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
 
     async def run(self, ctx: PipelineContext) -> None:
+        excluded_dois = ctx.history.values_for(
+            "earth_science_doi", limit=_RECENT_DOIS_WINDOW
+        ) | frozenset(self._recent_dois)
+        seen_papers: dict[str, OpenAlexPaper] = {}
+        search_tool, get_tool = make_openalex_tools(
+            self._openalex,
+            reference_today=ctx.local_today,
+            excluded_dois=excluded_dois,
+            seen_papers=seen_papers,
+        )
+        spec = SubagentSpec(
+            name="earth_science",
+            prompt_name="subagent_earth_science",
+            output_schema=EarthScienceSubagentOutput,
+            tools=(search_tool, get_tool),
+            max_steps=6,
+        )
         month_ru = MONTHS_GENITIVE_RU[ctx.local_today.month - 1]
+        excluded_line = (
+            "Недавно использованные DOI (исключить): " + ", ".join(sorted(excluded_dois)[:10])
+            if excluded_dois
+            else "Список исключений пуст."
+        )
+        user_prompt = (
+            f"Текущая дата: {ctx.local_today.day} {month_ru} {ctx.local_today.year}.\n"
+            f"{excluded_line}\n"
+            "Найди одну сильную рецензируемую научную статью через OpenAlex и вызови `submit_result`."
+        )
+        result = await ctx.subagent.run(
+            spec,
+            user_prompt=user_prompt,
+            on_step=ctx.on_progress,
+        )
+
+        norm_doi = normalize_doi(result.paper_doi)
+        verified_paper = seen_papers.get(norm_doi.casefold())
+        if verified_paper is None:
+            msg = f"earth_science subagent submitted unverified DOI '{result.paper_doi}'"
+            raise SubagentError(msg)
+
+        self._recent_dois.append(verified_paper.doi)
+        journal_label = verified_paper.journal if verified_paper.journal else result.journal
+        footer_label = (
+            f"{journal_label} · DOI: {verified_paper.doi}"
+            if journal_label
+            else f"DOI: {verified_paper.doi}"
+        )
+        details_block = build_details_block(
+            summary=result.details_title,
+            paragraphs=(
+                f"<b>Методы:</b> {result.methods_paragraph}",
+                f"<b>Результаты:</b> {result.results_paragraph}",
+                f"<b>Выводы:</b> {result.conclusions_paragraph}",
+            ),
+            footer_link=(footer_label, verified_paper.doi_url),
+            is_open=False,
+        )
+        ctx.bus.publish(
+            RICH_SECTIONS,
+            RichSection(
+                section_id=self.id,
+                title=f"Научная статья: {result.title_ru}",
+                blocks=(details_block,),
+            ),
+        )
+        ctx.bus.publish(
+            HISTORY_TAGS,
+            HistoryTag(modifier_id=self.id, key="earth_science_doi", value=verified_paper.doi),
+        )
         ctx.bus.publish(
             COMPOSER_BRIEFS,
             ComposerBrief(
                 modifier_id=self.id,
-                heading="Наука о Земле",
+                heading=f"Свежее научное исследование: {result.title_ru}",
                 body=(
-                    f"Найди самостоятельно через `search_web` свежую достоверную научную новость "
-                    f"(актуальную на {month_ru} {ctx.local_today.year}) из области наук о Земле, "
-                    "географии, картографии, климата, океанов, геологии или спутниковых наблюдений. "
-                    "Правило источников: опирайся на научные журналы, научные редакции, институты, "
-                    "университеты и профильные космические/геофизические агентства; игнорируй блоги "
-                    "и кликбейт без проверяемых цифр и дат."
+                    f"Журнал: {journal_label} ({result.publication_date}).\n"
+                    f"{result.brief_summary}\n"
+                    "Подробные методы, цифры и ссылка на оригинал раскроются в сворачиваемом блоке."
                 ),
-                summary_label="наука о Земле (поиск LLM)",
+                summary_label=f"наука о Земле (DOI {verified_paper.doi})",
                 priority=50,
             ),
         )
 
 
 class ThisDayInHistoryModifier:
-    """Publishes a calendar-day historical event assignment."""
+    """Researches one verified calendar-day historical event via subagent and emits details."""
+
+    def __init__(self, *, searxng_client: SearxngClient | None = None) -> None:
+        self._searxng = searxng_client
+        self._recent_keys: deque[str] = deque(maxlen=_RECENT_HISTORY_WINDOW)
 
     @property
     def id(self) -> str:
@@ -644,7 +909,7 @@ class ThisDayInHistoryModifier:
 
     @property
     def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (COMPOSER_BRIEFS,)
+        return (COMPOSER_BRIEFS, RICH_SECTIONS, HISTORY_TAGS)
 
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
@@ -653,18 +918,70 @@ class ThisDayInHistoryModifier:
     async def run(self, ctx: PipelineContext) -> None:
         month_ru = MONTHS_GENITIVE_RU[ctx.local_today.month - 1]
         day_label = f"{ctx.local_today.day} {month_ru}"
+        excluded = ctx.history.values_for(
+            "history_event_key", limit=_RECENT_HISTORY_WINDOW
+        ) | frozenset(self._recent_keys)
+
+        verified_urls: set[str] = set()
+        tools = (
+            (make_searxng_search_tool(self._searxng, verified_urls=verified_urls),)
+            if self._searxng is not None
+            else ()
+        )
+        spec = SubagentSpec(
+            name="history",
+            prompt_name="subagent_history",
+            output_schema=HistorySubagentOutput,
+            tools=tools,
+            max_steps=5,
+        )
+        excluded_line = (
+            "Исключить уже показанные события: " + ", ".join(sorted(excluded)[:10])
+            if excluded
+            else "Список исключений пуст."
+        )
+        user_prompt = (
+            f"Календарная дата: строго {day_label}.\n"
+            f"{excluded_line}\n"
+            "Найди одно достоверное событие строго на эту дату и вызови `submit_result`."
+        )
+        result = await ctx.subagent.run(
+            spec,
+            user_prompt=user_prompt,
+            on_step=ctx.on_progress,
+        )
+
+        event_key = result.event_key.strip().lower()
+        self._recent_keys.append(event_key)
+        details_block = build_details_block(
+            summary=result.details_title,
+            paragraphs=result.details_paragraphs,
+            footer_link=_verified_footer_link(
+                label=result.source_label,
+                url=result.source_url,
+                verified_urls=verified_urls,
+            ),
+            is_open=False,
+        )
+        ctx.bus.publish(
+            RICH_SECTIONS,
+            RichSection(
+                section_id=self.id,
+                title=f"Историческая справка ({result.year}): {result.event_title_ru}",
+                blocks=(details_block,),
+            ),
+        )
+        ctx.bus.publish(
+            HISTORY_TAGS,
+            HistoryTag(modifier_id=self.id, key="history_event_key", value=event_key),
+        )
         ctx.bus.publish(
             COMPOSER_BRIEFS,
             ComposerBrief(
                 modifier_id=self.id,
-                heading="Этот день в истории",
-                body=(
-                    f"Найди самостоятельно через `search_web` достоверные исторические события, "
-                    f"произошедшие строго {day_label}, по энциклопедическим и историческим хроникам. "
-                    "Выбери одно светлое или любопытное событие (наука, география, открытия, культура) "
-                    "с точно подтверждённым годом и фактами из сниппетов."
-                ),
-                summary_label=f"день в истории: {day_label} (поиск LLM)",
+                heading=f"Историческая дата ({day_label}, {result.year}): {result.event_title_ru}",
+                body=result.brief_summary,
+                summary_label=f"день в истории: {day_label} ({result.year})",
                 priority=60,
             ),
         )

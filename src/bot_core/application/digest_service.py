@@ -63,7 +63,6 @@ from bot_core.application.digest_trace import (
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
     HISTORY_TAGS,
-    MEDIA_ASSETS,
     RICH_SECTIONS,
     ComposerBrief,
     RichSection,
@@ -88,7 +87,6 @@ from bot_core.infrastructure.clients.llm import (
     make_tool_result_message,
     make_user_message,
 )
-from bot_core.infrastructure.clients.searxng import SearxngClient, SearxngClientError
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
 from bot_core.infrastructure.nicknames.sampler import (
@@ -112,11 +110,8 @@ from bot_core.presentation.messaging.screen_manager import ScreenManager
 _COMPOSER_PROMPT_NAME: Final[str] = "composer"
 _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _MAX_SHORTLIST_CALLS: Final[int] = 4
-_MAX_SEARCH_CALLS: Final[int] = 4
-_DEFAULT_SEARCH_MAX_RESULTS: Final[int] = 5
 _TRANSIENT_LLM_RETRIES: Final[int] = 1
 _MIN_DIGEST_TEXT_CHARS: Final[int] = 60
-_MAX_SEARCH_PREVIEW_CHARS: Final[int] = 48
 
 _ALLOWED_HTML_TAGS: Final[frozenset[str]] = frozenset({"b", "i", "u", "s", "code", "tg-spoiler"})
 _TAG_ALIASES: Final[MappingProxyType[str, str]] = MappingProxyType(
@@ -126,10 +121,9 @@ _SELF_CLOSING_BREAKS: Final[frozenset[str]] = frozenset({"br", "hr"})
 _BLOCK_BREAK_TAGS: Final[frozenset[str]] = frozenset({"p", "div"})
 
 _GET_NICKNAME_TOOL_NAME: Final[str] = "get_nickname_candidates"
-_SEARCH_WEB_TOOL_NAME: Final[str] = "search_web"
 _SUBMIT_DIGEST_TOOL_NAME: Final[str] = "submit_digest"
 
-def _build_composer_tools(*, use_native_search: bool) -> tuple[ToolSchema, ...]:
+def _build_composer_tools() -> tuple[ToolSchema, ...]:
     """Builds the OpenAI function-calling tool schemas for the composer LLM loop."""
     nickname_schema: ToolSchema = {
         "type": "function",
@@ -142,33 +136,12 @@ def _build_composer_tools(*, use_native_search: bool) -> tuple[ToolSchema, ...]:
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     }
-    search_schema: ToolSchema = {
-        "type": "function",
-        "function": {
-            "name": _SEARCH_WEB_TOOL_NAME,
-            "description": (
-                "Search the web for verified encyclopedic, geographical, scientific, or "
-                "historical facts. Always query specific entities or calendar dates."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Concise, specific search query.",
-                    },
-                },
-                "required": ["query"],
-            },
-        },
-    }
     submit_schema: ToolSchema = {
         "type": "function",
         "function": {
             "name": _SUBMIT_DIGEST_TOOL_NAME,
             "description": (
-                "Submit the final composed Russian digest once nickname selection and any "
-                "fact lookups are complete."
+                "Submit the final composed Russian digest once nickname selection is complete."
             ),
             "parameters": {
                 "type": "object",
@@ -186,7 +159,7 @@ def _build_composer_tools(*, use_native_search: bool) -> tuple[ToolSchema, ...]:
                         "description": (
                             "Final Russian Telegram digest text with basic inline HTML "
                             "(<b>, <i>, <u>, <s>, <code>) and standalone [[section:<id>]] "
-                            "markers for ready visual blocks."
+                            "markers placed after corresponding paragraphs."
                         ),
                     },
                 },
@@ -194,8 +167,6 @@ def _build_composer_tools(*, use_native_search: bool) -> tuple[ToolSchema, ...]:
             },
         },
     }
-    if use_native_search:
-        return (nickname_schema, search_schema, submit_schema)
     return (nickname_schema, submit_schema)
 
 
@@ -402,12 +373,6 @@ def _collect_same_day_excluded_modifiers(
     return frozenset(combined)
 
 
-def _format_search_query_preview(arguments: dict[str, JsonValue]) -> str:
-    raw = arguments.get("query")
-    if not isinstance(raw, str):
-        return ""
-    cleaned = " ".join(raw.split())
-    return cleaned[:_MAX_SEARCH_PREVIEW_CHARS] + ("…" if len(cleaned) > _MAX_SEARCH_PREVIEW_CHARS else "")
 
 
 def _format_composer_user_prompt(
@@ -432,14 +397,14 @@ def _format_composer_user_prompt(
         lines.append("")
 
     if sections:
-        lines.append("## Готовые визуальные секции (вставь каждый маркер отдельной строкой в нужное место)")
+        lines.append("## Готовые визуальные секции (вставь каждый маркер отдельной строкой ПОСЛЕ соответствующего абзаца)")
         for sec in sections:
             lines.append(f"- [[section:{sec.section_id}]] — {sec.title}")
         lines.append("")
 
     lines.append(
-        "Сначала запроси `get_nickname_candidates`, при наличии заданий на поиск выполни "
-        "`search_web`, затем собери цельное живое письмо и отправь его через `submit_digest`."
+        "Сначала запроси `get_nickname_candidates`, затем сплети все факты в цельное живое письмо "
+        "без упоминания служебных названий рубрик и отправь его через `submit_digest`."
     )
     return "\n".join(lines)
 
@@ -500,7 +465,6 @@ class DigestService:
         registry: ModifierRegistry,
         subagent_runner: SubagentRunner,
         nickname_space: NicknameSpace | None = None,
-        searxng_client: SearxngClient | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._llm = llm_client
@@ -510,7 +474,6 @@ class DigestService:
         self._registry = registry
         self._subagent = subagent_runner
         self._space = nickname_space
-        self._searxng = searxng_client
 
     def registered_modifiers(self) -> tuple[ModifierDescriptor, ...]:
         """Returns UI metadata for all registered DAG modifiers."""
@@ -641,56 +604,23 @@ class DigestService:
             new_calls,
         )
 
-    async def _execute_search_web(
-        self,
-        *,
-        arguments: dict[str, JsonValue],
-        search_calls: int,
-    ) -> tuple[dict[str, JsonValue], int, int]:
-        if self._searxng is None:
-            return {"error": "search_web is disabled"}, search_calls, 0
-        if search_calls >= _MAX_SEARCH_CALLS:
-            return {"error": f"Search limit ({_MAX_SEARCH_CALLS}) reached."}, search_calls, 0
-        raw_query = arguments.get("query")
-        query = raw_query.strip() if isinstance(raw_query, str) else ""
-        if not query:
-            return {"error": "query must be a non-empty string"}, search_calls, 0
-        try:
-            results = await self._searxng.search(query, limit=_DEFAULT_SEARCH_MAX_RESULTS)
-        except SearxngClientError as exc:
-            logger.warning("Composer SearXNG search failed for '{}': {}", query, exc)
-            return {"error": f"Search error: {exc}"}, search_calls + 1, 0
-        payload_items: list[JsonValue] = [
-            {"title": item.title, "url": item.url, "snippet": item.snippet}
-            for item in results
-        ]
-        return {"query": query, "results": payload_items}, search_calls + 1, len(results)
-
-    def _resolve_composer_tools(self, *, use_native_search: bool) -> tuple[ToolSchema, ...]:
-        return _build_composer_tools(use_native_search=use_native_search)
-
     async def _run_composer_loop(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
-        images: Sequence[bytes],
         sampler_state: SamplerState,
         trace: DigestTraceRecorder,
         on_progress: Callable[[str], Awaitable[None]] | None,
     ) -> tuple[_SubmittedDigest, tuple[str, ...]]:
-        use_native_search = self._settings.llm.enable_web_search and self._searxng is not None
-        use_legacy_search = self._settings.llm.enable_web_search and self._searxng is None
-        tools = self._resolve_composer_tools(use_native_search=use_native_search)
-
+        tools = _build_composer_tools()
         messages: list[ChatMessage] = [
             {"role": "system", "content": system_prompt},
-            make_user_message(user_prompt, images=images),
+            make_user_message(user_prompt),
         ]
         already_offered: set[str] = set()
         offered_sources: dict[str, str] = {}
         shortlist_calls = 0
-        search_calls = 0
         max_steps = self._settings.llm.max_tool_steps
 
         async def _notify(text: str) -> None:
@@ -703,7 +633,7 @@ class DigestService:
             response = await self._complete_with_retry(
                 messages,
                 tools=tools,
-                use_web_search=use_legacy_search,
+                use_web_search=False,
             )
             messages.append(response.to_assistant_message())
 
@@ -725,14 +655,6 @@ class DigestService:
                         trace=trace,
                     )
                     await _notify(f"Композитор: подборка прозвищ #{shortlist_calls}")
-                    messages.append(make_tool_result_message(tool_call.call_id, payload))
-                elif tool_call.name == _SEARCH_WEB_TOOL_NAME:
-                    preview = _format_search_query_preview(tool_call.arguments)
-                    payload, search_calls, count = await self._execute_search_web(
-                        arguments=tool_call.arguments,
-                        search_calls=search_calls,
-                    )
-                    await _notify(f"Композитор: поиск «{preview}» → {count} снипп.")
                     messages.append(make_tool_result_message(tool_call.call_id, payload))
                 elif tool_call.name == _SUBMIT_DIGEST_TOOL_NAME:
                     submitted, err = _validate_submitted_digest(
@@ -824,7 +746,6 @@ class DigestService:
         dag_report = await run_modifier_dag(adapters, ctx)
         briefs = bus.get(COMPOSER_BRIEFS)
         sections = bus.get(RICH_SECTIONS)
-        media_assets = bus.get(MEDIA_ASSETS)
         history_tags = bus.get(HISTORY_TAGS)
 
         summary_labels = [brief.summary_label for brief in briefs if brief.summary_label]
@@ -841,7 +762,6 @@ class DigestService:
         submitted, offered_words = await self._run_composer_loop(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
-            images=tuple(asset.image_bytes for asset in media_assets),
             sampler_state=sampler_state,
             trace=trace,
             on_progress=on_progress,

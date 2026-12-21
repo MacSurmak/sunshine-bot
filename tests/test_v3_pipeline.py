@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from aiogram.types import (
     InputRichBlockDetails,
@@ -21,11 +23,18 @@ from aiogram.types import (
     RichTextSpoiler,
     RichTextUrl,
 )
+from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
 from bot_core.application.digest_service import DigestService
+from bot_core.application.digest_trace import ProgressCallback
 from bot_core.application.pipeline import (
     COMPOSER_BRIEFS,
+    GEO_TARGETS,
+    HISTORY_TAGS,
+    MEDIA_ASSETS,
+    RICH_SECTIONS,
+    WEATHER_REPORTS,
     ArtifactBus,
     ArtifactKey,
     ArtifactPayload,
@@ -56,8 +65,29 @@ from bot_core.application.pipeline import (
     strip_section_markers,
 )
 from bot_core.application.pipeline.artifacts import HistoryTag
+from bot_core.application.pipeline.core_modifiers import WeatherModifier
+from bot_core.application.pipeline.photo_selection import (
+    compute_dhash,
+    deduplicate_by_dhash_async,
+    hamming_distance,
+    select_spread_day_candidates,
+)
+from bot_core.application.pipeline.subagent_tools import (
+    EarthScienceSubagentOutput,
+    HistorySubagentOutput,
+    ImmichMemorySubagentOutput,
+    WorldCitySubagentOutput,
+)
+from bot_core.application.pipeline.thematic_modifiers import (
+    EarthNewsModifier,
+    ImmichMemoryModifier,
+    ThisDayInHistoryModifier,
+    WorldCityModifier,
+)
 from bot_core.config.settings import DigestSettings, DigestSlotSettings
 from bot_core.domain.exceptions import BotCoreError
+from bot_core.infrastructure.clients.geo import WorldCity, WorldCityCatalog
+from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     JsonValue,
@@ -66,6 +96,14 @@ from bot_core.infrastructure.clients.llm import (
     OpenWebUiClient,
     ToolSchema,
 )
+from bot_core.infrastructure.clients.openalex import (
+    OpenAlexClient,
+    OpenAlexPaper,
+    normalize_doi,
+    reconstruct_abstract,
+)
+from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
+from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import LexiconRegistry
 from bot_core.presentation.callbacks import TestBuilderCb as BuilderCb
@@ -453,3 +491,345 @@ async def test_test_builder_checklist_toggle_empty_guard_and_random(
     )
     assert fsm_store["test_builder_selected"] == ["saved_places", "world_city"]
     digest_service.generate_test_digest.assert_awaited_once()
+
+
+# --- Commit 33: OpenAlex, dHash multi-photo selection, subagent-backed modifiers ---
+
+
+@pytest.mark.asyncio
+async def test_openalex_client_normalizes_doi_reconstructs_abstract_and_parses_works() -> None:
+    """OpenAlexClient normalizes DOI prefixes, reconstructs inverted abstracts, and fetches works offline."""
+    assert normalize_doi("https://doi.org/10.1038/s41561-026-00010-1") == "10.1038/s41561-026-00010-1"
+    assert normalize_doi("DOI: 10.1126/science.abc1234.") == "10.1126/science.abc1234"
+
+    inv = {"Glaciers": [0], "melt": [1], "faster": [2], "in": [3], "summer.": [4]}
+    assert reconstruct_abstract(inv) == "Glaciers melt faster in summer."
+    assert reconstruct_abstract(None) == ""
+
+    sample_work = {
+        "id": "https://openalex.org/W4200000001",
+        "doi": "https://doi.org/10.1038/s41561-026-00010-1",
+        "title": "Accelerated glacier thinning across High Mountain Asia",
+        "publication_date": "2026-10-15",
+        "cited_by_count": 28,
+        "primary_location": {"source": {"display_name": "Nature Geoscience"}},
+        "authorships": [
+            {"author": {"display_name": "E. Ivanova"}},
+            {"author": {"display_name": "M. Chen"}},
+        ],
+        "open_access": {"oa_url": "https://example.org/paper.pdf"},
+        "abstract_inverted_index": inv,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/works":
+            return httpx.Response(200, json={"results": [sample_work]})
+        if request.url.path.startswith("/works/https://doi.org/"):
+            return httpx.Response(200, json=sample_work)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAlexClient(http_client=http_client)
+        papers = await client.search_papers(
+            query="glacier thinning",
+            from_publication_date=date(2026, 1, 1),
+        )
+        assert len(papers) == 1
+        assert papers[0].doi == "10.1038/s41561-026-00010-1"
+        assert papers[0].doi_url == "https://doi.org/10.1038/s41561-026-00010-1"
+        assert papers[0].journal == "Nature Geoscience"
+        assert papers[0].abstract == "Glaciers melt faster in summer."
+
+        fetched = await client.fetch_paper_by_doi("10.1038/s41561-026-00010-1")
+        assert fetched is not None
+        assert fetched.openalex_id == "https://openalex.org/W4200000001"
+
+
+def _make_synthetic_jpeg(kind: str) -> bytes:
+    """Generates a deterministic 64x64 JPEG with distinct visual structure for dHash tests."""
+    img = Image.new("RGB", (64, 64))
+    px = img.load()
+    assert px is not None
+    for y in range(64):
+        for x in range(64):
+            if kind == "h_grad":
+                val = x * 4
+                px[x, y] = (val, val, val)
+            elif kind == "h_grad_near":
+                val = min(255, x * 4 + 2)
+                px[x, y] = (val, val, val)
+            elif kind == "h_rev":
+                val = 255 - x * 4
+                px[x, y] = (val, val, val)
+            else:
+                val = 250 if ((x // 8) + (y // 8)) % 2 == 0 else 10
+                px[x, y] = (val, val, val)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_photo_selection_spreads_day_and_deduplicates_visually_similar_dhash() -> None:
+    """dHash deduplication drops near-duplicate burst frames and preserves visually distinct shots."""
+    jpg_a = _make_synthetic_jpeg("h_grad")
+    jpg_a_dup = _make_synthetic_jpeg("h_grad_near")
+    jpg_b = _make_synthetic_jpeg("h_rev")
+    jpg_c = _make_synthetic_jpeg("checker")
+
+    h_a = compute_dhash(jpg_a)
+    h_dup = compute_dhash(jpg_a_dup)
+    h_b = compute_dhash(jpg_b)
+    h_c = compute_dhash(jpg_c)
+    assert hamming_distance(h_a, h_dup) < 10
+    assert hamming_distance(h_a, h_b) >= 10
+    assert hamming_distance(h_a, h_c) >= 10
+
+    day = date(2026, 7, 14)
+    assets = tuple(
+        ImmichAsset(f"a{i}", day, datetime(2026, 7, 14, 9 + i, 0), 55.7, 37.6, "", "", "")
+        for i in range(10)
+    )
+    spread = select_spread_day_candidates(assets, anchor=assets[5], max_candidates=4)
+    assert len(spread) == 4
+    assert spread[0].asset_id == "a5"
+
+    deduped = await deduplicate_by_dhash_async(
+        [(assets[0], jpg_a), (assets[1], jpg_a_dup), (assets[2], jpg_b), (assets[3], jpg_c)],
+        max_selected=3,
+        min_hamming=10,
+    )
+    assert [pair[0].asset_id for pair in deduped] == ["a0", "a2", "a3"]
+
+
+@pytest.mark.asyncio
+async def test_weather_modifier_publishes_zero_rich_sections() -> None:
+    """WeatherModifier feeds prose brief + WEATHER_REPORTS without emitting a raw weather_table."""
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock(
+        return_value=WeatherSnapshot(
+            label="МГУ",
+            city_name="Москва",
+            temp_c=-2,
+            feels_like_c=-6,
+            description="снег",
+            wind_speed_ms=4,
+            wind_advice_key="moderate",
+            humidity_pct=82,
+            pressure_hpa=1012,
+            sunrise_utc=None,
+            sunset_utc=None,
+            daylight_hm="7 ч 00 мин",
+            lat=55.70,
+            lon=37.53,
+        )
+    )
+    mock_weather.get_air_quality = AsyncMock(return_value="1/5")
+
+    ctx = _make_pipeline_ctx()
+    ctx.bus.publish(
+        GEO_TARGETS,
+        GeoTarget("МГУ", 55.70, 37.53, None, role="current", source_modifier="saved_places"),
+    )
+    mod = WeatherModifier(forecast_tomorrow=False, weather_client=mock_weather)
+    await mod.run(ctx)
+
+    assert len(ctx.bus.get(WEATHER_REPORTS)) == 1
+    assert len(ctx.bus.get(COMPOSER_BRIEFS)) == 1
+    assert ctx.bus.get(RICH_SECTIONS) == ()
+
+
+@pytest.mark.asyncio
+async def test_earth_news_modifier_verifies_doi_and_rejects_hallucinated_doi() -> None:
+    """EarthNewsModifier publishes InputRichBlockDetails on verified DOI and raises SubagentError on unverified DOI."""
+    paper = OpenAlexPaper(
+        openalex_id="W999",
+        doi="10.1038/s41561-026-00099-z",
+        doi_url="https://doi.org/10.1038/s41561-026-00099-z",
+        title="Deep ocean warming trends",
+        publication_date="2026-11-01",
+        journal="Nature Geoscience",
+        authors=("D. Oceanographer",),
+        cited_by_count=19,
+        oa_url="",
+        abstract="Argo float measurements confirm deep abyssal warming.",
+    )
+    mock_oa = MagicMock(spec=OpenAlexClient)
+    mock_oa.search_papers = AsyncMock(return_value=(paper,))
+    mock_oa.fetch_paper_by_doi = AsyncMock(return_value=paper)
+
+    async def run_verified(
+        spec: SubagentSpec,
+        *,
+        user_prompt: str,
+        on_step: ProgressCallback | None = None,
+    ) -> EarthScienceSubagentOutput:
+        _ = (user_prompt, on_step)
+        await spec.tools[0].handler({"query": "deep ocean"})
+        return EarthScienceSubagentOutput(
+            paper_doi=paper.doi,
+            title_ru="Потепление глубинных вод океана",
+            journal="Nature Geoscience",
+            publication_date="2026-11-01",
+            brief_summary="Буи Argo зафиксировали устойчивое потепление глубинных слоёв.",
+            details_title="Методы и выводы исследования океана",
+            methods_paragraph="Анализ 15 000 профилей буёв Argo по всем океаническим бассейнам.",
+            results_paragraph="Температура ниже 2000 м выросла на 0.04°C за десятилетие.",
+            conclusions_paragraph="Абиссальный океан аккумулирует значимую долю избыточного тепла.",
+        )
+
+    ctx_ok = _make_pipeline_ctx()
+    ctx_ok.subagent.run = AsyncMock(side_effect=run_verified)
+    mod = EarthNewsModifier(openalex_client=mock_oa)
+    await mod.run(ctx_ok)
+
+    sections = ctx_ok.bus.get(RICH_SECTIONS)
+    assert len(sections) == 1
+    assert isinstance(sections[0].blocks[0], InputRichBlockDetails)
+    assert any(t.key == "earth_science_doi" and t.value == paper.doi for t in ctx_ok.bus.get(HISTORY_TAGS))
+
+    async def run_hallucinated(
+        spec: SubagentSpec,
+        *,
+        user_prompt: str,
+        on_step: ProgressCallback | None = None,
+    ) -> EarthScienceSubagentOutput:
+        _ = (spec, user_prompt, on_step)
+        return EarthScienceSubagentOutput(
+            paper_doi="10.9999/fake.doi.2026",
+            title_ru="Выдуманная статья",
+            journal="Fake Journal",
+            publication_date="2026-11-01",
+            brief_summary="Выдуманный результат без проверки в базе OpenAlex.",
+            details_title="Выдуманные детали",
+            methods_paragraph="Выдуманная методика анализа спутниковых снимков без источника.",
+            results_paragraph="Выдуманные численные показатели без подтверждения в OpenAlex.",
+            conclusions_paragraph="Выдуманные выводы без реального рецензируемого источника.",
+        )
+
+    ctx_bad = _make_pipeline_ctx()
+    ctx_bad.subagent.run = AsyncMock(side_effect=run_hallucinated)
+    with pytest.raises(SubagentError, match="unverified DOI"):
+        await mod.run(ctx_bad)
+    assert ctx_bad.bus.get(RICH_SECTIONS) == ()
+
+
+@pytest.mark.asyncio
+async def test_immich_memory_modifier_builds_slideshow_for_diverse_same_day_photos() -> None:
+    """ImmichMemoryModifier picks up to 3 visually distinct photos via dHash and emits InputRichBlockSlideshow."""
+    day = date(2025, 8, 12)
+    assets = (
+        ImmichAsset("a1", day, datetime(2025, 8, 12, 10, 0), 55.70, 37.53, "Москва", "Россия", ""),
+        ImmichAsset("a2", day, datetime(2025, 8, 12, 10, 1), 55.70, 37.53, "Москва", "Россия", ""),
+        ImmichAsset("a3", day, datetime(2025, 8, 12, 15, 0), 55.72, 37.56, "Москва", "Россия", ""),
+    )
+    img_map = {
+        "a1": _make_synthetic_jpeg("h_grad"),
+        "a2": _make_synthetic_jpeg("h_grad_near"),
+        "a3": _make_synthetic_jpeg("checker"),
+    }
+    mock_immich = MagicMock(spec=ImmichClient)
+    mock_immich.list_album_images = AsyncMock(return_value=assets)
+    mock_immich.download_photo = AsyncMock(side_effect=lambda asset_id: img_map[asset_id])
+
+    received_images: list[int] = []
+
+    async def run_vision(
+        spec: SubagentSpec,
+        *,
+        user_prompt: str,
+        images: tuple[bytes, ...] = (),
+        on_step: ProgressCallback | None = None,
+    ) -> ImmichMemorySubagentOutput:
+        _ = (spec, user_prompt, on_step)
+        received_images.append(len(images))
+        return ImmichMemorySubagentOutput(
+            day_narrative_brief="Летняя прогулка по Москве с двумя разными ракурсами.",
+            notable_details=("солнечный свет", "река"),
+            photo_captions=("Утренний кадр", "Дневной кадр"),
+        )
+
+    ctx = _make_pipeline_ctx()
+    ctx.subagent.run = AsyncMock(side_effect=run_vision)
+    mod = ImmichMemoryModifier(
+        immich_client=mock_immich,
+        album_id="alb-1",
+        geocode_delay_sec=0.0,
+    )
+    await mod.run(ctx)
+
+    assert received_images == [2]
+    assert len(ctx.bus.get(MEDIA_ASSETS)) == 2
+    sections = ctx.bus.get(RICH_SECTIONS)
+    assert len(sections) == 1
+    assert isinstance(sections[0].blocks[0], InputRichBlockSlideshow)
+
+
+@pytest.mark.asyncio
+async def test_world_city_and_history_verify_footer_urls_against_searxng() -> None:
+    """WorldCityModifier emits Map+Details and only keeps footer URLs verbatim returned by SearXNG."""
+    verified_url = "https://en.wikipedia.org/wiki/Ushuaia"
+    mock_sx = MagicMock(spec=SearxngClient)
+    mock_sx.search = AsyncMock(
+        return_value=(SearchSnippet(title="Ushuaia", url=verified_url, snippet="Tierra del Fuego"),)
+    )
+
+    city = WorldCity(1, "Ushuaia", "AR", -54.80, -68.30, 80000, 23)
+    wc_mod = WorldCityModifier(
+        world_cities=WorldCityCatalog({"AR": (city,)}),
+        searxng_client=mock_sx,
+    )
+
+    async def run_wc(
+        spec: SubagentSpec,
+        *,
+        user_prompt: str,
+        on_step: ProgressCallback | None = None,
+    ) -> WorldCitySubagentOutput:
+        _ = (user_prompt, on_step)
+        await spec.tools[0].handler({"query": "Ushuaia"})
+        return WorldCitySubagentOutput(
+            russian_name="Ушуая",
+            region_ru="Огненная Земля, Аргентина",
+            brief_summary="Самый южный город мира на берегу пролива Бигл.",
+            details_title="Подробнее об Ушуае",
+            details_paragraphs=("Город расположен у подножия хребта Мартиаль.",),
+            source_label="Wikipedia: Ushuaia",
+            source_url=verified_url,
+        )
+
+    ctx_wc = _make_pipeline_ctx()
+    ctx_wc.subagent.run = AsyncMock(side_effect=run_wc)
+    await wc_mod.run(ctx_wc)
+
+    wc_sec = ctx_wc.bus.get(RICH_SECTIONS)[0]
+    assert isinstance(wc_sec.blocks[0], InputRichBlockMap)
+    assert isinstance(wc_sec.blocks[1], InputRichBlockDetails)
+
+    hist_mod = ThisDayInHistoryModifier(searxng_client=mock_sx)
+
+    async def run_hist(
+        spec: SubagentSpec,
+        *,
+        user_prompt: str,
+        on_step: ProgressCallback | None = None,
+    ) -> HistorySubagentOutput:
+        _ = (spec, user_prompt, on_step)
+        return HistorySubagentOutput(
+            year=1911,
+            event_key="1911_amundsen_south_pole",
+            event_title_ru="Экспедиция Амундсена",
+            brief_summary="Экспедиция Руаля Амундсена достигла Южного полюса в декабре 1911 года.",
+            details_title="Подробнее об экспедиции",
+            details_paragraphs=("Команда Амундсена достигла полюса в декабре 1911 года.",),
+            source_label="Hallucinated",
+            source_url="https://fake.example.invalid/never-returned",
+        )
+
+    ctx_hist = _make_pipeline_ctx()
+    ctx_hist.subagent.run = AsyncMock(side_effect=run_hist)
+    await hist_mod.run(ctx_hist)
+
+    hist_sec = ctx_hist.bus.get(RICH_SECTIONS)[0]
+    assert isinstance(hist_sec.blocks[0], InputRichBlockDetails)
+    assert len(hist_sec.blocks[0].blocks) == 1

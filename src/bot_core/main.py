@@ -74,6 +74,7 @@ from bot_core.infrastructure.clients.immich import ImmichClient
 from bot_core.infrastructure.clients.llm import OpenWebUiClient
 from bot_core.infrastructure.clients.modifiers import ClimateAnomalyClient
 from bot_core.infrastructure.clients.nominatim import ReverseGeocoderClient
+from bot_core.infrastructure.clients.openalex import OpenAlexClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.clients.searxng import SearxngClient
 from bot_core.infrastructure.crypto.fernet import FernetVault
@@ -217,6 +218,8 @@ def _build_modifier_registry(
     reverse_geocoder: ReverseGeocoderClient,
     world_cities: WorldCityCatalog | None,
     immich_client: ImmichClient | None,
+    searxng_client: SearxngClient | None,
+    openalex_client: OpenAlexClient,
 ) -> ModifierRegistry:
     """Registers all active v3.0 DAG modifier adapters based on live configuration."""
     registry = ModifierRegistry(
@@ -238,7 +241,7 @@ def _build_modifier_registry(
         ]
     )
     if world_cities is not None:
-        registry.register(WorldCityModifier(world_cities=world_cities))
+        registry.register(WorldCityModifier(world_cities=world_cities, searxng_client=searxng_client))
     if immich_client is not None and settings.immich.album_id.strip():
         registry.register(
             ImmichMemoryModifier(
@@ -248,8 +251,8 @@ def _build_modifier_registry(
                 climate_client=climate_client,
             )
         )
-    registry.register(EarthNewsModifier())
-    registry.register(ThisDayInHistoryModifier())
+    registry.register(EarthNewsModifier(openalex_client=openalex_client))
+    registry.register(ThisDayInHistoryModifier(searxng_client=searxng_client))
     logger.info("Registered {} DAG modifiers: {}", len(registry.all_ids()), registry.all_ids())
     return registry
 
@@ -297,6 +300,7 @@ def _build_sunshine_bundle(
         else None
     )
     climate_client = ClimateAnomalyClient(http_client=http_client)
+    openalex_client = OpenAlexClient(http_client=http_client)
     registry = _build_modifier_registry(
         settings=settings,
         openweather_client=openweather_client,
@@ -305,6 +309,8 @@ def _build_sunshine_bundle(
         reverse_geocoder=reverse_geocoder,
         world_cities=world_cities,
         immich_client=immich_client,
+        searxng_client=searxng_client,
+        openalex_client=openalex_client,
     )
     subagent_runner = SubagentRunner(llm_client=llm_client, prompt_loader=prompt_loader, max_concurrency=1)
     digest_service = DigestService(
@@ -316,7 +322,6 @@ def _build_sunshine_bundle(
         registry=registry,
         subagent_runner=subagent_runner,
         nickname_space=nickname_space,
-        searxng_client=searxng_client,
     )
     return _SunshineBundle(
         openweather_client=openweather_client,

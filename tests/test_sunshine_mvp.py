@@ -38,7 +38,7 @@ import numpy as np
 import pytest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Location, Message, TelegramObject
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 
 from bot_core.application.digest_service import (
     DigestDeliveryResult,
@@ -63,6 +63,13 @@ from bot_core.application.pipeline.core_modifiers import (
     SavedPlacesModifier,
     WeatherModifier,
 )
+from bot_core.application.pipeline.subagent import SubagentSpec
+from bot_core.application.pipeline.subagent_tools import (
+    EarthScienceSubagentOutput,
+    HistorySubagentOutput,
+    ImmichMemorySubagentOutput,
+    WorldCitySubagentOutput,
+)
 from bot_core.application.pipeline.thematic_modifiers import (
     EarthNewsModifier,
     ImmichMemoryModifier,
@@ -86,6 +93,7 @@ from bot_core.infrastructure.clients.llm import (
     ToolSchema,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
+from bot_core.infrastructure.clients.openalex import OpenAlexClient, OpenAlexPaper
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
     WeatherClientError,
@@ -279,6 +287,82 @@ async def test_saved_places_crud_and_atomic_current_switch(
         assert await repo.list_places() == []
 
 
+def _make_mvp_openalex() -> OpenAlexClient:
+    paper = OpenAlexPaper(
+        openalex_id="W123456789",
+        doi="10.1038/s41561-026-00002-y",
+        doi_url="https://doi.org/10.1038/s41561-026-00002-y",
+        title="Global glacier mass balance 2026",
+        publication_date="2026-10-01",
+        journal="Nature Geoscience",
+        authors=("C. Scientist",),
+        cited_by_count=15,
+        oa_url="",
+        abstract="Altimetry shows regional mass balance variability.",
+    )
+    client = MagicMock(spec=OpenAlexClient)
+    client.search_papers = AsyncMock(return_value=(paper,))
+    client.fetch_paper_by_doi = AsyncMock(return_value=paper)
+    return client
+
+
+def _make_mvp_subagent() -> SubagentRunner:
+    async def _fake_run(
+        spec: SubagentSpec,
+        *,
+        user_prompt: str,
+        images: tuple[bytes, ...] = (),
+        on_step: ProgressCallback | None = None,
+    ) -> BaseModel:
+        _ = (user_prompt, images, on_step)
+        if spec.name == "world_city":
+            return WorldCitySubagentOutput(
+                russian_name="Рейкьявик",
+                region_ru="Исландия",
+                brief_summary="Столица Исландии на берегу залива Фахсафлоуи.",
+                details_title="Подробнее о Рейкьявике",
+                details_paragraphs=("Геотермальное отопление и океанический климат.",),
+                source_label="",
+                source_url="",
+            )
+        if spec.name == "immich_memory":
+            return ImmichMemorySubagentOutput(
+                day_narrative_brief="Тёплый августовский вечер в Москве.",
+                notable_details=("ясное небо",),
+                photo_captions=("Август в Москве",),
+            )
+        if spec.name == "earth_science":
+            if spec.tools:
+                await spec.tools[0].handler({"query": "glacier"})
+            return EarthScienceSubagentOutput(
+                paper_doi="10.1038/s41561-026-00002-y",
+                title_ru="Баланс массы ледников",
+                journal="Nature Geoscience",
+                publication_date="2026-10-01",
+                brief_summary="Альтиметрия выявила региональную изменчивость баланса массы.",
+                details_title="Методы и выводы",
+                methods_paragraph="Спутниковая альтиметрия.",
+                results_paragraph="Региональный разброс составил 11%.",
+                conclusions_paragraph="Осадки частично компенсируют летнее таяние.",
+            )
+        if spec.tools:
+            await spec.tools[0].handler({"query": "history event"})
+        return HistorySubagentOutput(
+            year=1901,
+            event_key="1901_history_event",
+            event_title_ru="Историческое событие дня",
+            brief_summary="Знаковое географическое событие этой даты.",
+            details_title="Подробнее о событии",
+            details_paragraphs=("Экспедиционные записи сохранились в архиве.",),
+            source_label="",
+            source_url="",
+        )
+
+    runner = MagicMock(spec=SubagentRunner)
+    runner.run = AsyncMock(side_effect=_fake_run)
+    return runner
+
+
 def _build_v3_service(
     *,
     db_manager: DatabaseManager,
@@ -298,8 +382,8 @@ def _build_v3_service(
             NotesModifier(),
             WeatherModifier(forecast_tomorrow=False, weather_client=weather_client),
             WeatherModifier(forecast_tomorrow=True, weather_client=weather_client),
-            EarthNewsModifier(),
-            ThisDayInHistoryModifier(),
+            EarthNewsModifier(openalex_client=_make_mvp_openalex()),
+            ThisDayInHistoryModifier(searxng_client=searxng_client),
         ]
     )
     if immich_client is not None:
@@ -317,9 +401,8 @@ def _build_v3_service(
         screen_manager=screen_manager,
         settings=settings,
         registry=registry,
-        subagent_runner=SubagentRunner(llm_client=llm_client, prompt_loader=prompt_loader),
+        subagent_runner=_make_mvp_subagent(),
         nickname_space=space,
-        searxng_client=searxng_client,
     )
 
 
@@ -520,6 +603,7 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
 
     step = {"n": 0}
     chosen_word = {"w": ""}
+    seen_tool_names: list[str] = []
 
     async def fake_complete(
         messages: Sequence[ChatMessage],
@@ -528,8 +612,15 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
         use_web_search: bool = False,
         use_knowledge: bool = False,
     ) -> LlmResponse:
-        _ = (tools, use_knowledge)
+        _ = use_knowledge
         assert use_web_search is False
+        if tools is not None:
+            for tool_def in tools:
+                fn_block = tool_def.get("function")
+                if isinstance(fn_block, dict):
+                    fn_name = fn_block.get("name")
+                    if isinstance(fn_name, str):
+                        seen_tool_names.append(fn_name)
         step["n"] += 1
         if step["n"] == 1:
             return LlmResponse(
@@ -537,25 +628,19 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
                 tool_calls=(LlmToolCall("c1", "get_nickname_candidates", {}, "{}"),),
                 finish_reason="tool_calls",
             )
-        if step["n"] == 2:
-            chosen_word["w"] = json.loads(str(messages[-1]["content"]))["candidates"][0]
-            return LlmResponse(
-                content="",
-                tool_calls=(LlmToolCall("c2", "search_web", {"query": "ГЗ МГУ"}, '{"query":"ГЗ МГУ"}'),),
-                finish_reason="tool_calls",
-            )
+        chosen_word["w"] = json.loads(str(messages[-1]["content"]))["candidates"][0]
         return LlmResponse(
             content="",
             tool_calls=(
                 LlmToolCall(
-                    "c3",
+                    "c2",
                     "submit_digest",
                     {
                         "base_word": chosen_word["w"],
                         "display_word": chosen_word["w"],
                         "html_text": (
                             f"Доброе утро, <b>{chosen_word['w']}</b>! В Москве сегодня -2°C, "
-                            "воздух чистый и спокойный.\n\n[[section:weather_table]]"
+                            "воздух чистый и спокойный."
                         ),
                     },
                     "{}",
@@ -580,8 +665,14 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
         space=space,
         searxng_client=mock_searxng,
     )
-    res = await service.generate_test_digest(777, slot_id="morning")
+    res = await service.generate_test_digest(
+        777,
+        slot_id="morning",
+        modifier_ids=("saved_places", "weather_today", "this_day_in_history"),
+    )
     assert res.digest_id is None
+    assert "search_web" not in seen_tool_names
+    assert set(seen_tool_names) == {"get_nickname_candidates", "submit_digest"}
     mock_searxng.search.assert_awaited_once()
     mock_screen.send_rich_notice.assert_awaited_once()
 

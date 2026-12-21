@@ -30,6 +30,7 @@ from bot_core.application.pipeline.core_modifiers import (
     SavedPlacesModifier,
     WeatherModifier,
 )
+from bot_core.application.pipeline.subagent import SubagentError
 from bot_core.application.pipeline.thematic_modifiers import (
     EarthNewsModifier,
     ImmichMemoryModifier,
@@ -57,6 +58,7 @@ from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalyClient,
     ClimateAnomalySnapshot,
 )
+from bot_core.infrastructure.clients.openalex import OpenAlexClient
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
     TomorrowForecast,
@@ -268,7 +270,7 @@ def test_evening_modifier_selection_excludes_morning_ids() -> None:
         [
             WorldCityModifier(world_cities=WorldCityCatalog({"AR": (city,)})),
             ImmichMemoryModifier(immich_client=MagicMock(spec=ImmichClient), album_id="album-1"),
-            EarthNewsModifier(),
+            EarthNewsModifier(openalex_client=MagicMock(spec=OpenAlexClient)),
             ThisDayInHistoryModifier(),
         ]
     )
@@ -398,7 +400,7 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
             NotesModifier(),
             WeatherModifier(forecast_tomorrow=False, weather_client=mock_weather),
             WeatherModifier(forecast_tomorrow=True, weather_client=mock_weather),
-            EarthNewsModifier(),
+            EarthNewsModifier(openalex_client=MagicMock(spec=OpenAlexClient)),
             ThisDayInHistoryModifier(),
         ]
     )
@@ -409,7 +411,10 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
         screen_manager=mock_screen,
         settings=test_settings,
         registry=registry,
-        subagent_runner=SubagentRunner(llm_client=mock_llm, prompt_loader=prompt_loader),
+        subagent_runner=MagicMock(
+            spec=SubagentRunner,
+            run=AsyncMock(side_effect=SubagentError("disabled in evening test")),
+        ),
         nickname_space=space,
     )
 
