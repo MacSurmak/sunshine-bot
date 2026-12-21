@@ -1,27 +1,26 @@
-"""Unified equal-telemetry collector for all cities mentioned in a digest.
+"""Unified equal-telemetry collector for all geographic targets published on `ArtifactBus`.
 
 Responsibility:
-    After modifiers are chosen, builds the unified list of all mentioned cities
-    (saved DB places + optional `world_city` + optional `immich_memory` city)
-    and concurrently fetches identical telemetry for every city:
-    - Morning slot: live current weather + AQI + today's daylight delta +
-      30-year climatological normal (Open-Meteo ERA5 1991-2020).
-    - Evening slot: tomorrow's forecast (`/data/2.5/forecast`) + AQI + tomorrow's
-      daylight delta + 30-year climatological normal against tomorrow's mean.
+    Consumes `GeoTarget` records published by upstream DAG modifiers and
+    concurrently fetches identical meteorological and geophysical telemetry for
+    every target:
+    - Today mode (`forecast_tomorrow=False`): live current weather + AQI +
+      today's daylight delta + 30-year climatological normal (Open-Meteo ERA5).
+    - Tomorrow mode (`forecast_tomorrow=True`): tomorrow's forecast
+      (`/data/2.5/forecast`) + AQI + tomorrow's daylight delta + 30-year normal.
     - Planetary NOAA Kp-index fetched once per run.
-    Formats prompt sections strictly by city role (`current`, `saved`, and
-    modifier places) so the LLM never confuses watched cities with the
-    recipient's physical location or mixes modifier weather into the opener.
+    Formats prompt sections strictly by `GeoTarget.role` and each target's own
+    `placement_hint` with zero hardcoded modifier names.
 
 Invariants:
-    - Equal treatment: every city in the unified list receives the same full set
-      of weather, AQI, daylight delta, and climate-anomaly queries.
+    - Zero modifier-specific name checks; deduplication and placement hints are
+      driven strictly by `GeoTarget` attributes.
     - Never substitutes another city when the `current` location fails weather fetch.
     - Zero `+0°C` / `-0°C` formatting artifacts (delegated to `domain.formatting`).
 
 Dependencies:
-    asyncio, dataclasses, datetime, typing, loguru,
-    bot_core.application.modifier_orchestrator, bot_core.domain.*,
+    asyncio, collections.abc, dataclasses, datetime, typing, loguru,
+    bot_core.application.pipeline.artifacts, bot_core.domain.formatting,
     bot_core.infrastructure.clients.*.
 
 Extension Point:
@@ -31,20 +30,20 @@ Extension Point:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Final
 
 from loguru import logger
 
-from bot_core.application.modifier_orchestrator import CityTarget
+from bot_core.application.pipeline.artifacts import GeoTarget, WeatherReport
 from bot_core.domain.formatting import (
     format_climate_comparison,
     format_signed_int,
     format_temp_c,
     haversine_meters,
 )
-from bot_core.domain.sunshine import DigestType, SavedPlace
 from bot_core.infrastructure.clients.geo import (
     GeoTelemetryClient,
     compute_daylight_delta_minutes,
@@ -66,10 +65,11 @@ _COORD_DEDUP_METERS: Final[float] = 15_000.0
 
 @dataclass(frozen=True)
 class UnifiedCityTelemetry:
-    """Complete equal telemetry bundle for one city mentioned in a digest."""
+    """Complete equal telemetry bundle for one geographic target."""
 
-    target: CityTarget
+    target: GeoTarget
     weather_line: str
+    report: WeatherReport
     lat: float | None
     lon: float | None
     aqi_label: str | None
@@ -77,7 +77,7 @@ class UnifiedCityTelemetry:
     climate_anomaly: ClimateAnomalySnapshot | None
 
     def to_prompt_line(self) -> str:
-        """Formats all available telemetry for this city into a single clean Russian line."""
+        """Formats all available telemetry for this target into a single clean Russian line."""
         parts: list[str] = [self.weather_line]
         if self.target.extra_meta:
             parts.append(self.target.extra_meta)
@@ -95,23 +95,14 @@ class UnifiedCityTelemetry:
         return "; ".join(parts)
 
 
-def _modifier_role_prefix(role: str) -> str:
-    """Returns a clear Russian placement hint for modifier-introduced cities."""
-    if role == "immich_memory":
-        return "[для блока «Фотовоспоминание» — сравни с погодой в день съёмки] "
-    if role == "world_city":
-        return "[для блока «Точка мира»] "
-    return ""
-
-
 @dataclass(frozen=True)
 class UnifiedWeatherContext:
-    """Bundled equal telemetry for all mentioned cities plus planetary Kp-index."""
+    """Bundled equal telemetry for all fetched geographic targets plus planetary Kp-index."""
 
     current_city: UnifiedCityTelemetry | None
     other_cities: tuple[UnifiedCityTelemetry, ...]
     kp_index: float | None
-    digest_type: DigestType
+    forecast_tomorrow: bool
     target_date: date
 
     @property
@@ -122,10 +113,10 @@ class UnifiedWeatherContext:
         return (self.current_city, *self.other_cities)
 
     def format_prompt_lines(self) -> list[str]:
-        """Formats weather telemetry grouped strictly by city role (`current`, `saved`, modifiers)."""
+        """Formats weather telemetry grouped strictly by role (`current`, `saved`, other)."""
         horizon_label = (
             "Прогноз погоды на завтра"
-            if self.digest_type is DigestType.EVENING
+            if self.forecast_tomorrow
             else "Текущая погода на сегодня"
         )
         lines: list[str] = []
@@ -135,14 +126,15 @@ class UnifiedWeatherContext:
                 f"совет по одежде и выходу из дома давать ТОЛЬКО для этого места) — {horizon_label}:"
             )
             lines.append(f"- {self.current_city.to_prompt_line()}")
-        else:
+        elif any(city.target.role == "saved" for city in self.other_cities):
             lines.append(f"Текущее местонахождение ({horizon_label}): данные временно недоступны.")
 
         saved_cities = [city for city in self.other_cities if city.target.role == "saved"]
         modifier_cities = [city for city in self.other_cities if city.target.role != "saved"]
 
         if saved_cities:
-            lines.append("")
+            if lines:
+                lines.append("")
             lines.append(
                 f"Отслеживаемые города (родные и близкие места, адресата сейчас там НЕТ — "
                 f"только погодный контраст, БЕЗ советов по одежде) — {horizon_label}:"
@@ -150,18 +142,19 @@ class UnifiedWeatherContext:
             lines.extend(f"- {city.to_prompt_line()}" for city in saved_cities)
 
         if modifier_cities:
-            lines.append("")
+            if lines:
+                lines.append("")
             lines.append(
                 f"Погода в местах из модификаторов (раскрывай строго внутри абзаца "
                 f"соответствующего модификатора, не смешивая с вводным блоком погоды) — {horizon_label}:"
             )
-            lines.extend(
-                f"- {_modifier_role_prefix(city.target.role)}{city.to_prompt_line()}"
-                for city in modifier_cities
-            )
+            for city in modifier_cities:
+                prefix = f"{city.target.placement_hint} " if city.target.placement_hint else ""
+                lines.append(f"- {prefix}{city.to_prompt_line()}")
 
         if self.kp_index is not None:
-            lines.append("")
+            if lines:
+                lines.append("")
             lines.append(f"Геомагнитная обстановка: {describe_kp_index(self.kp_index)}")
         return lines
 
@@ -180,7 +173,7 @@ class UnifiedWeatherContext:
         return climate_ok, len(cities), ", ".join(parts)
 
 
-def _is_near_existing(target: CityTarget, existing: list[CityTarget]) -> bool:
+def _is_near_existing(target: GeoTarget, existing: Sequence[GeoTarget]) -> bool:
     if target.lat is None or target.lon is None:
         return False
     return any(
@@ -191,37 +184,25 @@ def _is_near_existing(target: CityTarget, existing: list[CityTarget]) -> bool:
     )
 
 
-def build_unified_city_targets(
-    places: list[SavedPlace],
-    extra_cities: tuple[CityTarget, ...],
-) -> list[CityTarget]:
-    """Combines DB saved places with modifier-introduced cities (`world_city`, `immich_memory`)."""
-    targets: list[CityTarget] = []
-    for place in places:
-        targets.append(
-            CityTarget(
-                label=place.name,
-                lat=place.lat,
-                lon=place.lon,
-                query_city=place.query_city,
-                role="current" if place.is_current else "saved",
-            )
-        )
-    for extra in extra_cities:
-        if extra.role == "immich_memory" and _is_near_existing(extra, targets):
+def deduplicate_geo_targets(targets: Sequence[GeoTarget]) -> list[GeoTarget]:
+    """Deduplicates `GeoTarget` entries honoring `dedup_near_existing` within 15 km."""
+    ordered = sorted(targets, key=lambda item: 0 if item.role == "current" else (1 if item.role == "saved" else 2))
+    deduped: list[GeoTarget] = []
+    for target in ordered:
+        if target.dedup_near_existing and _is_near_existing(target, deduped):
             continue
-        targets.append(extra)
-    return targets
+        deduped.append(target)
+    return deduped
 
 
 async def _fetch_weather_or_forecast(
     *,
     weather_client: OpenWeatherClient,
-    target: CityTarget,
-    digest_type: DigestType,
+    target: GeoTarget,
+    forecast_tomorrow: bool,
     weather_date: date,
 ) -> WeatherSnapshot | TomorrowForecast:
-    if digest_type is DigestType.EVENING:
+    if forecast_tomorrow:
         if target.lat is not None and target.lon is not None:
             return await weather_client.get_tomorrow_forecast_by_coords(
                 lat=target.lat,
@@ -245,10 +226,44 @@ async def _fetch_weather_or_forecast(
     return await weather_client.get_by_city(query, label=target.label)
 
 
+def _build_weather_report(
+    target: GeoTarget,
+    wx: WeatherSnapshot | TomorrowForecast,
+    climate_anomaly: ClimateAnomalySnapshot | None,
+) -> WeatherReport:
+    mean_c = climate_anomaly.normal_temp_c if climate_anomaly is not None else None
+    delta_c = climate_anomaly.delta_c if climate_anomaly is not None else None
+    if isinstance(wx, TomorrowForecast):
+        return WeatherReport(
+            label=target.label,
+            role=target.role,
+            temp_c=None,
+            temp_min_c=wx.temp_min_c,
+            temp_max_c=wx.temp_max_c,
+            feels_like_c=wx.feels_like_min_c,
+            description=wx.description,
+            climate_mean_c=mean_c,
+            anomaly_c=delta_c,
+            is_forecast=True,
+        )
+    return WeatherReport(
+        label=target.label,
+        role=target.role,
+        temp_c=wx.temp_c,
+        temp_min_c=None,
+        temp_max_c=None,
+        feels_like_c=wx.feels_like_c,
+        description=wx.description,
+        climate_mean_c=mean_c,
+        anomaly_c=delta_c,
+        is_forecast=False,
+    )
+
+
 async def _fetch_single_city(
     *,
-    target: CityTarget,
-    digest_type: DigestType,
+    target: GeoTarget,
+    forecast_tomorrow: bool,
     weather_date: date,
     weather_client: OpenWeatherClient,
     climate_client: ClimateAnomalyClient | None,
@@ -257,7 +272,7 @@ async def _fetch_single_city(
         wx = await _fetch_weather_or_forecast(
             weather_client=weather_client,
             target=target,
-            digest_type=digest_type,
+            forecast_tomorrow=forecast_tomorrow,
             weather_date=weather_date,
         )
     except WeatherClientError as exc:
@@ -299,6 +314,7 @@ async def _fetch_single_city(
     return UnifiedCityTelemetry(
         target=target,
         weather_line=wx.to_prompt_line(),
+        report=_build_weather_report(target, wx, climate_anomaly),
         lat=lat,
         lon=lon,
         aqi_label=aqi_label,
@@ -309,26 +325,31 @@ async def _fetch_single_city(
 
 async def collect_unified_weather_context(
     *,
-    targets: list[CityTarget],
-    digest_type: DigestType,
+    targets: Sequence[GeoTarget],
+    forecast_tomorrow: bool,
     local_today: date,
     weather_client: OpenWeatherClient,
     geo_client: GeoTelemetryClient | None,
     climate_client: ClimateAnomalyClient | None,
 ) -> UnifiedWeatherContext:
-    """Concurrently collects identical full telemetry for every city in `targets` plus Kp-index."""
-    weather_date = local_today + timedelta(days=1) if digest_type is DigestType.EVENING else local_today
+    """Concurrently collects identical full telemetry for every deduplicated target plus Kp-index."""
+    deduped = deduplicate_geo_targets(targets)
+    weather_date = local_today + timedelta(days=1) if forecast_tomorrow else local_today
     city_tasks = [
         _fetch_single_city(
             target=target,
-            digest_type=digest_type,
+            forecast_tomorrow=forecast_tomorrow,
             weather_date=weather_date,
             weather_client=weather_client,
             climate_client=climate_client,
         )
-        for target in targets
+        for target in deduped
     ]
-    kp_task = geo_client.get_latest_kp_index() if geo_client is not None else asyncio.sleep(0, result=None)
+    kp_task = (
+        geo_client.get_latest_kp_index()
+        if geo_client is not None and not forecast_tomorrow
+        else asyncio.sleep(0, result=None)
+    )
     raw_results = await asyncio.gather(*city_tasks, kp_task, return_exceptions=True)
 
     city_raw = raw_results[:-1]
@@ -339,7 +360,7 @@ async def collect_unified_weather_context(
 
     current_city: UnifiedCityTelemetry | None = None
     other_cities: list[UnifiedCityTelemetry] = []
-    for target, item in zip(targets, city_raw, strict=True):
+    for target, item in zip(deduped, city_raw, strict=True):
         if isinstance(item, UnifiedCityTelemetry):
             if target.role == "current" and current_city is None:
                 current_city = item
@@ -352,6 +373,6 @@ async def collect_unified_weather_context(
         current_city=current_city,
         other_cities=tuple(other_cities),
         kp_index=kp_index,
-        digest_type=digest_type,
+        forecast_tomorrow=forecast_tomorrow,
         target_date=weather_date,
     )

@@ -144,19 +144,20 @@ def detect_image_mime(image_bytes: bytes) -> str:
     raise LlmClientError(msg)
 
 
-def make_user_message(text: str, *, image_bytes: bytes | None = None) -> ChatMessage:
-    """Builds a standard OpenAI `user` message, attaching `image_bytes` as data URI when given."""
-    if image_bytes is None:
+def make_user_message(text: str, *, images: Sequence[bytes] = ()) -> ChatMessage:
+    """Builds a standard OpenAI `user` message, attaching zero or more `images` as data URIs."""
+    if not images:
         return {"role": "user", "content": text}
-    mime = detect_image_mime(image_bytes)
-    encoded = base64.b64encode(image_bytes).decode("ascii")
-    parts: list[JsonValue] = [
-        {"type": "text", "text": text},
-        {
-            "type": "image_url",
-            "image_url": {"url": f"data:{mime};base64,{encoded}"},
-        },
-    ]
+    parts: list[JsonValue] = [{"type": "text", "text": text}]
+    for image_bytes in images:
+        mime = detect_image_mime(image_bytes)
+        encoded = base64.b64encode(image_bytes).decode("ascii")
+        parts.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{encoded}"},
+            }
+        )
     return {"role": "user", "content": parts}
 
 

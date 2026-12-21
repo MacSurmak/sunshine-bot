@@ -51,11 +51,26 @@ llm:
   # Optional temperature override on Step 2 (Writer); null keeps OpenWebUI preset defaults (e.g. Gemma 4 temp=1.0, top_p=0.95, top_k=64)
 
 digest:
-  # Daily morning digest cron time in app.timezone (Europe/Moscow)
-  morning_hour: 9
-  morning_minute: 0
-  evening_hour: 20
-  evening_minute: 30
+  # Declarative scheduled digest slots in app.timezone (Europe/Moscow)
+  slots:
+    - id: "morning"
+      label: "Утренний дайджест"
+      hour: 9
+      minute: 0
+      required: ["saved_places", "weather_today", "notes"]
+      random_pool: ["world_city", "immich_memory", "earth_news", "this_day_in_history"]
+      random_min: 2
+      random_max: 3
+      exclude_same_day_from: []
+    - id: "evening"
+      label: "Вечерний дайджест"
+      hour: 20
+      minute: 30
+      required: ["saved_places", "weather_tomorrow", "notes"]
+      random_pool: ["world_city", "immich_memory", "earth_news", "this_day_in_history"]
+      random_min: 2
+      random_max: 3
+      exclude_same_day_from: ["morning"]
   # Precomputed OpenCorpora + Qwen3-Embedding-4B space (.npz, mounted via ./data:/app/data)
   space_path: "data/nicknames_space.npz"
   # Full GeoNames cities500 settlement catalog (.tsv.gz, built via `make fetch-cities`)

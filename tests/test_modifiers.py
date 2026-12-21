@@ -36,15 +36,28 @@ from PIL import Image
 from pydantic import SecretStr
 
 from bot_core.application.city_telemetry import UnifiedCityTelemetry, UnifiedWeatherContext
-from bot_core.application.modifier_orchestrator import (
-    CityTarget,
-    ModifierKind,
-    ModifierOrchestrator,
-    cluster_day_stay_points,
-    extract_recent_immich_ids,
-    extract_recent_modifier_sets,
+from bot_core.application.pipeline import (
+    COMPOSER_BRIEFS,
+    GEO_TARGETS,
+    HISTORY_TAGS,
+    MEDIA_ASSETS,
+    RICH_SECTIONS,
+    ArtifactBus,
+    GeoTarget,
+    ModifierRegistry,
+    PipelineContext,
+    SubagentRunner,
+    WeatherReport,
+    parse_digest_history,
+    run_modifier_dag,
 )
-from bot_core.domain.sunshine import DigestType
+from bot_core.application.pipeline.thematic_modifiers import (
+    EarthNewsModifier,
+    ImmichMemoryModifier,
+    ThisDayInHistoryModifier,
+    WorldCityModifier,
+    cluster_day_stay_points,
+)
 from bot_core.infrastructure.clients.geo import (
     ClimateZone,
     WorldCity,
@@ -56,12 +69,25 @@ from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient, Im
 from bot_core.infrastructure.clients.llm import LlmClientError, detect_image_mime, make_user_message
 from bot_core.infrastructure.clients.modifiers import (
     ClimateAnomalyClient,
-    ClimateAnomalySnapshot,
     HistoricalDayWeather,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
-from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
 
+
+def _make_ctx(
+    *,
+    target_date: date,
+    recent_blobs: list[str] | None = None,
+) -> PipelineContext:
+    return PipelineContext(
+        slot_id="morning",
+        slot_label="Утренний",
+        reference_local_dt=datetime(target_date.year, target_date.month, target_date.day, 9, 0),
+        bus=ArtifactBus(),
+        subagent=MagicMock(spec=SubagentRunner),
+        history=parse_digest_history(recent_blobs or []),
+        session_factory=MagicMock(),
+    )
 
 def test_climate_zone_v2_separates_polar_cold_from_nordic_and_injects_antarctica(
     tmp_path: Path,
@@ -139,41 +165,38 @@ async def test_climate_anomaly_client_computes_normal_and_caches_per_instance() 
 
 
 @pytest.mark.asyncio
-async def test_modifier_orchestrator_prefetches_2_to_3_modifiers_with_antirepeat() -> None:
-    """Pre-fetches 2-3 modifiers concurrently, formats prompt lines, and parses history."""
+async def test_registry_selects_2_to_3_modifiers_with_antirepeat_and_runs_dag() -> None:
+    """Selects 2-3 modifiers with anti-repeat and runs them through ArtifactBus DAG."""
     catalog = WorldCityCatalog(
         {
             "AQ": (WorldCity(9000001, "Vostok Station", "AQ", -78.46, 106.84, 15, 3488),),
         }
     )
-    mock_climate = MagicMock(spec=ClimateAnomalyClient)
-    mock_climate.get_temperature_anomaly = AsyncMock(
-        return_value=ClimateAnomalySnapshot(
-            normal_temp_c=-5.0,
-            current_temp_c=1.0,
-            delta_c=6.0,
-            sample_days=210,
-            period_label="1991–2020",
-        )
+    registry = ModifierRegistry(
+        [
+            WorldCityModifier(world_cities=catalog),
+            EarthNewsModifier(),
+            ThisDayInHistoryModifier(),
+        ]
     )
-    orchestrator = ModifierOrchestrator(
-        world_cities=catalog,
-        climate_client=mock_climate,
-        search_enabled=True,
-    )
-    prev_blob = json.dumps({"snapshots": [], "modifiers": ["world_city", "earth_news"]})
-    parsed_history = extract_recent_modifier_sets([prev_blob])
-    assert parsed_history == [frozenset({ModifierKind.WORLD_CITY, ModifierKind.EARTH_NEWS})]
+    prev_blob = json.dumps({"modifiers": ["world_city", "earth_news"], "tags": {}})
+    history = parse_digest_history([prev_blob])
+    assert history.recent_modifier_sets == (frozenset({"world_city", "earth_news"}),)
 
-    bundle = await orchestrator.prefetch_bundle(
-        target_date=date(2026, 12, 18),
-        recent_weather_json=[prev_blob],
+    picked = registry.select_for_slot(
+        required=(),
+        random_pool=("world_city", "earth_news", "this_day_in_history"),
+        random_min=2,
+        random_max=3,
+        recent_sets=history.recent_modifier_sets,
     )
-    assert 2 <= len(bundle.selected_kinds) <= 3
-    assert len(bundle.payloads) == len(bundle.selected_kinds)
-    assert frozenset(bundle.selected_kinds) != parsed_history[0]
-    prompt_lines = "\n".join(bundle.to_prompt_lines())
-    assert "Выбранные тематические модификаторы" in prompt_lines
+    assert 2 <= len(picked) <= 3
+    assert frozenset(picked) != history.recent_modifier_sets[0]
+
+    ctx = _make_ctx(target_date=date(2026, 12, 18), recent_blobs=[prev_blob])
+    report = await run_modifier_dag(registry.resolve(picked), ctx)
+    assert len(report.succeeded_ids) == len(picked)
+    assert len(ctx.bus.get(COMPOSER_BRIEFS)) == len(picked)
 
 
 @pytest.mark.asyncio
@@ -353,7 +376,7 @@ def test_make_user_message_encodes_multimodal_images_and_rejects_invalid_bytes()
     plain = make_user_message("hello")
     assert plain == {"role": "user", "content": "hello"}
 
-    jpeg_msg = make_user_message("look", image_bytes=b"\xff\xd8\xffPHOTO")
+    jpeg_msg = make_user_message("look", images=(b"\xff\xd8\xffPHOTO",))
     assert jpeg_msg["role"] == "user"
     content = jpeg_msg["content"]
     assert isinstance(content, list)
@@ -367,9 +390,9 @@ def test_make_user_message_encodes_multimodal_images_and_rejects_invalid_bytes()
     assert detect_image_mime(b"RIFF1234WEBPDATA") == "image/webp"
 
     with pytest.raises(LlmClientError, match="empty"):
-        make_user_message("bad", image_bytes=b"")
+        make_user_message("bad", images=(b"",))
     with pytest.raises(LlmClientError, match="Unsupported image"):
-        make_user_message("bad", image_bytes=b"<html>not an image</html>")
+        make_user_message("bad", images=(b"<html>not an image</html>",))
 
 
 @pytest.mark.asyncio
@@ -415,8 +438,8 @@ async def test_climate_client_fetch_day_weather_and_skips_future() -> None:
 
 
 @pytest.mark.asyncio
-async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() -> None:
-    """Selects unseen Immich photo, enriches via Nominatim + Open-Meteo, and attaches DigestPhoto."""
+async def test_immich_memory_modifier_enriches_emits_rich_photo_and_avoids_repeat() -> None:
+    """Selects unseen Immich photo, enriches via Nominatim + Open-Meteo, and publishes RichSection."""
     mock_immich = MagicMock(spec=ImmichClient)
     mock_immich.list_album_images = AsyncMock(
         return_value=(
@@ -461,35 +484,41 @@ async def test_modifier_orchestrator_immich_memory_enriches_and_avoids_repeat() 
         )
     )
 
-    recent_blobs = ['{"modifiers": ["immich_memory"], "immich_asset_id": "asset-old"}']
-    assert extract_recent_immich_ids(recent_blobs) == frozenset({"asset-old"})
+    recent_blobs = ['{"modifiers": ["immich_memory"], "history_tags": [{"modifier_id": "immich_memory", "key": "immich_asset_id", "value": "asset-old"}]}']
+    history = parse_digest_history(recent_blobs)
+    assert history.values_for("immich_asset_id") == frozenset({"asset-old"})
 
-    orchestrator = ModifierOrchestrator(
-        climate_client=mock_climate,
+    modifier = ImmichMemoryModifier(
         immich_client=mock_immich,
-        immich_album_id="alb-1",
+        album_id="alb-1",
         reverse_geocoder=mock_geo,
-        search_enabled=False,
-        min_modifiers=1,
-        max_modifiers=1,
+        climate_client=mock_climate,
         geocode_delay_sec=0.0,
     )
-    bundle = await orchestrator.prefetch_bundle(
-        target_date=date(2026, 12, 18),
-        recent_weather_json=recent_blobs,
-    )
-    assert bundle.active_kind_values == ("immich_memory",)
-    assert bundle.photo is not None
-    assert bundle.photo.asset_id == "asset-fresh"
-    assert bundle.photo.image_bytes == b"\xff\xd8\xffJPEGDATA"
-    assert "14.07.2024" in bundle.photo.caption
-    assert "Парк Горького &amp; Набережная" in bundle.photo.caption
-    prompt_text = "\n".join(bundle.to_prompt_lines())
-    assert "14 июля 2024" in prompt_text
-    assert "19:15" in prompt_text
-    assert "Парк Горького & Набережная, Якиманка" in prompt_text
-    assert "+21.4°C" in prompt_text
-    assert "55.7298" not in prompt_text
+    ctx = _make_ctx(target_date=date(2026, 12, 18), recent_blobs=recent_blobs)
+    await modifier.run(ctx)
+
+    media = ctx.bus.get(MEDIA_ASSETS)
+    assert len(media) == 1
+    assert media[0].asset_id == "asset-fresh"
+    assert media[0].image_bytes == b"\xff\xd8\xffJPEGDATA"
+    assert "14.07.2024" in media[0].caption
+    assert "Парк Горького & Набережная" in media[0].caption
+
+    sections = ctx.bus.get(RICH_SECTIONS)
+    assert len(sections) == 1
+    assert sections[0].section_id == "immich_memory"
+
+    tags = ctx.bus.get(HISTORY_TAGS)
+    assert any(tag.key == "immich_asset_id" and tag.value == "asset-fresh" for tag in tags)
+
+    briefs = ctx.bus.get(COMPOSER_BRIEFS)
+    assert len(briefs) == 1
+    assert "14 июля 2024" in briefs[0].body
+    assert "19:15" in briefs[0].body
+    assert "Парк Горького & Набережная, Якиманка" in briefs[0].body
+    assert "+21.4°C" in briefs[0].body
+    assert "55.7298" not in briefs[0].body
 
 
 def test_cluster_day_stay_points_merges_within_500m_and_caps_at_4_preserving_chosen() -> None:
@@ -573,45 +602,38 @@ async def test_immich_day_route_reuses_anchor_geocode_and_handles_no_gps_chosen_
         )
     )
 
-    # Mark t1/t2/t3 as already shown so only chosen_no_gps is in the unseen pool.
     recent_blobs = [
-        '{"immich_asset_id": "t1"}',
-        '{"immich_asset_id": "t2"}',
-        '{"immich_asset_id": "t3"}',
+        '{"history_tags": [{"modifier_id": "immich_memory", "key": "immich_asset_id", "value": "t1"}, {"modifier_id": "immich_memory", "key": "immich_asset_id", "value": "t2"}, {"modifier_id": "immich_memory", "key": "immich_asset_id", "value": "t3"}]}',
     ]
-    orchestrator = ModifierOrchestrator(
-        climate_client=mock_climate,
+    modifier = ImmichMemoryModifier(
         immich_client=mock_immich,
-        immich_album_id="alb-1",
+        album_id="alb-1",
         reverse_geocoder=mock_geo,
-        search_enabled=False,
-        min_modifiers=1,
-        max_modifiers=1,
+        climate_client=mock_climate,
         geocode_delay_sec=0.0,
     )
-    bundle = await orchestrator.prefetch_bundle(
-        target_date=date(2026, 12, 20),
-        recent_weather_json=recent_blobs,
-    )
+    ctx = _make_ctx(target_date=date(2026, 12, 20), recent_blobs=recent_blobs)
+    await modifier.run(ctx)
 
-    assert bundle.photo is not None
-    assert bundle.photo.asset_id == "chosen-no-gps"
-    # Anchor (primary stop, 2 photos) + 1 other stop = exactly 2 Nominatim calls (anchor reused!).
+    media = ctx.bus.get(MEDIA_ASSETS)
+    assert len(media) == 1
+    assert media[0].asset_id == "chosen-no-gps"
     assert mock_geo.reverse_levels.await_count == 2
-    assert len(bundle.extra_cities) == 1
-    assert bundle.extra_cities[0].label == "Тульский кремль, Тула"
+    targets = ctx.bus.get(GEO_TARGETS)
+    assert len(targets) == 1
+    assert targets[0].label == "Тульский кремль, Тула"
     mock_climate.fetch_day_weather.assert_awaited_once()
 
-    fact = bundle.payloads[0].fact_line
-    assert "маршрут этого дня по альбому (4 фото)" in fact
-    assert "11:00–12:30: Тульский кремль, Тула (2 фото)" in fact
-    assert "17:15: Центральный парк, Тула (1 фото)" in fact
-    assert "54.19" not in fact
+    brief = ctx.bus.get(COMPOSER_BRIEFS)[0]
+    assert "маршрут этого дня по альбому (4 фото)" in brief.body
+    assert "11:00–12:30: Тульский кремль, Тула (2 фото)" in brief.body
+    assert "17:15: Центральный парк, Тула (1 фото)" in brief.body
+    assert "54.19" not in brief.body
 
 
 @pytest.mark.asyncio
-async def test_world_city_modifier_passes_low_elevation_without_threshold() -> None:
-    """Verifies elevation is always passed verbatim to the LLM without threshold filtering."""
+async def test_world_city_modifier_passes_low_elevation_and_emits_map_section() -> None:
+    """Verifies elevation is passed verbatim and an interactive InputRichBlockMap is published."""
     city = WorldCity(
         geoname_id=548408,
         name="Kirov",
@@ -622,98 +644,19 @@ async def test_world_city_modifier_passes_low_elevation_without_threshold() -> N
         elevation_m=150,
     )
     catalog = WorldCityCatalog({"RU": (city,)})
-    weather_client = MagicMock(spec=OpenWeatherClient)
-    weather_client.get_by_coords = AsyncMock(
-        return_value=WeatherSnapshot(
-            label="Kirov",
-            city_name="Kirov",
-            temp_c=-3,
-            feels_like_c=-8,
-            description="снег",
-            wind_speed_ms=4,
-            wind_advice_key="calm",
-            humidity_pct=80,
-            pressure_hpa=1008,
-            sunrise_utc=None,
-            sunset_utc=None,
-            daylight_hm="6 ч 30 мин",
-            lat=58.60,
-            lon=49.66,
-        )
-    )
-    orchestrator = ModifierOrchestrator(
-        world_cities=catalog,
-        search_enabled=False,
-        min_modifiers=1,
-        max_modifiers=1,
-    )
-    bundle = await orchestrator.prefetch_bundle(
-        target_date=date(2026, 12, 19),
-        recent_weather_json=[],
-    )
-    assert len(bundle.payloads) == 1
-    assert "высота 150 м" in bundle.payloads[0].fact_line
+    modifier = WorldCityModifier(world_cities=catalog)
+    ctx = _make_ctx(target_date=date(2026, 12, 19))
+    await modifier.run(ctx)
 
-
-@pytest.mark.asyncio
-async def test_modifier_orchestrator_backfills_failed_modifier_to_preserve_target_count() -> None:
-    """When one selected modifier fails, orchestrator backfills from remaining available modifiers."""
-    city = WorldCity(
-        geoname_id=548408,
-        name="Kirov",
-        country_code="RU",
-        lat=58.60,
-        lon=49.66,
-        population=470000,
-        elevation_m=150,
-    )
-    catalog = WorldCityCatalog({"RU": (city,)})
-    weather_client = MagicMock(spec=OpenWeatherClient)
-    weather_client.get_by_coords = AsyncMock(
-        return_value=WeatherSnapshot(
-            label="Kirov",
-            city_name="Kirov",
-            temp_c=-3,
-            feels_like_c=-8,
-            description="снег",
-            wind_speed_ms=4,
-            wind_advice_key="calm",
-            humidity_pct=80,
-            pressure_hpa=1008,
-            sunrise_utc=None,
-            sunset_utc=None,
-            daylight_hm="6 ч 30 мин",
-            lat=58.60,
-            lon=49.66,
-        )
-    )
-    failing_immich = MagicMock(spec=ImmichClient)
-    failing_immich.list_album_images = AsyncMock(return_value=[])
-
-    orchestrator = ModifierOrchestrator(
-        world_cities=catalog,
-        immich_client=failing_immich,
-        immich_album_id="alb-empty",
-        search_enabled=True,
-        min_modifiers=3,
-        max_modifiers=3,
-    )
-    bundle = await orchestrator.prefetch_bundle(
-        target_date=date(2026, 12, 19),
-        recent_weather_json=[],
-    )
-    # 4 available modifiers (world_city, immich_memory[empty], earth_news, this_day_in_history):
-    # even when immich_memory returns None, backfill guarantees exactly 3 active payloads.
-    assert len(bundle.payloads) == 3
-    kinds = {p.kind for p in bundle.payloads}
-    assert kinds == {
-        ModifierKind.WORLD_CITY,
-        ModifierKind.EARTH_NEWS,
-        ModifierKind.THIS_DAY_IN_HISTORY,
-    }
-    history_payload = next(p for p in bundle.payloads if p.kind is ModifierKind.THIS_DAY_IN_HISTORY)
-    assert "19 декабря" in history_payload.fact_line
-    assert "search_web" in history_payload.fact_line
+    briefs = ctx.bus.get(COMPOSER_BRIEFS)
+    assert len(briefs) == 1
+    assert "высота: 150 м" in briefs[0].body
+    sections = ctx.bus.get(RICH_SECTIONS)
+    assert len(sections) == 1
+    assert sections[0].section_id == "world_city"
+    targets = ctx.bus.get(GEO_TARGETS)
+    assert len(targets) == 1
+    assert targets[0].label == "Kirov"
 
 
 @pytest.mark.asyncio
@@ -748,42 +691,86 @@ async def test_climate_anomaly_client_retries_once_on_read_timeout() -> None:
 def test_unified_weather_context_separates_current_saved_and_modifier_roles() -> None:
     """Separates current location, watched cities, and modifier places into distinct prompt sections."""
     current = UnifiedCityTelemetry(
-        target=CityTarget("МГУ", 55.7, 37.5, None, role="current"),
+        target=GeoTarget("МГУ", 55.7, 37.5, None, role="current", source_modifier="saved_places"),
         weather_line="МГУ: завтра +1°C",
         lat=55.7,
         lon=37.5,
         aqi_label=None,
         daylight_delta_min=2,
         climate_anomaly=None,
+        report=WeatherReport(
+            label="МГУ",
+            role="current",
+            temp_c=None,
+            temp_min_c=-1,
+            temp_max_c=1,
+            feels_like_c=-2,
+            description="снег",
+            climate_mean_c=None,
+            anomaly_c=None,
+            is_forecast=True,
+        ),
     )
     kirov = UnifiedCityTelemetry(
-        target=CityTarget("Киров", 58.6, 49.6, None, role="saved"),
+        target=GeoTarget("Киров", 58.6, 49.6, None, role="saved", source_modifier="saved_places"),
         weather_line="Киров: завтра -21°C",
         lat=58.6,
         lon=49.6,
         aqi_label=None,
         daylight_delta_min=None,
         climate_anomaly=None,
+        report=WeatherReport(
+            label="Киров",
+            role="saved",
+            temp_c=None,
+            temp_min_c=-24,
+            temp_max_c=-21,
+            feels_like_c=-27,
+            description="мороз",
+            climate_mean_c=None,
+            anomaly_c=None,
+            is_forecast=True,
+        ),
     )
     suzdal = UnifiedCityTelemetry(
-        target=CityTarget("Суздаль", 56.4, 40.4, None, role="immich_memory"),
+        target=GeoTarget(
+            "Суздаль",
+            56.4,
+            40.4,
+            None,
+            role="immich_memory",
+            source_modifier="immich_memory",
+            placement_hint="для блока «Фотовоспоминание»",
+        ),
         weather_line="Суздаль: завтра 0°C",
         lat=56.4,
         lon=40.4,
         aqi_label=None,
         daylight_delta_min=None,
         climate_anomaly=None,
+        report=WeatherReport(
+            label="Суздаль",
+            role="immich_memory",
+            temp_c=None,
+            temp_min_c=-2,
+            temp_max_c=0,
+            feels_like_c=-3,
+            description="пасмурно",
+            climate_mean_c=None,
+            anomaly_c=None,
+            is_forecast=True,
+        ),
     )
     ctx = UnifiedWeatherContext(
         current_city=current,
         other_cities=(kirov, suzdal),
         kp_index=None,
-        digest_type=DigestType.EVENING,
+        forecast_tomorrow=True,
         target_date=date(2026, 12, 21),
     )
     rendered = "\n".join(ctx.format_prompt_lines())
     assert "она физически здесь" in rendered
     assert "адресата сейчас там НЕТ" in rendered
     assert "Погода в местах из модификаторов" in rendered
-    assert "[для блока «Фотовоспоминание»" in rendered
+    assert "для блока «Фотовоспоминание»" in rendered
     assert "+2 мин к предыдущему дню" in rendered

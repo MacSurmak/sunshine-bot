@@ -35,7 +35,13 @@ from typing import Final
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputFile, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InputFile,
+    InputRichMessage,
+    Message,
+)
 from loguru import logger
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -430,6 +436,31 @@ class ScreenManager:
             document=document,
             preserve_content=preserve_content,
         )
+
+    async def send_rich_notice(
+        self,
+        *,
+        chat_id: int,
+        rich_message: InputRichMessage,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> Message | None:
+        """Sends a native Telegram Bot API 10+ Rich Message without legacy fallback."""
+        try:
+            return await self._bot.send_rich_message(
+                chat_id=chat_id,
+                rich_message=rich_message,
+                reply_markup=reply_markup,
+            )
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after)
+            return await self._bot.send_rich_message(
+                chat_id=chat_id,
+                rich_message=rich_message,
+                reply_markup=reply_markup,
+            )
+        except TelegramForbiddenError:
+            await self._mark_inactive(chat_id)
+            return None
 
     async def send_notice(
         self,

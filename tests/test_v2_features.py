@@ -1,4 +1,4 @@
-"""Unit tests covering sunshine-bot v2 features: zero-sign formatting, evening forecasts,
+"""Unit tests covering sunshine-bot v2/v3 features: zero-sign formatting, evening forecasts,
 unified city telemetry, Zipf rarity bell curve, dry-run slot time, and admin traces."""
 
 from __future__ import annotations
@@ -13,20 +13,28 @@ import numpy as np
 import pytest
 from pydantic import SecretStr
 
-from bot_core.application.city_telemetry import (
-    build_unified_city_targets,
-    collect_unified_weather_context,
-)
+from bot_core.application.city_telemetry import collect_unified_weather_context
 from bot_core.application.digest_service import DigestService
 from bot_core.application.digest_trace import (
     ShortlistBatchRecord,
     TraceSnapshot,
     format_admin_trace_html,
 )
-from bot_core.application.modifier_orchestrator import (
-    CityTarget,
-    ModifierKind,
-    ModifierOrchestrator,
+from bot_core.application.pipeline import (
+    GeoTarget,
+    ModifierRegistry,
+    SubagentRunner,
+)
+from bot_core.application.pipeline.core_modifiers import (
+    NotesModifier,
+    SavedPlacesModifier,
+    WeatherModifier,
+)
+from bot_core.application.pipeline.thematic_modifiers import (
+    EarthNewsModifier,
+    ImmichMemoryModifier,
+    ThisDayInHistoryModifier,
+    WorldCityModifier,
 )
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
@@ -36,7 +44,6 @@ from bot_core.domain.formatting import (
     format_signed_int,
     format_temp_c,
 )
-from bot_core.domain.sunshine import DigestType, SavedPlace
 from bot_core.infrastructure.clients.geo import WorldCity, WorldCityCatalog
 from bot_core.infrastructure.clients.immich import ImmichClient
 from bot_core.infrastructure.clients.llm import (
@@ -69,7 +76,7 @@ from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 
 def _build_synthetic_space(tmp_path: Path, count: int = 60) -> NicknameSpace:
-    """Builds a minimal valid `.npz` nickname space for offline v2 tests."""
+    """Builds a minimal valid `.npz` nickname space for offline tests."""
     rng = np.random.default_rng(7)
     words = np.array([f"word{i:03d}" for i in range(count)], dtype="<U16")
     lemmas = words.copy()
@@ -137,7 +144,6 @@ async def test_openweather_tomorrow_forecast_aggregates_local_next_day() -> None
             "sunset": 1766322000,
         },
         "list": [
-            # Today (2026-12-20 18:00 UTC = 21:00 MSK) -> must be ignored
             {
                 "dt": int(datetime(2026, 12, 20, 18, 0, tzinfo=UTC).timestamp()),
                 "main": {"temp": -10.0, "feels_like": -15.0, "humidity": 90, "pressure": 1010},
@@ -145,7 +151,6 @@ async def test_openweather_tomorrow_forecast_aggregates_local_next_day() -> None
                 "weather": [{"description": "метель"}],
                 "pop": 0.9,
             },
-            # Tomorrow night (2026-12-21 00:00 UTC = 03:00 MSK)
             {
                 "dt": int(datetime(2026, 12, 21, 0, 0, tzinfo=UTC).timestamp()),
                 "main": {"temp": -2.0, "feels_like": -6.0, "humidity": 84, "pressure": 1015},
@@ -153,7 +158,6 @@ async def test_openweather_tomorrow_forecast_aggregates_local_next_day() -> None
                 "weather": [{"description": "пасмурно"}],
                 "pop": 0.2,
             },
-            # Tomorrow day (2026-12-21 09:00 UTC = 12:00 MSK)
             {
                 "dt": int(datetime(2026, 12, 21, 9, 0, tzinfo=UTC).timestamp()),
                 "main": {"temp": 0.2, "feels_like": -3.0, "humidity": 76, "pressure": 1016},
@@ -189,17 +193,13 @@ async def test_openweather_tomorrow_forecast_aggregates_local_next_day() -> None
 
 @pytest.mark.asyncio
 async def test_unified_city_telemetry_fetches_climate_anomaly_for_every_city() -> None:
-    """When climate_anomaly is active, ALL cities (saved + world_city + immich) get equal telemetry."""
-    places = [
-        SavedPlace(id=1, name="МГУ", query_city=None, lat=55.70, lon=37.53, is_current=True, sort_order=0),
-        SavedPlace(id=2, name="Ноябрьск", query_city=None, lat=63.20, lon=75.45, is_current=False, sort_order=1),
-    ]
-    extras = (
-        CityTarget(label="Рейкьявик", lat=64.15, lon=-21.94, query_city=None, role="world_city"),
-        CityTarget(label="Сочи", lat=43.58, lon=39.72, query_city=None, role="immich_memory"),
+    """ALL GeoTargets (saved + world_city + immich) receive equal weather, AQI, and ERA5 norm."""
+    targets = (
+        GeoTarget(label="МГУ", lat=55.70, lon=37.53, query_city=None, role="current", source_modifier="saved_places"),
+        GeoTarget(label="Ноябрьск", lat=63.20, lon=75.45, query_city=None, role="saved", source_modifier="saved_places"),
+        GeoTarget(label="Рейкьявик", lat=64.15, lon=-21.94, query_city=None, role="world_city", source_modifier="world_city"),
+        GeoTarget(label="Сочи", lat=43.58, lon=39.72, query_city=None, role="immich_memory", source_modifier="immich_memory"),
     )
-    targets = build_unified_city_targets(places, extras)
-    assert [t.label for t in targets] == ["МГУ", "Ноябрьск", "Рейкьявик", "Сочи"]
 
     mock_weather = MagicMock(spec=OpenWeatherClient)
 
@@ -238,7 +238,7 @@ async def test_unified_city_telemetry_fetches_climate_anomaly_for_every_city() -
 
     ctx = await collect_unified_weather_context(
         targets=targets,
-        digest_type=DigestType.MORNING,
+        forecast_tomorrow=False,
         local_today=date(2026, 12, 20),
         weather_client=mock_weather,
         geo_client=None,
@@ -253,8 +253,8 @@ async def test_unified_city_telemetry_fetches_climate_anomaly_for_every_city() -
     assert "Сочи" in prompt_text
 
 
-def test_evening_modifier_selection_excludes_morning_kinds() -> None:
-    """Evening selection avoids all modifiers already used in today's morning digest."""
+def test_evening_modifier_selection_excludes_morning_ids() -> None:
+    """Evening slot selection avoids all modifiers already used in today's morning digest."""
     city = WorldCity(
         geoname_id=1,
         name="Ushuaia",
@@ -264,20 +264,22 @@ def test_evening_modifier_selection_excludes_morning_kinds() -> None:
         population=80000,
         elevation_m=23,
     )
-    orchestrator = ModifierOrchestrator(
-        world_cities=WorldCityCatalog({"AR": (city,)}),
-        immich_client=MagicMock(spec=ImmichClient),
-        immich_album_id='album-1',
-        search_enabled=True,
-        min_modifiers=2,
-        max_modifiers=2,
+    registry = ModifierRegistry(
+        [
+            WorldCityModifier(world_cities=WorldCityCatalog({"AR": (city,)})),
+            ImmichMemoryModifier(immich_client=MagicMock(spec=ImmichClient), album_id="album-1"),
+            EarthNewsModifier(),
+            ThisDayInHistoryModifier(),
+        ]
     )
-    available = orchestrator.available_modifiers()
-    morning_used = frozenset({ModifierKind.WORLD_CITY, ModifierKind.EARTH_NEWS})
-    picked = orchestrator.select_modifiers(
-        available=available,
-        recent_sets=[morning_used],
-        exclude_kinds=morning_used,
+    morning_used = frozenset({"world_city", "earth_news"})
+    picked = registry.select_for_slot(
+        required=(),
+        random_pool=("world_city", "immich_memory", "earth_news", "this_day_in_history"),
+        random_min=2,
+        random_max=2,
+        recent_sets=(morning_used,),
+        exclude_ids=morning_used,
     )
     assert len(picked) == 2
     assert frozenset(picked).isdisjoint(morning_used)
@@ -291,9 +293,9 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
     test_lexicon: LexiconRegistry,
 ) -> None:
     """Scheduled evening sends trace ONLY to admin; dry-run test uses slot time and writes 0 DB rows."""
-    prompts_dir = tmp_path / "prompts_v2"
+    prompts_dir = tmp_path / "prompts_v3"
     prompts_dir.mkdir()
-    (prompts_dir / "digest_agent.md").write_text("Agent prompt", encoding="utf-8")
+    (prompts_dir / "composer.md").write_text("Composer prompt", encoding="utf-8")
     space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
@@ -351,13 +353,10 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
         messages: list[ChatMessage],
         *,
         tools: list[ToolSchema] | None = None,
-        temperature: float = 0.0,
-        reasoning_effort: str = 'medium',
-        max_tokens: int | None = None,
         use_web_search: bool = False,
         use_knowledge: bool = False,
     ) -> LlmResponse:
-        del tools, temperature, reasoning_effort, max_tokens, use_web_search, use_knowledge
+        del tools, use_web_search, use_knowledge
         if len(messages) == 2:
             seen_prompts.append(str(messages[1]["content"]))
             return LlmResponse(
@@ -374,7 +373,10 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
                     arguments={
                         "base_word": "word001",
                         "display_word": "word001",
-                        "html_text": "Добрый вечер, <b>word001</b>! Завтра до 0°C.",
+                        "html_text": (
+                            "Добрый вечер, <b>word001</b>! Завтра в Москве обещают мягкую зимнюю погоду "
+                            "до 0°C и лёгкий снег.\n\n[[section:weather_table]]"
+                        ),
                     },
                     raw_arguments="{}",
                 ),
@@ -386,32 +388,45 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
     mock_llm.complete = AsyncMock(side_effect=fake_complete)
     mock_screen = MagicMock(spec=ScreenManager)
     mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
-    mock_screen.push_screen = AsyncMock(return_value=MagicMock(message_id=501))
+    mock_screen.send_rich_notice = AsyncMock(return_value=MagicMock(message_id=501))
     mock_screen.send_notice = AsyncMock()
 
+    prompt_loader = PromptLoader(prompts_dir)
+    registry = ModifierRegistry(
+        [
+            SavedPlacesModifier(),
+            NotesModifier(),
+            WeatherModifier(forecast_tomorrow=False, weather_client=mock_weather),
+            WeatherModifier(forecast_tomorrow=True, weather_client=mock_weather),
+            EarthNewsModifier(),
+            ThisDayInHistoryModifier(),
+        ]
+    )
     service = DigestService(
         session_factory=db_manager.session_factory,
-        weather_client=mock_weather,
         llm_client=mock_llm,
-        prompt_loader=PromptLoader(prompts_dir),
+        prompt_loader=prompt_loader,
         screen_manager=mock_screen,
         settings=test_settings,
+        registry=registry,
+        subagent_runner=SubagentRunner(llm_client=mock_llm, prompt_loader=prompt_loader),
         nickname_space=space,
     )
 
     # 1. Dry-run evening test uses configured 20:30 slot time and writes 0 DB rows
-    test_res = await service.generate_test_digest(1001, digest_type=DigestType.EVENING)
-    assert test_res.digest_id == 0
+    test_res = await service.generate_test_digest(1001, slot_id="evening")
+    assert test_res.digest_id is None
     assert test_res.slot_time_label == "20:30"
     assert "20:30" in seen_prompts[0]
     assert "прогноз на завтра" in seen_prompts[0]
+    assert mock_screen.send_rich_notice.await_count == 1
     async with db_manager.session_factory() as session:
         assert await SunshineRepository(session).list_recent_digests(limit=5) == []
 
     # 2. Admin trace HTML includes expandable blockquote with all offered words
     trace_html = format_admin_trace_html(
         l10n=test_lexicon.get("ru"),
-        digest_type=DigestType.EVENING,
+        slot_label="Вечерний",
         is_test=True,
         base_word="word001",
         display_word="word001",
@@ -429,8 +444,9 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
     assert "<b>word001</b> [E]" in trace_html
     assert "word002 [T]" in trace_html
 
-    # 3. Scheduled evening broadcast sends digest to both users, but trace ONLY to admin (1001)
-    await service.run_scheduled_digest(DigestType.EVENING)
+    # 3. Scheduled evening broadcast sends Rich Message to both users, but trace ONLY to admin (1001)
+    await service.run_scheduled_digest("evening")
+    assert mock_screen.send_rich_notice.await_count == 3  # 1 dry-run + 2 prod recipients
     assert mock_screen.send_notice.await_count == 1
     assert mock_screen.send_notice.await_args.kwargs["chat_id"] == 1001
     assert "<blockquote expandable>" in mock_screen.send_notice.await_args.kwargs["text"]

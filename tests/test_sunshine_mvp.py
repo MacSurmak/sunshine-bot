@@ -53,25 +53,32 @@ from bot_core.application.digest_trace import (
     TraceSnapshot,
     build_progress_body,
 )
-from bot_core.application.modifier_orchestrator import (
-    DigestPhoto,
-    ModifierBundle,
-    ModifierKind,
-    ModifierOrchestrator,
-    ModifierPayload,
-)
 from bot_core.application.note_service import NoteService
+from bot_core.application.pipeline import (
+    ModifierRegistry,
+    SubagentRunner,
+)
+from bot_core.application.pipeline.core_modifiers import (
+    NotesModifier,
+    SavedPlacesModifier,
+    WeatherModifier,
+)
+from bot_core.application.pipeline.thematic_modifiers import (
+    EarthNewsModifier,
+    ImmichMemoryModifier,
+    ThisDayInHistoryModifier,
+)
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
-from bot_core.domain.sunshine import DigestReaction, DigestType
+from bot_core.domain.sunshine import DigestReaction
 from bot_core.infrastructure.clients.geo import (
     compute_daylight_delta_minutes,
     describe_kp_index,
     load_world_city_catalog,
 )
+from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
-    JsonValue,
     LlmClientError,
     LlmResponse,
     LlmToolCall,
@@ -204,13 +211,11 @@ def test_default_llm_settings_use_gemma4(test_settings: Settings) -> None:
 async def test_prompt_loader_reads_repo_prompts_and_blocks_traversal() -> None:
     """PromptLoader reads all external Russian prompts and rejects path traversal."""
     loader = PromptLoader(_PROMPTS_DIR)
-    agent = await loader.read("digest_agent")
+    agent = await loader.read("composer")
     note = await loader.read("note_parser")
     assert "get_nickname_candidates" in agent
     assert "submit_digest" in agent
-    assert "Telegram HTML" in agent
-    assert "Строго на «ты»" in agent
-    assert "мужского рода" in agent
+    assert "[[section:" in agent
     assert "save_note" in note
 
     with pytest.raises(PromptLoadError):
@@ -274,150 +279,48 @@ async def test_saved_places_crud_and_atomic_current_switch(
         assert await repo.list_places() == []
 
 
-@pytest.mark.asyncio
-async def test_digest_service_two_pass_loop_world_spot_and_editor(
-    tmp_path: Path,
+def _build_v3_service(
+    *,
     db_manager: DatabaseManager,
-    test_settings: Settings,
-    test_lexicon: LexiconRegistry,
-) -> None:
-    """Runs Pass 1 (author + world spot + self-correction) and Pass 2 (editor rewrite)."""
-    space = _build_synthetic_space(tmp_path)
-
-    async with db_manager.session_factory() as session:
-        user_repo = UserRepository(session)
-        await user_repo.create(
-            telegram_id=777,
-            username="sunshine",
-            full_name="Test User",
-            role=UserRole.USER,
-            lang="ru",
-            is_authorized=True,
-        )
-        await session.commit()
-
-    mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("Воробьёвы горы", -5))
-    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -12))
-    mock_weather.get_air_quality = AsyncMock(return_value="хороший (AQI 2/5)")
-
-
-
-    recorded_flags: list[tuple[bool, bool, str | None]] = []
-    seen_candidates: list[str] = []
-    first_user_prompt: list[str] = []
-
-    async def fake_complete(
-        messages: list[ChatMessage],
-        *,
-        tools: Sequence[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
-        reasoning_effort: str | None = None,
-        temperature: float | None = None,
-    ) -> LlmResponse:
-        _ = temperature
-        recorded_flags.append((use_web_search, use_knowledge, reasoning_effort))
-        call_num = len(recorded_flags)
-        if call_num == 1:
-            first_user_prompt.append(str(messages[1]["content"]))
-            return LlmResponse(
-                content="",
-                finish_reason="tool_calls",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="call_1",
-                        name="get_nickname_candidates",
-                        arguments={},
-                        raw_arguments="{}",
-                    ),
-
-                ),
-            )
-        if call_num == 2:
-            cand_payload = json.loads(str(messages[-1]["content"]))
-            assert "source" not in cand_payload
-            seen_candidates.extend(cand_payload["candidates"])
-            return LlmResponse(
-                content="",
-                finish_reason="tool_calls",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="call_2",
-                        name="submit_digest",
-                        arguments={
-                            "base_word": "invented_word",
-                            "display_word": "invented_word",
-                            "html_text": "<b>Доброе утро!</b>",
-                        },
-                        raw_arguments="{}",
-                    ),
-                ),
-            )
-        err_payload = json.loads(str(messages[-1]["content"]))
-        assert "error" in err_payload
-        chosen = seen_candidates[0]
-        return LlmResponse(
-            content="",
-            finish_reason="tool_calls",
-            tool_calls=(
-                LlmToolCall(
-                    call_id="call_3",
-                    name="submit_digest",
-                    arguments={
-                        "base_word": chosen,
-                        "display_word": f"{chosen}!",
-                        "html_text": (
-                            f"<b>Доброе утро, {chosen}!</b>\n\n"
-                            "На Воробьёвых горах -5°C, зато в Кирове -12°C [7]."
-                        ),
-                    },
-                    raw_arguments="{}",
-                ),
-            ),
-        )
-
-    mock_llm = MagicMock(spec=OpenWebUiClient)
-    mock_llm.complete = AsyncMock(side_effect=fake_complete)
-
-    mock_screen = MagicMock(spec=ScreenManager)
-    mock_screen.lexicon_for.side_effect = test_lexicon.get
-    mock_screen.push_screen = AsyncMock(return_value=None)
-
-    service = DigestService(
-        session_factory=db_manager.session_factory,
-        weather_client=mock_weather,
-        llm_client=mock_llm,
-        prompt_loader=PromptLoader(_PROMPTS_DIR),
-        screen_manager=mock_screen,
-        settings=test_settings,
-        nickname_space=space,
+    weather_client: OpenWeatherClient,
+    llm_client: OpenWebUiClient,
+    prompts_dir: Path,
+    screen_manager: ScreenManager,
+    settings: Settings,
+    space: NicknameSpace,
+    searxng_client: SearxngClient | None = None,
+    immich_client: ImmichClient | None = None,
+) -> DigestService:
+    prompt_loader = PromptLoader(prompts_dir)
+    registry = ModifierRegistry(
+        [
+            SavedPlacesModifier(),
+            NotesModifier(),
+            WeatherModifier(forecast_tomorrow=False, weather_client=weather_client),
+            WeatherModifier(forecast_tomorrow=True, weather_client=weather_client),
+            EarthNewsModifier(),
+            ThisDayInHistoryModifier(),
+        ]
     )
-    result = await service.generate_test_digest(777, digest_type=DigestType.MORNING)
-
-    assert result.base_word == seen_candidates[0]
-    assert result.display_word == f"{seen_candidates[0]}!"
-    assert "Воробьёвых горах" in result.html_text
-    assert "[7]" not in result.html_text
-    # Empty notes section MUST be omitted from the prompt
-    assert "Активные заметки" not in first_user_prompt[0]
-    assert "Текущее местонахождение" in first_user_prompt[0]
-    assert len(recorded_flags) == 3
-    assert recorded_flags[0] == (test_settings.llm.enable_web_search, False, None)
-    assert recorded_flags[1] == (False, False, None)
-    assert recorded_flags[2] == (False, False, None)
-    mock_screen.push_screen.assert_awaited_once()
-
-    # Dry-run test MUST NOT persist anything to DB
-    assert result.digest_id == 0
-    async with db_manager.session_factory() as session:
-        repo = SunshineRepository(session)
-        assert await repo.list_recent_digests(limit=5) == []
-        cooldown = await repo.get_recent_shortlist_words(
-            ref_date=datetime.now(tz=test_settings.tz).date(),
-            cooldown_days=3,
+    if immich_client is not None:
+        registry.register(
+            ImmichMemoryModifier(
+                immich_client=immich_client,
+                album_id="alb-1",
+                geocode_delay_sec=0.0,
+            )
         )
-        assert len(cooldown) == 0
+    return DigestService(
+        session_factory=db_manager.session_factory,
+        llm_client=llm_client,
+        prompt_loader=prompt_loader,
+        screen_manager=screen_manager,
+        settings=settings,
+        registry=registry,
+        subagent_runner=SubagentRunner(llm_client=llm_client, prompt_loader=prompt_loader),
+        nickname_space=space,
+        searxng_client=searxng_client,
+    )
 
 
 @pytest.mark.asyncio
@@ -426,182 +329,40 @@ async def test_digest_service_fails_fast_on_llm_error(
     db_manager: DatabaseManager,
     test_settings: Settings,
     test_lexicon: LexiconRegistry,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Retries LLM gateway errors and fails fast with DigestGenerationError without sending fake fallback."""
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    """Raises DigestGenerationError without sending anything when OpenWebUI fails."""
+    prompts_dir = tmp_path / "prompts_fail"
+    prompts_dir.mkdir()
+    (prompts_dir / "composer.md").write_text("Composer", encoding="utf-8")
     space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
-        user_repo = UserRepository(session)
-        await user_repo.create(
-            telegram_id=888,
-            username="failfast_user",
-            full_name="Failfast User",
-            role=UserRole.USER,
-            lang="en",
-            is_authorized=True,
-        )
-        await SunshineRepository(session).add_place(
-            name="Воробьёвы горы",
-            lat=55.7029,
-            lon=37.5308,
-        )
+        await SunshineRepository(session).add_place(name="МГУ", lat=55.70, lon=37.53, is_current=True)
         await session.commit()
 
     mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("Воробьёвы горы", -3))
-    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -9))
-    mock_weather.get_air_quality = AsyncMock(return_value=None)
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("МГУ", -4))
+    mock_weather.get_air_quality = AsyncMock(return_value="1/5")
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
-    mock_llm.complete = AsyncMock(side_effect=LlmClientError("gateway down"))
+    mock_llm.complete = AsyncMock(side_effect=LlmClientError("upstream timeout"))
 
     mock_screen = MagicMock(spec=ScreenManager)
-    mock_screen.lexicon_for.side_effect = test_lexicon.get
-    mock_screen.push_screen = AsyncMock(return_value=None)
+    mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
+    mock_screen.send_rich_notice = AsyncMock(return_value=None)
 
-    service = DigestService(
-        session_factory=db_manager.session_factory,
+    service = _build_v3_service(
+        db_manager=db_manager,
         weather_client=mock_weather,
         llm_client=mock_llm,
-        prompt_loader=PromptLoader(_PROMPTS_DIR),
+        prompts_dir=prompts_dir,
         screen_manager=mock_screen,
         settings=test_settings,
-        nickname_space=space,
+        space=space,
     )
     with pytest.raises(DigestGenerationError):
-        await service.generate_test_digest(888)
-
-    assert mock_llm.complete.await_count >= 3
-    mock_screen.push_screen.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_digest_service_retries_transient_llm_missing_tool_and_empty_writer(
-    tmp_path: Path,
-    db_manager: DatabaseManager,
-    test_settings: Settings,
-    test_lexicon: LexiconRegistry,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Recovers without fallback from transient LLM error, missed tool call, and empty writer."""
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    space = _build_synthetic_space(tmp_path)
-
-    async with db_manager.session_factory() as session:
-        user_repo = UserRepository(session)
-        await user_repo.create(
-            telegram_id=889,
-            username="retry_user",
-            full_name="Retry User",
-            role=UserRole.USER,
-            lang="ru",
-            is_authorized=True,
-        )
-        await session.commit()
-
-    mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("Воробьёвы горы", -2))
-    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -10))
-    mock_weather.get_air_quality = AsyncMock(return_value=None)
-
-    seen_candidates: list[str] = []
-    call_log: list[int] = []
-
-    async def flaky_complete(
-        messages: list[ChatMessage],
-        *,
-        tools: Sequence[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
-        reasoning_effort: str | None = None,
-        temperature: float | None = None,
-    ) -> LlmResponse:
-        _ = (use_web_search, use_knowledge, reasoning_effort, temperature)
-        call_log.append(1)
-        call_counter = len(call_log)
-        if call_counter == 1:
-            msg = "transient gateway timeout"
-            raise LlmClientError(msg)
-        if call_counter == 2:
-            return LlmResponse(
-                content="Forgot to call a tool",
-                finish_reason="stop",
-                tool_calls=(),
-            )
-        if call_counter == 3:
-            return LlmResponse(
-                content="",
-                finish_reason="tool_calls",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="c_retry_1",
-                        name="get_nickname_candidates",
-                        arguments={},
-                        raw_arguments="{}",
-                    ),
-                ),
-            )
-        if call_counter == 4:
-            cand_payload = json.loads(str(messages[-1]["content"]))
-            seen_candidates.extend(cand_payload["candidates"])
-            chosen = seen_candidates[0]
-            return LlmResponse(
-                content="",
-                finish_reason="tool_calls",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="c_retry_2",
-                        name="submit_digest",
-                        arguments={
-                            "base_word": chosen,
-                            "display_word": chosen,
-                            "html_text": "",
-                        },
-                        raw_arguments="{}",
-                    ),
-                ),
-            )
-        assert tools is not None
-        chosen = seen_candidates[0]
-        return LlmResponse(
-            content="",
-            finish_reason="tool_calls",
-            tool_calls=(
-                LlmToolCall(
-                    call_id="c_retry_3",
-                    name="submit_digest",
-                    arguments={
-                        "base_word": chosen,
-                        "display_word": chosen,
-                        "html_text": f"<b>Доброе утро, {chosen}!</b>\n\nНа Воробьёвых горах -2°C.",
-                    },
-                    raw_arguments="{}",
-                ),
-            ),
-        )
-
-    mock_llm = MagicMock(spec=OpenWebUiClient)
-    mock_llm.complete = AsyncMock(side_effect=flaky_complete)
-
-    mock_screen = MagicMock(spec=ScreenManager)
-    mock_screen.lexicon_for.side_effect = test_lexicon.get
-    mock_screen.push_screen = AsyncMock(return_value=None)
-
-    service = DigestService(
-        session_factory=db_manager.session_factory,
-        weather_client=mock_weather,
-        llm_client=mock_llm,
-        prompt_loader=PromptLoader(_PROMPTS_DIR),
-        screen_manager=mock_screen,
-        settings=test_settings,
-        nickname_space=space,
-    )
-    result = await service.generate_test_digest(889)
-
-    assert result.base_word == seen_candidates[0]
-    assert "Воробьёвых горах" in result.html_text
+        await service.generate_test_digest(777, slot_id="morning")
+    mock_screen.send_rich_notice.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -698,7 +459,7 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
         repo = SunshineRepository(session)
         d1 = await repo.create_digest(
             user_id=user.id,
-            digest_type=DigestType.MORNING,
+            slot_id="morning",
             base_word="word001",
             display_word="word001",
             word_source="taste",
@@ -708,7 +469,7 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
         await repo.set_reaction(d1.id, DigestReaction.HEART, 1.0)
         d2 = await repo.create_digest(
             user_id=user.id,
-            digest_type=DigestType.MORNING,
+            slot_id="morning",
             base_word="word002",
             display_word="word002",
             word_source="explore",
@@ -722,7 +483,7 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
 
     state = build_sampler_state(
         digests=digests,
-        recent_shortlist_words={"word003"},
+        cooldown_words={"word003"},
         space=space,
         now_utc=datetime.now(tz=UTC),
     )
@@ -732,130 +493,97 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
 
 
 @pytest.mark.asyncio
-async def test_digest_service_uses_native_searxng_tool_without_legacy_web_search(
+async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
     tmp_path: Path,
     db_manager: DatabaseManager,
     test_settings: Settings,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """When SearxngClient is configured, Planner uses native `search_web` and disables legacy web_search."""
+    """Composer invokes native search_web via SearxngClient and delivers InputRichMessage."""
+    prompts_dir = tmp_path / "prompts_sx"
+    prompts_dir.mkdir()
+    (prompts_dir / "composer.md").write_text("Composer", encoding="utf-8")
     space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
-        user_repo = UserRepository(session)
-        await user_repo.create(
-            telegram_id=890,
-            username="native_search_user",
-            full_name="Native Search User",
-            role=UserRole.USER,
-            lang="ru",
-            is_authorized=True,
-        )
+        await SunshineRepository(session).add_place(name="МГУ", lat=55.70, lon=37.53, is_current=True)
         await session.commit()
 
     mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("Воробьёвы горы", -1))
-    mock_weather.get_by_city = AsyncMock(return_value=_sample_weather("Киров", -8))
-    mock_weather.get_air_quality = AsyncMock(return_value=None)
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("МГУ", -2))
+    mock_weather.get_air_quality = AsyncMock(return_value="1/5")
 
     mock_searxng = MagicMock(spec=SearxngClient)
     mock_searxng.search = AsyncMock(
-        return_value=(
-            SearchSnippet(
-                title="Sentinel-2C launch",
-                url="https://example.org/sentinel",
-                snippet="Fresh optical imagery for global land mapping.",
-            ),
-        )
+        return_value=(SearchSnippet(title="ГЗ МГУ", url="https://example.com", snippet="Факт о МГУ"),)
     )
 
-    seen_candidates: list[str] = []
-    call_log: list[int] = []
+    step = {"n": 0}
+    chosen_word = {"w": ""}
 
-    async def native_complete(
-        messages: list[ChatMessage],
+    async def fake_complete(
+        messages: Sequence[ChatMessage],
         *,
         tools: Sequence[ToolSchema] | None = None,
         use_web_search: bool = False,
         use_knowledge: bool = False,
-        reasoning_effort: str | None = None,
-        temperature: float | None = None,
     ) -> LlmResponse:
-        _ = (use_knowledge, reasoning_effort, temperature)
+        _ = (tools, use_knowledge)
         assert use_web_search is False
-        call_log.append(1)
-        step = len(call_log)
-        if step == 1:
-            assert tools is not None
-            tool_names = [
-                fn["name"]
-                for t in tools
-                if isinstance((fn := t.get("function")), dict)
-            ]
-            assert "search_web" in tool_names
+        step["n"] += 1
+        if step["n"] == 1:
             return LlmResponse(
                 content="",
+                tool_calls=(LlmToolCall("c1", "get_nickname_candidates", {}, "{}"),),
                 finish_reason="tool_calls",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="ns_1",
-                        name="get_nickname_candidates",
-                        arguments={},
-                        raw_arguments="{}",
-                    ),
-                    LlmToolCall(
-                        call_id="ns_2",
-                        name="search_web",
-                        arguments={"query": "earth observation satellite news"},
-                        raw_arguments='{"query": "earth observation satellite news"}',
-                    ),
-                ),
             )
-        if step == 2:
-            cand_payload = json.loads(str(messages[-2]["content"]))
-            search_payload = json.loads(str(messages[-1]["content"]))
-            assert search_payload["results"][0]["title"] == "Sentinel-2C launch"
-            seen_candidates.extend(cand_payload["candidates"])
-            chosen = seen_candidates[0]
+        if step["n"] == 2:
+            chosen_word["w"] = json.loads(str(messages[-1]["content"]))["candidates"][0]
             return LlmResponse(
                 content="",
+                tool_calls=(LlmToolCall("c2", "search_web", {"query": "ГЗ МГУ"}, '{"query":"ГЗ МГУ"}'),),
                 finish_reason="tool_calls",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="ns_3",
-                        name="submit_digest",
-                        arguments={
-                            "base_word": chosen,
-                            "display_word": chosen,
-                            "html_text": f"<b>Доброе утро, {chosen}!</b>\n\nНа Воробьёвых горах -1°C.",
-                        },
-                        raw_arguments="{}",
-                    ),
-                ),
             )
-        msg = "Unexpected extra LLM call after submit_digest"
-        raise AssertionError(msg)
+        return LlmResponse(
+            content="",
+            tool_calls=(
+                LlmToolCall(
+                    "c3",
+                    "submit_digest",
+                    {
+                        "base_word": chosen_word["w"],
+                        "display_word": chosen_word["w"],
+                        "html_text": (
+                            f"Доброе утро, <b>{chosen_word['w']}</b>! В Москве сегодня -2°C, "
+                            "воздух чистый и спокойный.\n\n[[section:weather_table]]"
+                        ),
+                    },
+                    "{}",
+                ),
+            ),
+            finish_reason="tool_calls",
+        )
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
-    mock_llm.complete = AsyncMock(side_effect=native_complete)
-
+    mock_llm.complete = AsyncMock(side_effect=fake_complete)
     mock_screen = MagicMock(spec=ScreenManager)
-    mock_screen.lexicon_for.side_effect = test_lexicon.get
-    mock_screen.push_screen = AsyncMock(return_value=None)
+    mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
+    mock_screen.send_rich_notice = AsyncMock(return_value=MagicMock(message_id=701))
 
-    service = DigestService(
-        session_factory=db_manager.session_factory,
+    service = _build_v3_service(
+        db_manager=db_manager,
         weather_client=mock_weather,
         llm_client=mock_llm,
-        prompt_loader=PromptLoader(_PROMPTS_DIR),
+        prompts_dir=prompts_dir,
         screen_manager=mock_screen,
         settings=test_settings,
-        nickname_space=space,
+        space=space,
         searxng_client=mock_searxng,
     )
-    result = await service.generate_test_digest(890)
-    assert "Воробьёвых горах" in result.html_text
-    mock_searxng.search.assert_awaited_once_with("earth observation satellite news")
+    res = await service.generate_test_digest(777, slot_id="morning")
+    assert res.digest_id is None
+    mock_searxng.search.assert_awaited_once()
+    mock_screen.send_rich_notice.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1070,141 +798,6 @@ def test_keyboard_button_placement_for_weather_notes_and_roles(
 
 
 @pytest.mark.asyncio
-async def test_digest_omits_duplicate_world_city_tool_reports_progress_and_season(
-    tmp_path: Path,
-    db_manager: DatabaseManager,
-    test_settings: Settings,
-    test_lexicon: LexiconRegistry,
-) -> None:
-    """Verifies orchestrator omits legacy world-city tool, injects season, and emits progress."""
-    prompts_dir = tmp_path / "prompts_c20"
-    prompts_dir.mkdir()
-    (prompts_dir / "digest_agent.md").write_text("Agent prompt", encoding="utf-8")
-    space = _build_synthetic_space(tmp_path)
-
-    async with db_manager.session_factory() as session:
-        user_repo = UserRepository(session)
-        await user_repo.create(
-            telegram_id=5050,
-            username="partner",
-            full_name="Partner",
-            role=UserRole.USER,
-            lang="ru",
-            is_authorized=True,
-        )
-        await session.commit()
-
-    captured_tool_names: list[list[str]] = []
-    captured_user_prompts: list[str] = []
-
-    async def fake_complete(
-        messages: Sequence[ChatMessage],
-        *,
-        tools: Sequence[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
-        reasoning_effort: str | None = None,
-        temperature: float | None = None,
-    ) -> LlmResponse:
-        _ = (use_web_search, use_knowledge, reasoning_effort, temperature)
-        if tools is not None:
-            names: list[str] = []
-            for tool_def in tools:
-                fn = tool_def.get("function")
-                if isinstance(fn, dict):
-                    names.append(str(fn.get("name", "")))
-            captured_tool_names.append(names)
-            if messages[-1].get("role") == "user":
-                captured_user_prompts.append(str(messages[1]["content"]))
-                return LlmResponse(
-                    content="",
-                    tool_calls=(
-                        LlmToolCall(
-                            call_id="c1",
-                            name="get_nickname_candidates",
-                            arguments={},
-                            raw_arguments="{}",
-                        ),
-                    ),
-                    finish_reason="tool_calls",
-                )
-            # Pick a valid offered word from the tool result message
-            last_tool_msg = json.loads(str(messages[-1]["content"]))
-            chosen = str(last_tool_msg["candidates"][0])
-            args: dict[str, JsonValue] = {
-                "base_word": chosen,
-                "display_word": chosen.capitalize(),
-                "html_text": f"Доброе утро, <b>{chosen.capitalize()}</b>! Сегодня мягкая зима.",
-            }
-            return LlmResponse(
-                content="",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="c2",
-                        name="submit_digest",
-                        arguments=args,
-                        raw_arguments=json.dumps(args, ensure_ascii=False),
-                    ),
-                ),
-                finish_reason="tool_calls",
-            )
-        msg = "Unexpected call without tools"
-        raise AssertionError(msg)
-
-    mock_llm = MagicMock(spec=OpenWebUiClient)
-    mock_llm.complete = AsyncMock(side_effect=fake_complete)
-    mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock()
-    mock_weather.get_by_city = AsyncMock()
-    mock_weather.get_air_quality = AsyncMock(return_value=None)
-    mock_screen = MagicMock(spec=ScreenManager)
-    mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
-    mock_screen.push_screen = AsyncMock(return_value=MagicMock(message_id=101))
-
-    mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
-    mock_orchestrator.prefetch_bundle = AsyncMock(
-        return_value=ModifierBundle(
-            selected_kinds=(ModifierKind.WORLD_CITY,),
-            payloads=(
-                ModifierPayload(
-                    kind=ModifierKind.WORLD_CITY,
-                    heading="Точка мира",
-                    fact_line="Ушуая (AR): +8°C",
-                    summary_label="город мира: Ушуая (AR)",
-                ),
-            ),
-        )
-    )
-
-    service = DigestService(
-        session_factory=db_manager.session_factory,
-        weather_client=mock_weather,
-        llm_client=mock_llm,
-        prompt_loader=PromptLoader(prompts_dir),
-        screen_manager=mock_screen,
-        settings=test_settings,
-        nickname_space=space,
-        modifier_orchestrator=mock_orchestrator,
-    )
-
-    stages: list[str] = []
-
-    async def on_progress(msg: str) -> None:
-        stages.append(msg)
-
-    result = await service.generate_test_digest(5050, on_progress=on_progress)
-    assert result.display_word in result.html_text
-    assert all("get_random_world_city_weather" not in names for names in captured_tool_names)
-    assert any("сезон:" in prompt for prompt in captured_user_prompts)
-    assert any("Ушуая" in stage for stage in stages)
-    assert any("Дайджест готов" in stage for stage in stages)
-
-    # Scheduled morning cron broadcasts to all active authorized users (including user 5050)
-    await service.run_scheduled_digest(DigestType.MORNING)
-    assert mock_screen.push_screen.await_count == 2
-
-
-@pytest.mark.asyncio
 async def test_free_location_pin_renders_weather_card(
     db_manager: DatabaseManager,
     test_lexicon: LexiconRegistry,
@@ -1285,21 +878,24 @@ async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in
     async def fake_generate(
         telegram_id: int,
         *,
-        digest_type: DigestType = DigestType.MORNING,
+        modifier_ids: Sequence[str] | None = None,
+        slot_id: str | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> DigestDeliveryResult:
+        _ = modifier_ids
         assert telegram_id == 777
-        assert digest_type is DigestType.MORNING
+        assert slot_id == "morning"
         if on_progress is not None:
             await on_progress("Собрал погоду")
             await on_progress("Модификаторы: фото Immich")
         return DigestDeliveryResult(
-            digest_id=0,
-            digest_type=digest_type,
+            digest_id=None,
+            slot_id="morning",
+            slot_label="Утренний",
             base_word="компас",
             display_word="Компас мой",
             word_source="explore",
-            html_text="Доброе утро!",
+            elapsed_sec=3.0,
             trace=TraceSnapshot(
                 elapsed_sec=3,
                 steps=(
@@ -1314,6 +910,7 @@ async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in
                 ),
             ),
             slot_time_label="09:00",
+            modifier_ids=("saved_places", "weather_today"),
         )
 
     digest_service = MagicMock(spec=DigestService)
@@ -1321,7 +918,7 @@ async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in
 
     await _run_admin_test_digest(
         user=admin_user,
-        digest_type=DigestType.MORNING,
+        slot_id="morning",
         digest_service=digest_service,
         responder=responder,
     )
@@ -1336,29 +933,59 @@ async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in
 
 
 @pytest.mark.asyncio
-async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id(
+async def test_scheduled_morning_digest_broadcasts_identical_rich_message_with_immich_and_persists_tag(
     tmp_path: Path,
     db_manager: DatabaseManager,
     test_settings: Settings,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """Sends standalone photo notice before push_screen and persists immich_asset_id in weather_json."""
-    prompts_dir = tmp_path / "prompts_c21"
+    """Delivers one shared InputRichMessage (with embedded Immich photo) to all recipients and persists history_tags."""
+    prompts_dir = tmp_path / "prompts_bcast"
     prompts_dir.mkdir()
-    (prompts_dir / "digest_agent.md").write_text("Agent prompt", encoding="utf-8")
+    (prompts_dir / "composer.md").write_text("Composer", encoding="utf-8")
     space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
         await user_repo.create(
-            telegram_id=6060,
-            username="partner",
-            full_name="Partner",
+            telegram_id=101,
+            username="admin_u",
+            full_name="Admin",
+            role=UserRole.ADMIN,
+            lang="ru",
+            is_authorized=True,
+        )
+        await user_repo.create(
+            telegram_id=202,
+            username="arina",
+            full_name="Арина",
             role=UserRole.USER,
             lang="ru",
             is_authorized=True,
         )
+        await SunshineRepository(session).add_place(name="МГУ", lat=55.70, lon=37.53, is_current=True)
         await session.commit()
+
+    mock_weather = MagicMock(spec=OpenWeatherClient)
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("МГУ", -1))
+    mock_weather.get_air_quality = AsyncMock(return_value="1/5")
+
+    mock_immich = MagicMock(spec=ImmichClient)
+    mock_immich.list_album_images = AsyncMock(
+        return_value=(
+            ImmichAsset(
+                asset_id="asset-rich-1",
+                shot_date=date(2025, 8, 12),
+                shot_at=datetime(2025, 8, 12, 18, 0),
+                lat=55.70,
+                lon=37.53,
+                exif_city="Москва",
+                exif_country="Россия",
+                description="",
+            ),
+        )
+    )
+    mock_immich.download_photo = AsyncMock(return_value=b"\xff\xd8\xffJPEGDATA")
 
     async def fake_complete(
         messages: Sequence[ChatMessage],
@@ -1366,109 +993,64 @@ async def test_digest_service_delivers_immich_photo_notice_and_persists_asset_id
         tools: Sequence[ToolSchema] | None = None,
         use_web_search: bool = False,
         use_knowledge: bool = False,
-        reasoning_effort: str | None = None,
-        temperature: float | None = None,
     ) -> LlmResponse:
-        _ = (use_web_search, use_knowledge, reasoning_effort, temperature)
-        if tools is not None:
-            if messages[-1].get("role") == "user":
-                return LlmResponse(
-                    content="",
-                    tool_calls=(
-                        LlmToolCall(
-                            call_id="c1",
-                            name="get_nickname_candidates",
-                            arguments={},
-                            raw_arguments="{}",
-                        ),
-                    ),
-                    finish_reason="tool_calls",
-                )
-            last_tool_msg = json.loads(str(messages[-1]["content"]))
-            chosen = str(last_tool_msg["candidates"][0])
-            args: dict[str, JsonValue] = {
-                "base_word": chosen,
-                "display_word": chosen.capitalize(),
-                "html_text": f"<b>{chosen.capitalize()}</b>, доброе утро! Вспомнил наш летний снимок.",
-            }
+        _ = (tools, use_web_search, use_knowledge)
+        if len(messages) == 2:
             return LlmResponse(
                 content="",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="c2",
-                        name="submit_digest",
-                        arguments=args,
-                        raw_arguments=json.dumps(args, ensure_ascii=False),
-                    ),
-                ),
+                tool_calls=(LlmToolCall("b1", "get_nickname_candidates", {}, "{}"),),
                 finish_reason="tool_calls",
             )
-        msg = "Unexpected call without tools"
-        raise AssertionError(msg)
+        cand = json.loads(str(messages[-1]["content"]))["candidates"][0]
+        return LlmResponse(
+            content="",
+            tool_calls=(
+                LlmToolCall(
+                    "b2",
+                    "submit_digest",
+                    {
+                        "base_word": cand,
+                        "display_word": cand,
+                        "html_text": (
+                            f"Доброе утро, <b>{cand}</b>! В Москве -1°C, а на фото тёплый август.\n\n"
+                            "[[section:weather_table]]\n\n[[section:immich_memory]]"
+                        ),
+                    },
+                    "{}",
+                ),
+            ),
+            finish_reason="tool_calls",
+        )
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
     mock_llm.complete = AsyncMock(side_effect=fake_complete)
-    mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock()
-    mock_weather.get_by_city = AsyncMock()
-    mock_weather.get_air_quality = AsyncMock(return_value=None)
     mock_screen = MagicMock(spec=ScreenManager)
     mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
-    mock_screen.send_photo_notice = AsyncMock()
-    mock_screen.push_screen = AsyncMock(return_value=MagicMock(message_id=101))
+    mock_screen.send_rich_notice = AsyncMock(return_value=MagicMock(message_id=555))
+    mock_screen.send_notice = AsyncMock()
 
-    mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
-    mock_orchestrator.prefetch_bundle = AsyncMock(
-        return_value=ModifierBundle(
-            selected_kinds=(ModifierKind.IMMICH_MEMORY,),
-            payloads=(
-                ModifierPayload(
-                    kind=ModifierKind.IMMICH_MEMORY,
-                    heading="Фотовоспоминание",
-                    fact_line="Дата съёмки: 14 июля 2024",
-                    summary_label="фото Immich (Парк Горького)",
-                ),
-            ),
-            photo=DigestPhoto(
-                asset_id="asset-xyz-123",
-                image_bytes=b"\xff\xd8\xffPHOTO",
-                filename="memory_asset-xy.jpg",
-                caption="📸 14.07.2024 · Парк Горького",
-            ),
-        )
-    )
-
-    service = DigestService(
-        session_factory=db_manager.session_factory,
+    service = _build_v3_service(
+        db_manager=db_manager,
         weather_client=mock_weather,
         llm_client=mock_llm,
-        prompt_loader=PromptLoader(prompts_dir),
+        prompts_dir=prompts_dir,
         screen_manager=mock_screen,
         settings=test_settings,
-        nickname_space=space,
-        modifier_orchestrator=mock_orchestrator,
+        space=space,
+        immich_client=mock_immich,
     )
+    await service.run_scheduled_digest("morning")
 
-    await service.run_scheduled_digest(DigestType.MORNING)
-    expected_image_part = {
-        "type": "image_url",
-        "image_url": {"url": "data:image/jpeg;base64,/9j/UEhPVE8="},
-    }
-    agent_messages = mock_llm.complete.await_args_list[0].args[0]
-    assert isinstance(agent_messages[1]["content"], list)
-    assert expected_image_part in agent_messages[1]["content"]
-    mock_screen.send_photo_notice.assert_awaited_once()
-    photo_kwargs = mock_screen.send_photo_notice.await_args.kwargs
-    assert photo_kwargs["chat_id"] == 6060
-    assert photo_kwargs["caption"] == "📸 14.07.2024 · Парк Горького"
-    mock_screen.push_screen.assert_awaited_once()
+    assert mock_screen.send_rich_notice.await_count == 2
+    sent_rich = [call.kwargs["rich_message"] for call in mock_screen.send_rich_notice.await_args_list]
+    assert sent_rich[0] == sent_rich[1]
+    assert mock_screen.send_notice.await_count == 1
+    assert mock_screen.send_notice.await_args.kwargs["chat_id"] == 101
 
     async with db_manager.session_factory() as session:
-        recent = await SunshineRepository(session).list_recent_digests(limit=5)
-        assert len(recent) == 1
-        assert "летний снимок" in recent[0].html_text
-        parsed_weather = json.loads(recent[0].weather_json)
-        assert parsed_weather["immich_asset_id"] == "asset-xyz-123"
+        digests = await SunshineRepository(session).list_recent_digests(limit=5)
+        assert len(digests) == 1
+        assert "[[section:" not in digests[0].html_text
 
 
 def test_build_progress_body_respects_telegram_char_limit() -> None:
@@ -1478,197 +1060,6 @@ def test_build_progress_body_respects_telegram_char_limit() -> None:
     assert len(body) <= 600
     assert body.startswith("Headline")
     assert "• 29с ·" in body
-
-
-@pytest.mark.asyncio
-async def test_scheduled_morning_digest_broadcasts_identical_content_to_admin_and_user(
-    tmp_path: Path,
-    db_manager: DatabaseManager,
-    test_settings: Settings,
-    test_lexicon: LexiconRegistry,
-) -> None:
-    """Verifies morning cron generates ONE digest (text + photo) and delivers it to both admin and user."""
-    space = _build_synthetic_space(tmp_path)
-    prompts_dir = tmp_path / "prompts_shared"
-    prompts_dir.mkdir()
-    (prompts_dir / "digest_agent.md").write_text("Агент.", encoding="utf-8")
-
-    async with db_manager.session_factory() as session:
-        user_repo = UserRepository(session)
-        admin_user = await user_repo.create(
-            telegram_id=7001,
-            username="admin_shared",
-            full_name="Admin Shared",
-            role=UserRole.ADMIN,
-            lang="ru",
-            is_authorized=True,
-        )
-        regular_user = await user_repo.create(
-            telegram_id=7002,
-            username="gf_shared",
-            full_name="GF Shared",
-            role=UserRole.USER,
-            lang="ru",
-            is_authorized=True,
-        )
-        await SunshineRepository(session).add_place(
-            name="Москва",
-            lat=55.7558,
-            lon=37.6173,
-            is_current=True,
-        )
-        _ = (admin_user, regular_user)
-        await session.commit()
-
-    mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(
-        return_value=WeatherSnapshot(
-            label="Москва",
-            city_name="Москва",
-            temp_c=4,
-            feels_like_c=2,
-            description="ясно",
-            wind_speed_ms=2,
-            wind_advice_key="calm",
-            humidity_pct=60,
-            pressure_hpa=1018,
-            sunrise_utc=None,
-            sunset_utc=None,
-            daylight_hm="8 ч 00 мин",
-            lat=55.7558,
-            lon=37.6173,
-        )
-    )
-    mock_weather.get_air_quality = AsyncMock(return_value="1/5 (хороший)")
-
-    async def fake_complete(
-        messages: Sequence[ChatMessage],
-        *,
-        tools: Sequence[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
-        reasoning_effort: str | None = None,
-        temperature: float | None = None,
-    ) -> LlmResponse:
-        _ = (use_web_search, use_knowledge, reasoning_effort, temperature)
-        if tools is not None:
-            if messages[-1].get("role") == "user":
-                return LlmResponse(
-                    content="",
-                    tool_calls=(
-                        LlmToolCall(
-                            call_id="c1",
-                            name="get_nickname_candidates",
-                            arguments={},
-                            raw_arguments="{}",
-                        ),
-                    ),
-                    finish_reason="tool_calls",
-                )
-            last_tool_msg = json.loads(str(messages[-1]["content"]))
-            chosen = str(last_tool_msg["candidates"][0])
-            args: dict[str, JsonValue] = {
-                "base_word": chosen,
-                "display_word": chosen.capitalize(),
-                "html_text": f"<b>{chosen.capitalize()}</b>, доброе утро! В Москве +4°C и ясно.",
-            }
-            return LlmResponse(
-                content="",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="c2",
-                        name="submit_digest",
-                        arguments=args,
-                        raw_arguments=json.dumps(args, ensure_ascii=False),
-                    ),
-                ),
-                finish_reason="tool_calls",
-            )
-        msg = "Unexpected call without tools"
-        raise AssertionError(msg)
-
-    mock_llm = MagicMock(spec=OpenWebUiClient)
-    mock_llm.complete = AsyncMock(side_effect=fake_complete)
-
-    mock_screen = MagicMock(spec=ScreenManager)
-    mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
-    mock_screen.send_photo_notice = AsyncMock()
-    mock_screen.push_screen = AsyncMock(return_value=MagicMock(message_id=101))
-
-    mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
-    mock_orchestrator.prefetch_bundle = AsyncMock(
-        return_value=ModifierBundle(
-            selected_kinds=(ModifierKind.IMMICH_MEMORY,),
-            payloads=(
-                ModifierPayload(
-                    kind=ModifierKind.IMMICH_MEMORY,
-                    heading="Фотовоспоминание",
-                    fact_line="Дата съёмки: 14 июля 2024",
-                    summary_label="фото Immich (Парк)",
-                ),
-            ),
-            photo=DigestPhoto(
-                asset_id="shared-asset-1",
-                image_bytes=b"\xff\xd8\xffSHARED",
-                filename="memory_shared.jpg",
-                caption="📸 14.07.2024",
-            ),
-        )
-    )
-
-    service = DigestService(
-        session_factory=db_manager.session_factory,
-        weather_client=mock_weather,
-        llm_client=mock_llm,
-        prompt_loader=PromptLoader(prompts_dir),
-        screen_manager=mock_screen,
-        settings=test_settings,
-        nickname_space=space,
-        modifier_orchestrator=mock_orchestrator,
-    )
-
-    await service.run_scheduled_digest(DigestType.MORNING)
-
-    # LLM and modifier pre-fetch must run strictly ONCE for both recipients.
-    assert mock_llm.complete.await_count == 2
-    assert mock_orchestrator.prefetch_bundle.await_count == 1
-    assert mock_screen.send_photo_notice.await_count == 2
-    assert mock_screen.push_screen.await_count == 2
-
-    sent_by_chat = {
-        call.kwargs["chat_id"]: call.kwargs
-        for call in mock_screen.push_screen.await_args_list
-    }
-    assert set(sent_by_chat.keys()) == {7001, 7002}
-    assert sent_by_chat[7001]["text"] == sent_by_chat[7002]["text"]
-    assert "В Москве +4°C" in sent_by_chat[7001]["text"]
-
-    # Admin keyboard has test_digest button; regular user keyboard does not.
-    admin_cbs = [
-        btn.callback_data or ""
-        for row in sent_by_chat[7001]["reply_markup"].inline_keyboard
-        for btn in row
-    ]
-    user_cbs = [
-        btn.callback_data or ""
-        for row in sent_by_chat[7002]["reply_markup"].inline_keyboard
-        for btn in row
-    ]
-    assert any("test_digest" in cb for cb in admin_cbs)
-    assert not any("test_digest" in cb for cb in user_cbs)
-
-    async with db_manager.session_factory() as session:
-        repo = SunshineRepository(session)
-        shared_rows = await repo.list_recent_digests(limit=5)
-        assert len(shared_rows) == 1
-        shared_id = shared_rows[0].id
-        assert any(f":{shared_id}:heart" in cb for cb in admin_cbs)
-        assert any(f":{shared_id}:heart" in cb for cb in user_cbs)
-        await repo.set_reaction(shared_id, DigestReaction.HEART, 1.0)
-        await session.commit()
-        favs, total_favs = await repo.list_favorites_page(offset=0, limit=5)
-        assert total_favs == 1
-        assert favs[0].id == shared_id
 
 
 @pytest.mark.asyncio
@@ -1698,7 +1089,7 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
         repo = SunshineRepository(session)
         digest = await repo.create_digest(
             user_id=admin_user.id,
-            digest_type=DigestType.MORNING,
+            slot_id="morning",
             base_word="облако",
             display_word="Облако",
             word_source="explore",
@@ -1800,10 +1191,10 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
     test_settings: Settings,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """When the is_current=True place fails weather fetch, current_snapshot stays None (never promoted to another city)."""
+    """When the is_current=True place fails weather fetch, current_city stays None (never substituted)."""
     prompts_dir = tmp_path / "prompts_nocurrent"
     prompts_dir.mkdir()
-    (prompts_dir / "digest_agent.md").write_text("Агент.", encoding="utf-8")
+    (prompts_dir / "composer.md").write_text("Composer", encoding="utf-8")
     space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
@@ -1844,22 +1235,13 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
         tools: Sequence[ToolSchema] | None = None,
         use_web_search: bool = False,
         use_knowledge: bool = False,
-        reasoning_effort: str | None = None,
-        temperature: float | None = None,
     ) -> LlmResponse:
-        _ = (tools, use_web_search, use_knowledge, reasoning_effort, temperature)
+        _ = (tools, use_web_search, use_knowledge)
         if messages[-1].get("role") == "user":
             seen_user_prompts.append(str(messages[1]["content"]))
             return LlmResponse(
                 content="",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="nc1",
-                        name="get_nickname_candidates",
-                        arguments={},
-                        raw_arguments="{}",
-                    ),
-                ),
+                tool_calls=(LlmToolCall("nc1", "get_nickname_candidates", {}, "{}"),),
                 finish_reason="tool_calls",
             )
         cand = json.loads(str(messages[-1]["content"]))["candidates"][0]
@@ -1867,14 +1249,16 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
             content="",
             tool_calls=(
                 LlmToolCall(
-                    call_id="nc2",
-                    name="submit_digest",
-                    arguments={
+                    "nc2",
+                    "submit_digest",
+                    {
                         "base_word": cand,
                         "display_word": cand,
-                        "html_text": f"<b>{cand}</b>, доброе утро! В Ноябрьске -13°C.",
+                        "html_text": (
+                            f"<b>{cand}</b>, доброе утро! В Ноябрьске сегодня бодрые -13°C и чистый воздух."
+                        ),
                     },
-                    raw_arguments="{}",
+                    "{}",
                 ),
             ),
             finish_reason="tool_calls",
@@ -1884,25 +1268,19 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
     mock_llm.complete = AsyncMock(side_effect=fake_complete)
     mock_screen = MagicMock(spec=ScreenManager)
     mock_screen.lexicon_for.return_value = test_lexicon.get("ru")
-    mock_screen.push_screen = AsyncMock(return_value=MagicMock(message_id=202))
-    mock_orchestrator = MagicMock(spec=ModifierOrchestrator)
-    mock_orchestrator.prefetch_bundle = AsyncMock(
-        return_value=ModifierBundle(selected_kinds=(), payloads=())
-    )
+    mock_screen.send_rich_notice = AsyncMock(return_value=MagicMock(message_id=202))
 
-    service = DigestService(
-        session_factory=db_manager.session_factory,
+    service = _build_v3_service(
+        db_manager=db_manager,
         weather_client=mock_weather,
         llm_client=mock_llm,
-        prompt_loader=PromptLoader(prompts_dir),
+        prompts_dir=prompts_dir,
         screen_manager=mock_screen,
         settings=test_settings,
-        nickname_space=space,
-        modifier_orchestrator=mock_orchestrator,
+        space=space,
     )
-    await service.generate_test_digest(9090)
+    await service.generate_test_digest(9090, modifier_ids=("saved_places", "weather_today"))
 
-    # Noyabrsk still receives equal telemetry (including AQI), while current location is NOT substituted
     mock_weather.get_air_quality.assert_awaited_once()
     assert "Текущее местонахождение (Текущая погода на сегодня): данные временно недоступны." in seen_user_prompts[0]
     assert "Ноябрьск" in seen_user_prompts[0]

@@ -1,27 +1,34 @@
-"""Sunshine-bot inline keyboard builders (weather, places, digest reactions, collection, notes).
+"""Sunshine-bot inline keyboard builders (weather, places, digest reactions, collection, notes, test builder).
 
 Responsibility:
     Constructs all sunshine-bot feature keyboards strictly from `LexiconSchema`,
-    DB-backed `SavedPlace` records, and typed `CallbackData` factories.
+    DB-backed `SavedPlace` records, registered `ModifierDescriptor` metadata,
+    and typed `CallbackData` factories.
 
 Invariants:
     - Zero raw `callback_data` strings.
+    - Zero hardcoded modifier IDs; checklist buttons are generated dynamically
+      from `ModifierRegistry.descriptors()`.
     - Pagination reuses `build_pagination_row` with `COLLECTION_PAGE_SCOPE`.
 
 Dependencies:
-    typing, aiogram.types, bot_core.domain.sunshine, bot_core.lexicon.schema,
-    bot_core.presentation.callbacks, bot_core.presentation.keyboards.paginator.
+    collections.abc, typing, aiogram.types, bot_core.application.pipeline.registry,
+    bot_core.domain.sunshine, bot_core.infrastructure.clients.*,
+    bot_core.lexicon.schema, bot_core.presentation.callbacks,
+    bot_core.presentation.keyboards.paginator.
 
 Extension Point:
-    Add Phase 2 map / photo-memory keyboards here.
+    Add future sunshine-bot inline keyboards here.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Final
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from bot_core.application.pipeline.registry import ModifierDescriptor
 from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openweather import GeoCandidate
@@ -31,6 +38,7 @@ from bot_core.presentation.callbacks import (
     MenuCb,
     PlaceLevelCb,
     SunshineCb,
+    TestBuilderCb,
     WeatherPickCb,
 )
 from bot_core.presentation.keyboards.paginator import build_pagination_row
@@ -38,6 +46,7 @@ from bot_core.presentation.keyboards.paginator import build_pagination_row
 COLLECTION_PAGE_SCOPE: Final[str] = "collection"
 _CITY_BUTTONS_PER_ROW: Final[int] = 2
 _NOTE_BUTTONS_PER_ROW: Final[int] = 3
+_BUILDER_BUTTONS_PER_ROW: Final[int] = 2
 
 
 def weather_menu_kb(
@@ -148,13 +157,23 @@ def weather_card_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
     )
 
 
+def test_digest_entry_row(l10n: LexiconSchema) -> list[InlineKeyboardButton]:
+    """Reusable admin row opening the interactive modifier checklist test builder."""
+    return [
+        InlineKeyboardButton(
+            text=l10n.sunshine.btn_test_digest,
+            callback_data=SunshineCb(action="test_digest").pack(),
+        )
+    ]
+
+
 def digest_reaction_kb(
     l10n: LexiconSchema,
     *,
     digest_id: int,
     is_admin: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Reaction buttons (`heart`, `laugh`, `dislike`) plus quick nav and admin next-test button."""
+    """Reaction buttons (`heart`, `laugh`, `dislike`) plus quick nav and admin test builder entry."""
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
@@ -191,29 +210,15 @@ def digest_reaction_kb(
         ],
     ]
     if is_admin:
-        rows.append(test_digest_slot_row(l10n))
+        rows.append(test_digest_entry_row(l10n))
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def test_digest_slot_row(l10n: LexiconSchema) -> list[InlineKeyboardButton]:
-    """Reusable admin row with morning and evening dry-run test digest buttons."""
-    return [
-        InlineKeyboardButton(
-            text=l10n.sunshine.btn_test_digest_morning,
-            callback_data=SunshineCb(action="test_digest_morning").pack(),
-        ),
-        InlineKeyboardButton(
-            text=l10n.sunshine.btn_test_digest_evening,
-            callback_data=SunshineCb(action="test_digest_evening").pack(),
-        ),
-    ]
-
-
-def test_digest_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
+def test_digest_result_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
     """Keyboard below a dry-run admin test digest (no DB reaction buttons)."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            test_digest_slot_row(l10n),
+            test_digest_entry_row(l10n),
             [
                 InlineKeyboardButton(
                     text=l10n.sunshine.btn_weather,
@@ -228,26 +233,57 @@ def test_digest_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
     )
 
 
-def test_digest_picker_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
-    """Slot picker shown when admin runs bare `/test_digest`."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            test_digest_slot_row(l10n),
-            [
-                InlineKeyboardButton(
-                    text=l10n.common.btn_back_main,
-                    callback_data=MenuCb(action="main").pack(),
-                )
-            ],
+def test_builder_kb(
+    l10n: LexiconSchema,
+    *,
+    descriptors: Sequence[ModifierDescriptor],
+    selected_ids: frozenset[str],
+) -> InlineKeyboardMarkup:
+    """Dynamic admin modifier checklist keyboard with toggle, run, and random-set buttons."""
+    rows: list[list[InlineKeyboardButton]] = []
+    current_row: list[InlineKeyboardButton] = []
+    for desc in descriptors:
+        prefix = "✅" if desc.id in selected_ids else "⬜"
+        current_row.append(
+            InlineKeyboardButton(
+                text=f"{prefix} {desc.title_ru}",
+                callback_data=TestBuilderCb(action="toggle", value=desc.id).pack(),
+            )
+        )
+        if len(current_row) == _BUILDER_BUTTONS_PER_ROW:
+            rows.append(current_row)
+            current_row = []
+    if current_row:
+        rows.append(current_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_test_builder_run,
+                callback_data=TestBuilderCb(action="run").pack(),
+            ),
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_test_builder_random,
+                callback_data=TestBuilderCb(action="random").pack(),
+            ),
         ]
     )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=l10n.common.btn_back_main,
+                callback_data=MenuCb(action="main").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def post_reaction_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup:
-    """Navigation keyboard shown after reacting to a digest (with 1-click tests for admins)."""
+    """Navigation keyboard shown after reacting to a digest (with test builder entry for admins)."""
     rows: list[list[InlineKeyboardButton]] = []
     if is_admin:
-        rows.append(test_digest_slot_row(l10n))
+        rows.append(test_digest_entry_row(l10n))
     rows.append(
         [
             InlineKeyboardButton(

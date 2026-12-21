@@ -8,9 +8,10 @@ Responsibility:
     4. Initialize DatabaseManager (`SELECT 1`), RedisManager (`PING`), optional
        FernetVault, managed `httpx.AsyncClient`, OpenWeatherClient, OpenWebUiClient,
        and optional precomputed `NicknameSpace` (`.npz`)
-    5. Assemble Bot, Dispatcher, outer middleware pipeline, ScreenManager,
-       BroadcastService, DigestService, NoteService
-    6. Start optional HealthServer and embedded APScheduler with morning/evening digest crons
+    5. Assemble `ModifierRegistry`, `SubagentRunner`, Bot, Dispatcher, outer
+       middleware pipeline, ScreenManager, BroadcastService, DigestService, NoteService
+    6. Start optional HealthServer and embedded APScheduler with declarative
+       `settings.digest.slots` cron jobs
     7. Run either polling or aiohttp webhook server with clean SIGTERM graceful shutdown
 
 Invariants:
@@ -20,10 +21,12 @@ Invariants:
       Redis, DB) are released deterministically in `finally`.
 
 Dependencies:
-    asyncio, dataclasses, pathlib, signal, sys, aiogram, aiohttp, httpx, loguru, bot_core.*.
+    asyncio, dataclasses, functools, pathlib, signal, sys, aiogram, aiohttp, httpx,
+    loguru, sqlalchemy.ext.asyncio, bot_core.*.
 
 Extension Point:
-    Register additional feature routers and cron jobs alongside `sunshine_router`.
+    Register new `ModifierAdapter` plugins in `_build_modifier_registry` and reference
+    their IDs in `config.yaml` `digest.slots`.
 """
 
 from __future__ import annotations
@@ -45,12 +48,23 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from bot_core import __version__
 from bot_core.application.broadcast import BroadcastService
 from bot_core.application.digest_service import DigestService
-from bot_core.application.modifier_orchestrator import ModifierOrchestrator
 from bot_core.application.note_service import NoteService
+from bot_core.application.pipeline.core_modifiers import (
+    NotesModifier,
+    SavedPlacesModifier,
+    WeatherModifier,
+)
+from bot_core.application.pipeline.registry import ModifierRegistry
+from bot_core.application.pipeline.subagent import SubagentRunner
+from bot_core.application.pipeline.thematic_modifiers import (
+    EarthNewsModifier,
+    ImmichMemoryModifier,
+    ThisDayInHistoryModifier,
+    WorldCityModifier,
+)
 from bot_core.bootstrap import build_bot, resolve_locales_dir, resolve_prompts_dir
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
-from bot_core.domain.sunshine import DigestType
 from bot_core.infrastructure.clients.geo import (
     GeoTelemetryClient,
     WorldCityCatalog,
@@ -194,6 +208,52 @@ def _load_optional_world_cities(cities_path_str: str) -> WorldCityCatalog | None
     return catalog
 
 
+def _build_modifier_registry(
+    *,
+    settings: Settings,
+    openweather_client: OpenWeatherClient,
+    geo_client: GeoTelemetryClient,
+    climate_client: ClimateAnomalyClient,
+    reverse_geocoder: ReverseGeocoderClient,
+    world_cities: WorldCityCatalog | None,
+    immich_client: ImmichClient | None,
+) -> ModifierRegistry:
+    """Registers all active v3.0 DAG modifier adapters based on live configuration."""
+    registry = ModifierRegistry(
+        [
+            SavedPlacesModifier(),
+            NotesModifier(),
+            WeatherModifier(
+                forecast_tomorrow=False,
+                weather_client=openweather_client,
+                geo_client=geo_client,
+                climate_client=climate_client,
+            ),
+            WeatherModifier(
+                forecast_tomorrow=True,
+                weather_client=openweather_client,
+                geo_client=geo_client,
+                climate_client=climate_client,
+            ),
+        ]
+    )
+    if world_cities is not None:
+        registry.register(WorldCityModifier(world_cities=world_cities))
+    if immich_client is not None and settings.immich.album_id.strip():
+        registry.register(
+            ImmichMemoryModifier(
+                immich_client=immich_client,
+                album_id=settings.immich.album_id,
+                reverse_geocoder=reverse_geocoder,
+                climate_client=climate_client,
+            )
+        )
+    registry.register(EarthNewsModifier())
+    registry.register(ThisDayInHistoryModifier())
+    logger.info("Registered {} DAG modifiers: {}", len(registry.all_ids()), registry.all_ids())
+    return registry
+
+
 def _build_sunshine_bundle(
     *,
     settings: Settings,
@@ -201,7 +261,7 @@ def _build_sunshine_bundle(
     session_factory: async_sessionmaker[AsyncSession],
     screen_manager: ScreenManager,
 ) -> _SunshineBundle:
-    """Instantiates OpenWeather, OpenWebUI, NicknameSpace, and sunshine application services."""
+    """Instantiates OpenWeather, OpenWebUI, ModifierRegistry, and sunshine application services."""
     openweather_client = OpenWeatherClient(
         http_client=http_client,
         api_key=settings.secrets.openweather_api_key,
@@ -237,26 +297,26 @@ def _build_sunshine_bundle(
         else None
     )
     climate_client = ClimateAnomalyClient(http_client=http_client)
-    modifier_orchestrator = ModifierOrchestrator(
-        world_cities=world_cities,
+    registry = _build_modifier_registry(
+        settings=settings,
+        openweather_client=openweather_client,
+        geo_client=geo_client,
         climate_client=climate_client,
-        immich_client=immich_client,
-        immich_album_id=settings.immich.album_id,
         reverse_geocoder=reverse_geocoder,
-        search_enabled=settings.llm.enable_web_search,
+        world_cities=world_cities,
+        immich_client=immich_client,
     )
+    subagent_runner = SubagentRunner(llm_client=llm_client, prompt_loader=prompt_loader, max_concurrency=1)
     digest_service = DigestService(
         session_factory=session_factory,
-        weather_client=openweather_client,
         llm_client=llm_client,
         prompt_loader=prompt_loader,
         screen_manager=screen_manager,
         settings=settings,
+        registry=registry,
+        subagent_runner=subagent_runner,
         nickname_space=nickname_space,
-        geo_client=geo_client,
         searxng_client=searxng_client,
-        modifier_orchestrator=modifier_orchestrator,
-        climate_client=climate_client,
     )
     return _SunshineBundle(
         openweather_client=openweather_client,
@@ -392,26 +452,20 @@ async def run_bot(settings: Settings) -> None:
     scheduler_manager: SchedulerManager | None = None
     if settings.scheduler.enabled and not settings.scheduler.standalone_mode:
         scheduler_manager = SchedulerManager(settings.tz)
-        scheduler_manager.add_cron_job(
-            partial(sunshine.digest_service.run_scheduled_digest, DigestType.MORNING),
-            job_id="morning_digest",
-            hour=str(settings.digest.morning_hour),
-            minute=str(settings.digest.morning_minute),
-        )
-        scheduler_manager.add_cron_job(
-            partial(sunshine.digest_service.run_scheduled_digest, DigestType.EVENING),
-            job_id="evening_digest",
-            hour=str(settings.digest.evening_hour),
-            minute=str(settings.digest.evening_minute),
-        )
+        scheduled_labels: list[str] = []
+        for slot in settings.digest.slots:
+            scheduler_manager.add_cron_job(
+                partial(sunshine.digest_service.run_scheduled_digest, slot.id),
+                job_id=f"digest_{slot.id}",
+                hour=str(slot.hour),
+                minute=str(slot.minute),
+            )
+            scheduled_labels.append(f"{slot.id} {slot.hour:02d}:{slot.minute:02d}")
         scheduler_manager.start()
         logger.info(
-            "Scheduled digest crons: morning {:02d}:{:02d}, evening {:02d}:{:02d} ({})",
-            settings.digest.morning_hour,
-            settings.digest.morning_minute,
-            settings.digest.evening_hour,
-            settings.digest.evening_minute,
+            "Scheduled digest crons ({}): {}",
             settings.app.timezone,
+            ", ".join(scheduled_labels),
         )
 
     stop_event = asyncio.Event()

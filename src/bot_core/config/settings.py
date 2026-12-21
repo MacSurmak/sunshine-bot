@@ -142,18 +142,57 @@ class LlmSettings(_StrictModel):
     knowledge_collection_id: str
 
 
-class DigestSettings(_StrictModel):
-    """Scheduled morning/evening digest and blind nickname shortlist parameters."""
+class DigestSlotSettings(_StrictModel):
+    """Declarative scheduled digest slot (cron time + required/random modifier sets)."""
 
-    morning_hour: int = Field(ge=0, le=23)
-    morning_minute: int = Field(ge=0, le=59)
-    evening_hour: int = Field(default=20, ge=0, le=23)
-    evening_minute: int = Field(default=30, ge=0, le=59)
+    id: str = Field(min_length=1, max_length=16, pattern=r"^[a-z0-9_]+$")
+    label: str = Field(min_length=1, max_length=64)
+    hour: int = Field(ge=0, le=23)
+    minute: int = Field(ge=0, le=59)
+    required: tuple[str, ...] = ()
+    random_pool: tuple[str, ...] = ()
+    random_min: int = Field(default=0, ge=0, le=20)
+    random_max: int = Field(default=0, ge=0, le=20)
+    exclude_same_day_from: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_random_bounds(self) -> DigestSlotSettings:
+        if self.random_min > self.random_max:
+            msg = f"Slot '{self.id}': random_min ({self.random_min}) > random_max ({self.random_max})"
+            raise ValueError(msg)
+        return self
+
+
+class DigestSettings(_StrictModel):
+    """Declarative digest slots and blind nickname shortlist parameters."""
+
+    slots: tuple[DigestSlotSettings, ...] = Field(min_length=1)
     space_path: str = Field(min_length=1)
     world_cities_path: str = Field(default="data/world_cities.tsv.gz", min_length=1)
     taste_count: int = Field(ge=1, le=50)
     explore_count: int = Field(ge=1, le=50)
     history_context_days: int = Field(ge=1, le=30)
+
+    @model_validator(mode="after")
+    def _validate_slots(self) -> DigestSettings:
+        ids = [slot.id for slot in self.slots]
+        if len(set(ids)) != len(ids):
+            msg = "digest.slots contains duplicate slot ids"
+            raise ValueError(msg)
+        known = frozenset(ids)
+        for slot in self.slots:
+            for ref in slot.exclude_same_day_from:
+                if ref not in known or ref == slot.id:
+                    msg = f"Slot '{slot.id}' references invalid exclude_same_day_from='{ref}'"
+                    raise ValueError(msg)
+        return self
+
+    def get_slot(self, slot_id: str) -> DigestSlotSettings | None:
+        """Returns the configured slot matching `slot_id`, or None if absent."""
+        for slot in self.slots:
+            if slot.id == slot_id:
+                return slot
+        return None
 
 
 class ImmichSettings(_StrictModel):

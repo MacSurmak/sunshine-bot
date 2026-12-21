@@ -33,6 +33,7 @@ from __future__ import annotations
 import html
 import math
 import time
+from collections.abc import Sequence
 from typing import Final
 
 from aiogram import F, Router
@@ -51,7 +52,7 @@ from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import format_signed_int
 from bot_core.domain.models import User
-from bot_core.domain.sunshine import ContextNote, DigestReaction, DigestType, SavedPlace
+from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
@@ -72,6 +73,7 @@ from bot_core.presentation.callbacks import (
     PageCb,
     PlaceLevelCb,
     SunshineCb,
+    TestBuilderCb,
     WeatherPickCb,
 )
 from bot_core.presentation.keyboards.common_kb import back_to_main_kb
@@ -85,7 +87,7 @@ from bot_core.presentation.keyboards.sunshine_kb import (
     place_levels_kb,
     places_manage_kb,
     post_reaction_kb,
-    test_digest_picker_kb,
+    test_builder_kb,
     weather_card_kb,
     weather_menu_kb,
     weather_pick_kb,
@@ -97,6 +99,7 @@ router: Final[Router] = Router(name="sunshine")
 _COLLECTION_PAGE_SIZE: Final[int] = 4
 _PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
+_TEST_BUILDER_KEY: Final[str] = "test_builder_selected"
 
 
 def _resolve_wind_advice(l10n: LexiconSchema, wind_key: str) -> str:
@@ -307,9 +310,10 @@ async def _report_test_digest_failure(
 async def _run_admin_test_digest(
     *,
     user: User,
-    digest_type: DigestType,
     digest_service: DigestService,
     responder: Responder,
+    modifier_ids: Sequence[str] | None = None,
+    slot_id: str | None = None,
 ) -> None:
     """Generates and sends a dry-run test digest to the admin with a full agent trace."""
     started_at = time.monotonic()
@@ -336,7 +340,8 @@ async def _run_admin_test_digest(
     try:
         result = await digest_service.generate_test_digest(
             user.telegram_id,
-            digest_type=digest_type,
+            modifier_ids=modifier_ids,
+            slot_id=slot_id,
             on_progress=_on_progress,
         )
     except (BotCoreError, SQLAlchemyError) as exc:
@@ -372,7 +377,7 @@ async def _run_admin_test_digest(
 
     final_trace = format_admin_trace_html(
         l10n=responder.l10n,
-        digest_type=result.digest_type,
+        slot_label=result.slot_label,
         is_test=True,
         base_word=result.base_word,
         display_word=result.display_word,
@@ -1137,25 +1142,59 @@ async def cb_note_done(
     await _render_notes_list(session=session, responder=responder, banner=banner)
 
 
-def _parse_test_digest_slot(raw_args: str | None) -> DigestType | None:
-    token = (raw_args if raw_args is not None else "").strip().casefold()
-    if token in ("morning", "утро", "m", "am"):
-        return DigestType.MORNING
-    if token in ("evening", "вечер", "e", "pm"):
-        return DigestType.EVENING
-    return None
+async def _load_builder_selection(
+    state: FSMContext,
+    digest_service: DigestService,
+) -> frozenset[str]:
+    """Reads admin test-builder modifier selection from Redis FSM or initializes defaults."""
+    descriptors = digest_service.registered_modifiers()
+    valid_ids = {desc.id for desc in descriptors}
+    data = await state.get_data()
+    raw = data.get(_TEST_BUILDER_KEY)
+    if isinstance(raw, list):
+        selected = frozenset(item for item in raw if isinstance(item, str) and item in valid_ids)
+        return selected
+    defaults = frozenset(digest_service.default_test_modifier_ids())
+    await state.update_data({_TEST_BUILDER_KEY: sorted(defaults)})
+    return defaults
+
+
+async def _render_test_builder(
+    *,
+    state: FSMContext,
+    digest_service: DigestService,
+    responder: Responder,
+    force_new: bool = False,
+    banner: str | None = None,
+) -> None:
+    """Renders the dynamic modifier checklist keyboard for admin dry-run tests."""
+    selected = await _load_builder_selection(state, digest_service)
+    descriptors = digest_service.registered_modifiers()
+    title = responder.l10n.sunshine.test_builder_title
+    body = f"{banner}\n\n{title}" if banner else title
+    await responder.show_screen(
+        body,
+        reply_markup=test_builder_kb(
+            responder.l10n,
+            descriptors=descriptors,
+            selected_ids=selected,
+        ),
+        force_new=force_new,
+    )
 
 
 @router.message(Command("test_digest"))
 async def cmd_test_digest(
     message: Message,
     command: CommandObject,
+    state: FSMContext,
     *,
     user: User,
+    settings: Settings,
     digest_service: DigestService,
     responder: Responder,
 ) -> None:
-    """Admin command triggering a dry-run morning/evening digest or showing the slot picker."""
+    """Admin command opening the interactive modifier checklist or running a named slot."""
     _ = message
     if not user.is_admin:
         await responder.show_screen(
@@ -1165,53 +1204,36 @@ async def cmd_test_digest(
         )
         return
 
-    slot = _parse_test_digest_slot(command.args)
-    if slot is None:
-        await responder.show_screen(
-            responder.l10n.sunshine.test_digest_pick_slot,
-            reply_markup=test_digest_picker_kb(responder.l10n),
-            force_new=True,
-        )
-        return
+    raw_slot = (command.args if command.args is not None else "").strip()
+    if raw_slot:
+        matched_slot = settings.digest.get_slot(raw_slot)
+        if matched_slot is not None:
+            await _run_admin_test_digest(
+                user=user,
+                digest_service=digest_service,
+                responder=responder,
+                slot_id=matched_slot.id,
+            )
+            return
 
-    await _run_admin_test_digest(
-        user=user,
-        digest_type=slot,
+    await _render_test_builder(
+        state=state,
         digest_service=digest_service,
         responder=responder,
+        force_new=True,
     )
 
 
 @router.callback_query(SunshineCb.filter(F.action == "test_digest"))
-async def cb_test_digest_picker(
+async def cb_test_digest_builder(
     callback: CallbackQuery,
-    *,
-    user: User,
-    responder: Responder,
-) -> None:
-    """Admin callback opening the morning/evening dry-run test digest slot picker."""
-    _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
-        return
-    await responder.show_screen(
-        responder.l10n.sunshine.test_digest_pick_slot,
-        reply_markup=test_digest_picker_kb(responder.l10n),
-    )
-
-
-@router.callback_query(SunshineCb.filter(F.action == "test_digest_morning"))
-async def cb_test_digest_morning(
-    callback: CallbackQuery,
+    state: FSMContext,
     *,
     user: User,
     digest_service: DigestService,
     responder: Responder,
 ) -> None:
-    """Admin 1-click callback generating a dry-run morning test digest."""
+    """Admin callback opening the dynamic modifier checklist in place."""
     _ = callback
     if not user.is_admin:
         await responder.show_screen(
@@ -1219,23 +1241,24 @@ async def cb_test_digest_morning(
             reply_markup=back_to_main_kb(responder.l10n),
         )
         return
-    await _run_admin_test_digest(
-        user=user,
-        digest_type=DigestType.MORNING,
+    await _render_test_builder(
+        state=state,
         digest_service=digest_service,
         responder=responder,
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "test_digest_evening"))
-async def cb_test_digest_evening(
+@router.callback_query(TestBuilderCb.filter(F.action == "toggle"))
+async def cb_test_builder_toggle(
     callback: CallbackQuery,
+    callback_data: TestBuilderCb,
+    state: FSMContext,
     *,
     user: User,
     digest_service: DigestService,
     responder: Responder,
 ) -> None:
-    """Admin 1-click callback generating a dry-run evening test digest."""
+    """Toggles a single modifier checkbox in Redis FSM and updates the checklist in place."""
     _ = callback
     if not user.is_admin:
         await responder.show_screen(
@@ -1243,11 +1266,90 @@ async def cb_test_digest_evening(
             reply_markup=back_to_main_kb(responder.l10n),
         )
         return
-    await _run_admin_test_digest(
-        user=user,
-        digest_type=DigestType.EVENING,
+
+    valid_ids = {desc.id for desc in digest_service.registered_modifiers()}
+    current = set(await _load_builder_selection(state, digest_service))
+    mod_id = callback_data.value
+    if mod_id in valid_ids:
+        if mod_id in current:
+            current.remove(mod_id)
+        else:
+            current.add(mod_id)
+        await state.update_data({_TEST_BUILDER_KEY: sorted(current)})
+
+    await _render_test_builder(
+        state=state,
         digest_service=digest_service,
         responder=responder,
+    )
+
+
+@router.callback_query(TestBuilderCb.filter(F.action == "run"))
+async def cb_test_builder_run(
+    callback: CallbackQuery,
+    state: FSMContext,
+    *,
+    user: User,
+    digest_service: DigestService,
+    responder: Responder,
+) -> None:
+    """Runs a dry-run test digest using the admin's checked modifier subset."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+
+    selected = await _load_builder_selection(state, digest_service)
+    if not selected:
+        await _render_test_builder(
+            state=state,
+            digest_service=digest_service,
+            responder=responder,
+            banner=responder.l10n.sunshine.test_builder_empty_error,
+        )
+        return
+
+    ordered = tuple(
+        desc.id
+        for desc in digest_service.registered_modifiers()
+        if desc.id in selected
+    )
+    await _run_admin_test_digest(
+        user=user,
+        digest_service=digest_service,
+        responder=responder,
+        modifier_ids=ordered,
+    )
+
+
+@router.callback_query(TestBuilderCb.filter(F.action == "random"))
+async def cb_test_builder_random(
+    callback: CallbackQuery,
+    state: FSMContext,
+    *,
+    user: User,
+    digest_service: DigestService,
+    responder: Responder,
+) -> None:
+    """Picks a random valid modifier combination and runs a dry-run test digest."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+
+    random_ids = digest_service.pick_random_test_modifier_ids()
+    await state.update_data({_TEST_BUILDER_KEY: sorted(random_ids)})
+    await _run_admin_test_digest(
+        user=user,
+        digest_service=digest_service,
+        responder=responder,
+        modifier_ids=random_ids,
     )
 
 
