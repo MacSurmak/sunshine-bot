@@ -161,7 +161,6 @@ async def _render_places_manage(
     session: AsyncSession,
     responder: Responder,
     force_new: bool = False,
-    keep_source_markup: bool = False,
     banner: str | None = None,
 ) -> None:
     """Renders the admin saved-places management screen."""
@@ -474,10 +473,9 @@ async def cb_weather_place(
         )
         return
 
-    await responder.show_screen(
+    await responder.send_card(
         _format_weather_card(responder.l10n, snap),
         reply_markup=weather_card_kb(responder.l10n),
-        preserve_content=True,
     )
 
 
@@ -943,21 +941,21 @@ async def cb_digest_reaction(
     )
     actor_label = html.escape(actor_raw)
     updated_text = f"{digest.html_text}\n\n<i>{confirmation} ({actor_label})</i>"
-    await responder.show_screen(
-        updated_text,
-        reply_markup=post_reaction_kb(responder.l10n, is_admin=user.is_admin),
-        preserve_content=True,
-        allow_edit_preserved=True,
-    )
-    for delivery in deliveries:
-        if delivery.chat_id == user.telegram_id:
-            continue
-        peer_l10n = responder.l10n_for(delivery.lang)
+    if deliveries:
+        for delivery in deliveries:
+            delivery_l10n = responder.l10n_for(delivery.lang)
+            await responder.edit_message(
+                chat_id=delivery.chat_id,
+                message_id=delivery.message_id,
+                text=updated_text,
+                reply_markup=post_reaction_kb(delivery_l10n, is_admin=delivery.is_admin),
+            )
+    elif isinstance(callback.message, Message):
         await responder.edit_message(
-            chat_id=delivery.chat_id,
-            message_id=delivery.message_id,
+            chat_id=callback.message.chat.id,
+            message_id=callback.message.message_id,
             text=updated_text,
-            reply_markup=post_reaction_kb(peer_l10n, is_admin=delivery.is_admin),
+            reply_markup=post_reaction_kb(responder.l10n, is_admin=user.is_admin),
         )
 
 
@@ -996,14 +994,12 @@ async def cmd_note(
         raw_text=raw_text,
     )
     await session.commit()
-    await responder.show_screen(
+    await responder.send_card(
         responder.l10n.sunshine.note_saved.format(
             summary=html.escape(note.summary),
             when=html.escape(_format_note_when(responder.l10n, note)),
         ),
         reply_markup=note_saved_kb(responder.l10n),
-        force_new=True,
-        preserve_content=True,
     )
 
 
@@ -1103,14 +1099,12 @@ async def msg_note_add_input(
     )
     await session.commit()
     await state.clear()
-    await responder.show_screen(
+    await responder.send_card(
         responder.l10n.sunshine.note_saved.format(
             summary=html.escape(note.summary),
             when=html.escape(_format_note_when(responder.l10n, note)),
         ),
         reply_markup=note_saved_kb(responder.l10n),
-        force_new=True,
-        preserve_content=True,
     )
 
 
@@ -1383,10 +1377,9 @@ async def cb_weather_pick(
         )
         return
 
-    await responder.show_screen(
+    await responder.send_card(
         _format_weather_card(responder.l10n, snap),
         reply_markup=weather_card_kb(responder.l10n),
-        preserve_content=True,
     )
 
 
@@ -1427,11 +1420,9 @@ async def msg_free_location_weather(
         )
         return
 
-    await responder.show_screen(
+    await responder.send_card(
         _format_weather_card(responder.l10n, snap),
         reply_markup=weather_card_kb(responder.l10n),
-        force_new=True,
-        preserve_content=True,
     )
 
 
@@ -1487,9 +1478,7 @@ async def msg_free_text_city_weather(
         )
         return
 
-    await responder.show_screen(
+    await responder.send_card(
         _format_weather_card(responder.l10n, snap),
         reply_markup=weather_card_kb(responder.l10n),
-        force_new=True,
-        preserve_content=True,
     )
