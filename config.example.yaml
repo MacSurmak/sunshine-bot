@@ -42,11 +42,8 @@ llm:
   model: "gemma4"
   timeout_sec: 120
   max_tool_steps: 10
-  enable_web_search: true
-  # Optional local SearXNG base URL (e.g. "http://192.168.40.187:8080") for native search_web tool calling without OpenWebUI legacy web-search
+  # Optional local SearXNG base URL (e.g. "http://192.168.40.187:8080") for native search_web tool calling
   searxng_url: ""
-  # Optional OpenWebUI Knowledge collection ID (empty = disabled)
-  knowledge_collection_id: ""
   # Optional reasoning_effort override on Step 2 (Writer): empty keeps Gemma 4 thinking ON; set "none" to disable
   # Optional temperature override on Step 2 (Writer); null keeps OpenWebUI preset defaults (e.g. Gemma 4 temp=1.0, top_p=0.95, top_k=64)
 
@@ -81,7 +78,7 @@ digest:
   history_context_days: 12
 
 immich:
-  # Optional Phase 2A shared-album photo memory modifier (CT 112 Immich :2283)
+  # Optional shared-album photo memory modifier (CT 112 Immich :2283)
   enabled: false
   base_url: "http://192.168.40.192:2283"
   album_id: ""

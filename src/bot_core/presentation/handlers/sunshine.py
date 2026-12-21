@@ -53,6 +53,7 @@ from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import format_signed_int
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
+from bot_core.infrastructure.clients.llm import LlmClientError
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
@@ -885,6 +886,26 @@ async def cb_collection_page(
     )
 
 
+@router.callback_query(SunshineCb.filter(F.action == "noop"))
+async def cb_noop(callback: CallbackQuery) -> None:
+    """No-op handler for read-only inline status badges (already acked by middleware)."""
+    _ = callback
+
+
+def _reaction_badge_text(
+    l10n: LexiconSchema,
+    reaction: DigestReaction,
+    actor_raw: str,
+) -> str:
+    """Builds a localized read-only inline button label confirming the recorded reaction."""
+    label_map: dict[DigestReaction, str] = {
+        DigestReaction.HEART: l10n.sunshine.btn_react_heart,
+        DigestReaction.LAUGH: l10n.sunshine.btn_react_laugh,
+        DigestReaction.DISLIKE: l10n.sunshine.btn_react_dislike,
+    }
+    return f"{label_map[reaction]} · {actor_raw}"
+
+
 @router.callback_query(DigestReactCb.filter())
 async def cb_digest_reaction(
     callback: CallbackQuery,
@@ -894,30 +915,17 @@ async def cb_digest_reaction(
     user: User,
     responder: Responder,
 ) -> None:
-    """Persists a digest reaction (`heart`/`laugh`/`dislike`) and keeps digest readable."""
-    _ = callback
-    reaction_map: dict[str, tuple[DigestReaction, float, str]] = {
-        DigestReaction.HEART.value: (
-            DigestReaction.HEART,
-            HEART_WEIGHT,
-            responder.l10n.sunshine.reaction_saved_heart,
-        ),
-        DigestReaction.LAUGH.value: (
-            DigestReaction.LAUGH,
-            LAUGH_WEIGHT,
-            responder.l10n.sunshine.reaction_saved_laugh,
-        ),
-        DigestReaction.DISLIKE.value: (
-            DigestReaction.DISLIKE,
-            DISLIKE_WEIGHT,
-            responder.l10n.sunshine.reaction_saved_dislike,
-        ),
+    """Persists a digest reaction and updates only reply_markup to preserve Rich Message blocks."""
+    reaction_map: dict[str, tuple[DigestReaction, float]] = {
+        DigestReaction.HEART.value: (DigestReaction.HEART, HEART_WEIGHT),
+        DigestReaction.LAUGH.value: (DigestReaction.LAUGH, LAUGH_WEIGHT),
+        DigestReaction.DISLIKE.value: (DigestReaction.DISLIKE, DISLIKE_WEIGHT),
     }
     matched = reaction_map.get(callback_data.reaction)
     if matched is None:
         return
 
-    reaction_enum, weight, confirmation = matched
+    reaction_enum, weight = matched
     repo = SunshineRepository(session)
     digest = await repo.set_reaction(callback_data.digest_id, reaction_enum, weight)
     if digest is None:
@@ -939,23 +947,29 @@ async def cb_digest_reaction(
     actor_raw = user.full_name.strip() if user.full_name.strip() else (
         f"@{user.username}" if user.username else str(user.telegram_id)
     )
-    actor_label = html.escape(actor_raw)
-    updated_text = f"{digest.html_text}\n\n<i>{confirmation} ({actor_label})</i>"
     if deliveries:
         for delivery in deliveries:
             delivery_l10n = responder.l10n_for(delivery.lang)
-            await responder.edit_message(
+            badge = _reaction_badge_text(delivery_l10n, reaction_enum, actor_raw)
+            await responder.edit_reply_markup(
                 chat_id=delivery.chat_id,
                 message_id=delivery.message_id,
-                text=updated_text,
-                reply_markup=post_reaction_kb(delivery_l10n, is_admin=delivery.is_admin),
+                reply_markup=post_reaction_kb(
+                    delivery_l10n,
+                    is_admin=delivery.is_admin,
+                    reaction_badge=badge,
+                ),
             )
     elif isinstance(callback.message, Message):
-        await responder.edit_message(
+        badge = _reaction_badge_text(responder.l10n, reaction_enum, actor_raw)
+        await responder.edit_reply_markup(
             chat_id=callback.message.chat.id,
             message_id=callback.message.message_id,
-            text=updated_text,
-            reply_markup=post_reaction_kb(responder.l10n, is_admin=user.is_admin),
+            reply_markup=post_reaction_kb(
+                responder.l10n,
+                is_admin=user.is_admin,
+                reaction_badge=badge,
+            ),
         )
 
 
@@ -988,11 +1002,21 @@ async def cmd_note(
         )
         return
 
-    note = await note_service.create_note_from_text(
-        session=session,
-        author_telegram_id=user.telegram_id,
-        raw_text=raw_text,
-    )
+    try:
+        note = await note_service.create_note_from_text(
+            session=session,
+            author_telegram_id=user.telegram_id,
+            raw_text=raw_text,
+        )
+    except LlmClientError as exc:
+        logger.warning("Note parsing failed in /note: {}", exc)
+        await responder.show_screen(
+            responder.l10n.sunshine.note_parse_error,
+            reply_markup=back_to_main_kb(responder.l10n),
+            force_new=True,
+        )
+        return
+
     await session.commit()
     await responder.send_card(
         responder.l10n.sunshine.note_saved.format(
@@ -1092,11 +1116,21 @@ async def msg_note_add_input(
         )
         return
 
-    note = await note_service.create_note_from_text(
-        session=session,
-        author_telegram_id=user.telegram_id,
-        raw_text=raw_text,
-    )
+    try:
+        note = await note_service.create_note_from_text(
+            session=session,
+            author_telegram_id=user.telegram_id,
+            raw_text=raw_text,
+        )
+    except LlmClientError as exc:
+        logger.warning("Note parsing failed in NoteAddState: {}", exc)
+        await responder.show_screen(
+            responder.l10n.sunshine.note_parse_error,
+            reply_markup=place_cancel_kb(responder.l10n),
+            force_new=True,
+        )
+        return
+
     await session.commit()
     await state.clear()
     await responder.send_card(

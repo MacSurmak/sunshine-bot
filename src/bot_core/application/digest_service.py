@@ -538,7 +538,6 @@ class DigestService:
         messages: list[ChatMessage],
         *,
         tools: Sequence[ToolSchema],
-        use_web_search: bool,
         on_llm_call: Callable[[], None] | None = None,
     ) -> LlmResponse:
         last_error: LlmClientError | None = None
@@ -549,7 +548,6 @@ class DigestService:
                 return await self._llm.complete(
                     messages,
                     tools=tools,
-                    use_web_search=use_web_search,
                 )
             except LlmClientError as exc:
                 last_error = exc
@@ -661,7 +659,6 @@ class DigestService:
             response = await self._complete_with_retry(
                 messages,
                 tools=tools,
-                use_web_search=False,
                 on_llm_call=trace.record_llm_call,
             )
             messages.append(response.to_assistant_message())

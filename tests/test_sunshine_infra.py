@@ -112,7 +112,11 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
             event_time=None,
             expires_at=None,
         )
-        relevant = await repo.list_relevant_notes(ref_date=today, horizon_days=2)
+        relevant = await repo.list_relevant_notes(
+            ref_date=today,
+            horizon_days=2,
+            now_utc=datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
+        )
         assert [n.id for n in relevant] == [n_tomorrow.id]
         assert await repo.mark_note_done(n_tomorrow.id) is True
         assert await repo.list_relevant_notes(ref_date=today, horizon_days=2) == []
@@ -194,13 +198,10 @@ async def test_openwebui_client_preserves_defaults_and_handles_tool_calls() -> N
             base_url="http://192.168.40.187:3000/api/chat/completions",
             api_key=SecretStr("sk-test"),
             model="qwen4-thinking",
-            knowledge_collection_id="col-123",
         )
         resp = await client.complete(
             [{"role": "user", "content": "test"}],
             tools=[{"type": "function", "function": {"name": "get_nickname_candidates"}}],
-            use_web_search=True,
-            use_knowledge=True,
         )
         assert resp.finish_reason == "tool_calls"
         assert len(resp.tool_calls) == 1
@@ -208,9 +209,9 @@ async def test_openwebui_client_preserves_defaults_and_handles_tool_calls() -> N
 
         sent = captured_payloads[0]
         assert "temperature" not in sent
-        assert sent["features"] == {"web_search": True}
-        assert sent["params"] == {"function_calling": "legacy"}
-        assert sent["files"] == [{"type": "collection", "id": "col-123"}]
+        assert "features" not in sent
+        assert "params" not in sent
+        assert "files" not in sent
 
         tool_msg = make_tool_result_message("call_1", {"words": ["детонатор"]})
         assert tool_msg["role"] == "tool"

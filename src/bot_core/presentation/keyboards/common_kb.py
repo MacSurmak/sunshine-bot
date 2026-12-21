@@ -12,7 +12,7 @@ Dependencies:
     aiogram.types, bot_core.lexicon.schema, bot_core.presentation.callbacks.
 
 Extension Point:
-    Add Phase 2 top-level feature buttons (e.g. saved places, map, photo memory)
+    Add new top-level feature buttons to the main menu keyboard here.
     to `main_menu_kb`.
 """
 

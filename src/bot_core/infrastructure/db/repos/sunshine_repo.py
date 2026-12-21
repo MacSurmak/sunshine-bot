@@ -13,7 +13,7 @@ Dependencies:
     datetime, json, sqlalchemy, bot_core.domain.sunshine.
 
 Extension Point:
-    Add Phase 2/3 queries (e.g. Immich photo memory history) as new methods here.
+    Add new domain repository queries as explicit typed methods here.
 """
 
 from __future__ import annotations
@@ -220,14 +220,20 @@ class SunshineRepository:
         *,
         ref_date: date,
         horizon_days: int = 2,
+        now_utc: datetime | None = None,
     ) -> list[ContextNote]:
-        """Returns undone notes relevant to today or upcoming within `horizon_days`."""
+        """Returns undone, unexpired notes relevant to today or upcoming within `horizon_days`."""
+        effective_now = now_utc if now_utc is not None else datetime.now(tz=UTC)
         min_date = ref_date - timedelta(days=1)
         max_date = ref_date + timedelta(days=horizon_days)
         stmt = (
             select(ContextNote)
             .where(
                 ContextNote.is_done.is_(False),
+                or_(
+                    ContextNote.expires_at.is_(None),
+                    ContextNote.expires_at >= effective_now,
+                ),
                 or_(
                     ContextNote.event_date.is_(None),
                     ContextNote.event_date.between(min_date, max_date),

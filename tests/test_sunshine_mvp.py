@@ -28,7 +28,7 @@ import asyncio
 import gzip
 import json
 from collections.abc import Callable, Sequence
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -492,14 +492,54 @@ async def test_note_service_parses_date_and_falls_back_cleanly(
         assert note.event_time == time(14, 30)
         assert note.expires_at is not None
 
-        mock_llm.complete = AsyncMock(side_effect=LlmClientError("offline"))
-        fallback_note = await service.create_note_from_text(
+        # Undated note receives a finite 3-day TTL and expires cleanly from relevant notes
+        mock_llm.complete = AsyncMock(
+            return_value=LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="c2",
+                        name="save_note",
+                        arguments={
+                            "summary": "Купить чай",
+                            "event_date": None,
+                            "event_time": None,
+                        },
+                        raw_arguments="{}",
+                    ),
+                ),
+            )
+        )
+        undated_note = await service.create_note_from_text(
             session=session,
             author_telegram_id=100,
             raw_text="купить чай",
         )
-        assert fallback_note.summary == "купить чай"
-        assert fallback_note.event_date is None
+        assert undated_note.summary == "Купить чай"
+        assert undated_note.event_date is None
+        assert undated_note.expires_at is not None
+
+        repo = SunshineRepository(session)
+        still_active = await repo.list_relevant_notes(
+            ref_date=date(2026, 12, 16),
+            now_utc=undated_note.expires_at - timedelta(hours=1),
+        )
+        assert any(n.id == undated_note.id for n in still_active)
+        after_expiry = await repo.list_relevant_notes(
+            ref_date=date(2026, 12, 20),
+            now_utc=undated_note.expires_at + timedelta(seconds=1),
+        )
+        assert all(n.id != undated_note.id for n in after_expiry)
+
+        # Fail-fast on LLM failure (zero silent fallback)
+        mock_llm.complete = AsyncMock(side_effect=LlmClientError("offline"))
+        with pytest.raises(LlmClientError):
+            await service.create_note_from_text(
+                session=session,
+                author_telegram_id=100,
+                raw_text="не сохранится",
+            )
 
 
 @pytest.mark.asyncio
@@ -611,11 +651,7 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
         messages: Sequence[ChatMessage],
         *,
         tools: Sequence[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
     ) -> LlmResponse:
-        _ = use_knowledge
-        assert use_web_search is False
         if tools is not None:
             for tool_def in tools:
                 fn_block = tool_def.get("function")
@@ -1085,10 +1121,8 @@ async def test_scheduled_morning_digest_broadcasts_identical_rich_message_with_i
         messages: Sequence[ChatMessage],
         *,
         tools: Sequence[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
     ) -> LlmResponse:
-        _ = (tools, use_web_search, use_knowledge)
+        _ = tools
         if len(messages) == 2:
             return LlmResponse(
                 content="",
@@ -1211,6 +1245,7 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
         mock_responder.l10n_for.return_value = test_lexicon.get("ru")
         mock_responder.show_screen = AsyncMock()
         mock_responder.edit_message = AsyncMock()
+        mock_responder.edit_reply_markup = AsyncMock()
 
         await cb_digest_reaction(
             MagicMock(),
@@ -1220,21 +1255,23 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
             responder=mock_responder,
         )
 
-        # Both deliveries (admin + partner) are updated uniformly via edit_message (never show_screen)
+        # Both deliveries update ONLY reply_markup (never edit_message_text) to preserve Rich blocks
         mock_responder.show_screen.assert_not_awaited()
-        assert mock_responder.edit_message.await_count == 2
+        mock_responder.edit_message.assert_not_awaited()
+        assert mock_responder.edit_reply_markup.await_count == 2
         by_chat = {
             call.kwargs["chat_id"]: call.kwargs
-            for call in mock_responder.edit_message.await_args_list
+            for call in mock_responder.edit_reply_markup.await_args_list
         }
         admin_kwargs = by_chat[8001]
         assert admin_kwargs["message_id"] == 501
-        assert "Арина" in admin_kwargs["text"]
-        admin_cbs = [
-            btn.callback_data or ""
+        admin_buttons = [
+            btn
             for row in admin_kwargs["reply_markup"].inline_keyboard
             for btn in row
         ]
+        assert any("Арина" in btn.text and "❤️" in btn.text for btn in admin_buttons)
+        admin_cbs = [btn.callback_data or "" for btn in admin_buttons]
         assert any("test_digest" in cb for cb in admin_cbs)
         assert not any(":heart" in cb for cb in admin_cbs)
         assert by_chat[8002]["message_id"] == 502
@@ -1331,10 +1368,8 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
         messages: Sequence[ChatMessage],
         *,
         tools: Sequence[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
     ) -> LlmResponse:
-        _ = (tools, use_web_search, use_knowledge)
+        _ = tools
         if messages[-1].get("role") == "user":
             seen_user_prompts.append(str(messages[1]["content"]))
             return LlmResponse(

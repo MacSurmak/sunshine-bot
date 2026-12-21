@@ -176,9 +176,6 @@ class WeatherModifier:
         if not targets:
             return
 
-        labels = ", ".join(target.label for target in targets)
-        await ctx.report_progress(f"Телеметрия ({len(targets)}): {labels}")
-
         weather_ctx = await collect_unified_weather_context(
             targets=targets,
             forecast_tomorrow=self._forecast_tomorrow,
@@ -189,6 +186,8 @@ class WeatherModifier:
         )
         climate_ok, total_cities, detail = weather_ctx.describe_for_trace()
         if total_cities > 0:
+            dedup_labels = ", ".join(city.report.label for city in weather_ctx.all_cities)
+            await ctx.report_progress(f"Телеметрия ({total_cities}): {dedup_labels}")
             await ctx.report_progress(f"Клим. норма ({climate_ok}/{total_cities}): {detail}")
 
         reports = tuple(city.report for city in weather_ctx.all_cities)

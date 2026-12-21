@@ -4,18 +4,19 @@ Responsibility:
     Parses natural-language `/note <text>` commands (e.g. relative dates like
     "tomorrow at 14:30 thesis pre-defense") into structured `ContextNote` records
     via OpenWebUI tool calling (`save_note`), loading its Russian system prompt
-    from `prompts/note_parser.md` and falling back safely to raw text if the
-    LLM gateway is temporarily unreachable.
+    from `prompts/note_parser.md` and failing fast on LLM or contract errors.
 
 Invariants:
     - Relative dates are resolved strictly against the application timezone (`settings.tz`).
-    - All `expires_at` timestamps are stored in UTC.
+    - All `expires_at` timestamps are stored in UTC; undated notes receive a finite
+      3-day TTL so they never loop indefinitely in digests.
     - System prompt is loaded externally via `PromptLoader` (never hardcoded in Python)
       and fails fast with `PromptLoadError` if missing or unreadable.
-    - Falls back to saving raw text only on transient `LlmClientError`.
+    - Zero silent fallback: raises `LlmClientError` if the LLM is unreachable or
+      fails to invoke `save_note` with a valid summary.
 
 Dependencies:
-    datetime, typing, loguru, sqlalchemy, bot_core.config.settings,
+    datetime, typing, sqlalchemy, bot_core.config.settings,
     bot_core.domain.sunshine, bot_core.infrastructure.*.
 
 Extension Point:
@@ -24,10 +25,9 @@ Extension Point:
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Final
 
-from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.config.settings import Settings
@@ -43,6 +43,7 @@ from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.prompts.loader import PromptLoader
 
 _NOTE_PROMPT_NAME: Final[str] = "note_parser"
+_UNDATED_NOTE_TTL_DAYS: Final[int] = 3
 
 _NOTE_TOOLS: Final[tuple[ToolSchema, ...]] = (
     {
@@ -119,40 +120,35 @@ class NoteService:
         local_now = datetime.now(tz=self._settings.tz)
         system_prompt = await self._prompts.read(_NOTE_PROMPT_NAME)
 
-        summary = cleaned
+        messages: list[ChatMessage] = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"Текущая дата и время ({self._settings.app.timezone}): "
+                    f"{local_now.strftime('%Y-%m-%d %H:%M (%A)')}\n"
+                    f"Заметка администратора: {cleaned}"
+                ),
+            },
+        ]
+        reply = await self._llm.complete(messages, tools=_NOTE_TOOLS)
+
+        summary: str | None = None
         event_date: date | None = None
         event_time: time | None = None
+        for call in reply.tool_calls:
+            if call.name == "save_note":
+                raw_summary = call.arguments.get("summary")
+                if isinstance(raw_summary, str) and raw_summary.strip():
+                    summary = raw_summary.strip()
+                event_date = _parse_optional_date(call.arguments.get("event_date"))
+                event_time = _parse_optional_time(call.arguments.get("event_time"))
+                break
 
-        try:
-            messages: list[ChatMessage] = [
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Текущая дата и время ({self._settings.app.timezone}): "
-                        f"{local_now.strftime('%Y-%m-%d %H:%M (%A)')}\n"
-                        f"Заметка администратора: {cleaned}"
-                    ),
-                },
-            ]
-            reply = await self._llm.complete(
-                messages,
-                tools=_NOTE_TOOLS,
-                use_web_search=False,
-                use_knowledge=False,
-            )
-            for call in reply.tool_calls:
-                if call.name == "save_note":
-                    raw_summary = call.arguments.get("summary")
-                    if isinstance(raw_summary, str) and raw_summary.strip():
-                        summary = raw_summary.strip()
-                    event_date = _parse_optional_date(call.arguments.get("event_date"))
-                    event_time = _parse_optional_time(call.arguments.get("event_time"))
-                    break
-        except LlmClientError as exc:
-            logger.warning("Note LLM parsing unavailable, saving raw text: {}", exc)
+        if summary is None:
+            msg = "LLM did not invoke `save_note` with a valid non-empty summary"
+            raise LlmClientError(msg)
 
-        expires_at: datetime | None = None
         if event_date is not None:
             end_of_day_local = datetime.combine(
                 event_date,
@@ -160,6 +156,8 @@ class NoteService:
                 tzinfo=self._settings.tz,
             )
             expires_at = end_of_day_local.astimezone(UTC)
+        else:
+            expires_at = local_now.astimezone(UTC) + timedelta(days=_UNDATED_NOTE_TTL_DAYS)
 
         repo = SunshineRepository(session)
         return await repo.create_note(

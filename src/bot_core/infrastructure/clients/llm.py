@@ -8,8 +8,7 @@ Responsibility:
 Invariants:
     - Never overrides model generation parameters (`temperature`, `top_p`, etc.) so
       OpenWebUI workspace model defaults remain the single source of truth.
-    - When `enable_web_search` is True on a call, passes `features.web_search=True`
-      and `params.function_calling="legacy"` per OpenWebUI stateless API contract.
+    - Native OpenAI-compatible function calling via `tools` and `tool_choice="auto"`.
     - Multimodal image attachments validate image magic bytes deterministically
       (JPEG/PNG/WebP/GIF) and fail fast on unsupported or empty payloads.
     - Zero `Any` annotations; uses explicit recursive JSON value type aliases.
@@ -18,8 +17,7 @@ Dependencies:
     base64, http, json, typing, dataclasses, httpx, pydantic, bot_core.domain.exceptions.
 
 Extension Point:
-    Attach OpenWebUI `files` (`Knowledge` collections) via `knowledge_collection_id`
-    or add new OpenAI tool schemas in application services.
+    Add new OpenAI-compatible tool schemas in application services.
 """
 
 from __future__ import annotations
@@ -195,22 +193,18 @@ class OpenWebUiClient:
         api_key: SecretStr,
         model: str,
         timeout_sec: float = 120.0,
-        knowledge_collection_id: str = "",
     ) -> None:
         self._http = http_client
         self._base_url = base_url
         self._api_key = api_key
         self._model = model
         self._timeout_sec = timeout_sec
-        self._knowledge_collection_id = knowledge_collection_id.strip()
 
     async def complete(
         self,
         messages: list[ChatMessage],
         *,
         tools: Sequence[ToolSchema] | None = None,
-        use_web_search: bool = False,
-        use_knowledge: bool = False,
         reasoning_effort: str | None = None,
         temperature: float | None = None,
     ) -> LlmResponse:
@@ -226,18 +220,6 @@ class OpenWebUiClient:
             payload["reasoning_effort"] = reasoning_effort.strip()
         if temperature is not None:
             payload["temperature"] = temperature
-
-        features: dict[str, JsonValue] = {}
-        if use_web_search:
-            features["web_search"] = True
-        if features:
-            payload["features"] = features
-
-        if use_knowledge and self._knowledge_collection_id:
-            payload["files"] = [{"type": "collection", "id": self._knowledge_collection_id}]
-
-        if use_web_search or (use_knowledge and self._knowledge_collection_id):
-            payload["params"] = {"function_calling": "legacy"}
 
         headers = {
             "Authorization": f"Bearer {self._api_key.get_secret_value()}",

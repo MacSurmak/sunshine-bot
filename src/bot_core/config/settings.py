@@ -137,9 +137,7 @@ class LlmSettings(_StrictModel):
     model: str = Field(min_length=1)
     timeout_sec: int = Field(ge=10, le=300)
     max_tool_steps: int = Field(ge=2, le=16)
-    enable_web_search: bool
     searxng_url: str = ""
-    knowledge_collection_id: str
 
 
 class DigestSlotSettings(_StrictModel):
