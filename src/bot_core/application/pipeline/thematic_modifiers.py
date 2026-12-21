@@ -267,6 +267,26 @@ def _merge_adjacent_resolved_stops(resolved: list[_ResolvedStop]) -> list[_Resol
     return merged
 
 
+
+def _build_slideshow_caption(
+    selected: tuple[tuple[ImmichAsset, bytes], ...],
+    place_label: str,
+) -> str:
+    """Builds a concise Russian date/time/place footer caption for a multi-photo slideshow."""
+    parts: list[str] = []
+    first_date = next((asset.shot_date for asset, _ in selected if asset.shot_date is not None), None)
+    if first_date is not None:
+        parts.append(first_date.strftime("%d.%m.%Y"))
+    times = sorted(asset.shot_at for asset, _ in selected if asset.shot_at is not None)
+    if times:
+        start_s = times[0].strftime("%H:%M")
+        end_s = times[-1].strftime("%H:%M")
+        parts.append(start_s if start_s == end_s else f"{start_s}–{end_s}")
+    if place_label:
+        parts.append(place_label)
+    return " · ".join(parts)
+
+
 def _format_resolved_stop(stop: _ResolvedStop) -> str:
     """Formats one stop as `HH:MM-HH:MM: Place (N photos)` without raw coordinates."""
     time_part = ""
@@ -761,7 +781,12 @@ class ImmichMemoryModifier:
             RichSection(
                 section_id=self.id,
                 title=f"Фото из общего альбома ({len(media_assets)} шт., {place_label if place_label else 'Immich'})",
-                blocks=(build_photo_or_slideshow_block(media_assets),),
+                blocks=(
+                    build_photo_or_slideshow_block(
+                        media_assets,
+                        slideshow_caption=_build_slideshow_caption(selected, place_label),
+                    ),
+                ),
             ),
         )
         if anchor_lat is not None and anchor_lon is not None and place_label:

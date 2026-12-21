@@ -14,6 +14,7 @@ import httpx
 import pytest
 from aiogram.types import (
     InputRichBlockDetails,
+    InputRichBlockDivider,
     InputRichBlockMap,
     InputRichBlockParagraph,
     InputRichBlockPhoto,
@@ -242,9 +243,12 @@ def test_rich_builder_converts_html_expands_inline_sections_and_builds_all_block
         (
             MediaAsset("a1", b"\xff\xd8\xffJPEG1", "Кадр 1", "a1.jpg", "immich_memory"),
             MediaAsset("a2", b"\xff\xd8\xffJPEG2", "Кадр 2", "a2.jpg", "immich_memory"),
-        )
+        ),
+        slideshow_caption="14.09.2025 · 13:15–22:40 · Москва",
     )
     assert isinstance(carousel, InputRichBlockSlideshow)
+    assert carousel.caption is not None
+    assert carousel.caption.text == "14.09.2025 · 13:15–22:40 · Москва"
 
     details = build_details_block(
         summary="Подробнее о статье",
@@ -259,18 +263,28 @@ def test_rich_builder_converts_html_expands_inline_sections_and_builds_all_block
     )
     composer_text = (
         "<b>Доброе утро!</b>\n\n"
+        "В другом городе сегодня прохладно.\n\n"
+        "Вспоминал нашу прогулку.\n\n"
         "[[section:immich_memory]]\n\n"
         "А теперь перенесёмся в Рейкьявик.\n\n"
         "[[section:world_city]]\n\n"
-        "[[section:nonexistent_id]]"
+        "[[section:nonexistent_id]]\n\n"
+        "Обнимаю крепко."
     )
     rich_msg = build_rich_digest(composer_text, sections)
     block_types = [type(b) for b in rich_msg.blocks]
     assert block_types == [
         InputRichBlockParagraph,
+        InputRichBlockParagraph,
+        InputRichBlockDivider,
+        InputRichBlockParagraph,
         InputRichBlockSlideshow,
+        InputRichBlockDivider,
         InputRichBlockParagraph,
         InputRichBlockMap,
+        InputRichBlockDivider,
+        InputRichBlockParagraph,
+        InputRichBlockDivider,
         InputRichBlockDetails,
     ]
     plain = strip_section_markers(composer_text)
