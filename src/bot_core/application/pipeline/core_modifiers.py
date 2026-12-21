@@ -7,7 +7,8 @@ Responsibility:
     - `NotesModifier` (`notes`): loads active DB `ContextNote` reminders -> `COMPOSER_BRIEFS`.
     - `WeatherModifier` (`weather_today` / `weather_tomorrow`): consumes `GEO_TARGETS`,
       collects equal weather + AQI + daylight + 30-year ERA5 climate norm + Kp ->
-      `WEATHER_REPORTS`, `COMPOSER_BRIEFS`, and `RICH_SECTIONS` (`weather_table`).
+      `WEATHER_REPORTS` and `COMPOSER_BRIEFS` (so the composer weaves all figures
+      and climate norms organically into the letter without a raw table interrupting flow).
 
 Invariants:
     - Strictly implements `ModifierAdapter[PipelineContext]` with zero hidden flags.
@@ -31,15 +32,12 @@ from bot_core.application.city_telemetry import collect_unified_weather_context
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
-    RICH_SECTIONS,
     WEATHER_REPORTS,
     ComposerBrief,
     GeoTarget,
-    RichSection,
 )
 from bot_core.application.pipeline.bus import ArtifactKey, ArtifactPayload
 from bot_core.application.pipeline.context import PipelineContext
-from bot_core.application.pipeline.rich_builder import build_weather_table_block
 from bot_core.domain.formatting import WEEKDAYS_RU, format_russian_date
 from bot_core.domain.sunshine import ContextNote
 from bot_core.infrastructure.clients.geo import GeoTelemetryClient
@@ -57,7 +55,9 @@ def _format_notes_brief(notes: list[ContextNote]) -> str:
     for note in notes:
         when_parts: list[str] = []
         if note.event_date is not None:
-            when_parts.append(f"{format_russian_date(note.event_date)} ({WEEKDAYS_RU[note.event_date.weekday()]})")
+            when_parts.append(
+                f"{format_russian_date(note.event_date)} ({WEEKDAYS_RU[note.event_date.weekday()]})"
+            )
         if note.event_time is not None:
             when_parts.append(note.event_time.strftime("%H:%M"))
         when_label = f" ({', '.join(when_parts)})" if when_parts else ""
@@ -140,7 +140,7 @@ class NotesModifier:
 
 
 class WeatherModifier:
-    """Consumes `GEO_TARGETS` and publishes equal weather telemetry plus a Rich Table."""
+    """Consumes `GEO_TARGETS` and publishes equal weather telemetry into `COMPOSER_BRIEFS`."""
 
     def __init__(
         self,
@@ -165,7 +165,7 @@ class WeatherModifier:
 
     @property
     def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (WEATHER_REPORTS, COMPOSER_BRIEFS, RICH_SECTIONS)
+        return (WEATHER_REPORTS, COMPOSER_BRIEFS)
 
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
@@ -206,21 +206,5 @@ class WeatherModifier:
                     body="\n".join(prompt_lines),
                     summary_label=f"{self.title_ru} ({total_cities})",
                     priority=_PRIORITY_WEATHER,
-                ),
-            )
-
-        if reports:
-            table_caption = (
-                "Прогноз на завтра и отклонение от 30-летней нормы"
-                if self._forecast_tomorrow
-                else "Погода сейчас и отклонение от 30-летней нормы"
-            )
-            table_block = build_weather_table_block(reports, caption=table_caption)
-            ctx.bus.publish(
-                RICH_SECTIONS,
-                RichSection(
-                    section_id="weather_table",
-                    title="Компактная таблица погоды и климатической нормы по городам",
-                    blocks=(table_block,),
                 ),
             )

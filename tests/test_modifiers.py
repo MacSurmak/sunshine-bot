@@ -33,9 +33,10 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from PIL import Image
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 
 from bot_core.application.city_telemetry import UnifiedCityTelemetry, UnifiedWeatherContext
+from bot_core.application.digest_trace import ProgressCallback
 from bot_core.application.pipeline import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
@@ -50,6 +51,13 @@ from bot_core.application.pipeline import (
     WeatherReport,
     parse_digest_history,
     run_modifier_dag,
+)
+from bot_core.application.pipeline.subagent import SubagentSpec
+from bot_core.application.pipeline.subagent_tools import (
+    EarthScienceSubagentOutput,
+    HistorySubagentOutput,
+    ImmichMemorySubagentOutput,
+    WorldCitySubagentOutput,
 )
 from bot_core.application.pipeline.thematic_modifiers import (
     EarthNewsModifier,
@@ -72,6 +80,81 @@ from bot_core.infrastructure.clients.modifiers import (
     HistoricalDayWeather,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
+from bot_core.infrastructure.clients.openalex import OpenAlexClient, OpenAlexPaper
+
+
+def _make_mock_openalex() -> OpenAlexClient:
+    paper = OpenAlexPaper(
+        openalex_id="W123456789",
+        doi="10.1038/s41561-026-00001-x",
+        doi_url="https://doi.org/10.1038/s41561-026-00001-x",
+        title="Arctic permafrost thaw rates under late-Holocene warming",
+        publication_date="2026-11-12",
+        journal="Nature Geoscience",
+        authors=("A. Researcher", "B. Geographer"),
+        cited_by_count=42,
+        oa_url="",
+        abstract="Satellite interferometry across 120 basins shows 14% faster thaw.",
+    )
+    client = MagicMock(spec=OpenAlexClient)
+    client.search_papers = AsyncMock(return_value=(paper,))
+    client.fetch_paper_by_doi = AsyncMock(return_value=paper)
+    return client
+
+
+def _make_stub_subagent() -> SubagentRunner:
+    async def _fake_run(
+        spec: SubagentSpec,
+        *,
+        user_prompt: str,
+        images: tuple[bytes, ...] = (),
+        on_step: ProgressCallback | None = None,
+    ) -> BaseModel:
+        _ = (user_prompt, images, on_step)
+        if spec.name == "world_city":
+            return WorldCitySubagentOutput(
+                russian_name="Киров",
+                region_ru="Кировская область, Россия",
+                brief_summary="Город на реке Вятке с хвойными лесами и холмистым рельефом.",
+                details_title="Подробнее о Кирове",
+                details_paragraphs=("Киров расположен на высоком берегу Вятки.",),
+                source_label="",
+                source_url="",
+            )
+        if spec.name == "immich_memory":
+            return ImmichMemorySubagentOutput(
+                day_narrative_brief="Тёплый летний день у воды и прогулка по набережной.",
+                notable_details=("мягкий вечерний свет",),
+                photo_captions=("Прогулка по набережной",),
+            )
+        if spec.name == "earth_science":
+            if spec.tools:
+                await spec.tools[0].handler({"query": "permafrost"})
+            return EarthScienceSubagentOutput(
+                paper_doi="10.1038/s41561-026-00001-x",
+                title_ru="Ускорение таяния арктической мерзлоты",
+                journal="Nature Geoscience",
+                publication_date="2026-11-12",
+                brief_summary="Спутниковая интерферометрия по 120 бассейнам показала ускорение на 14%.",
+                details_title="Методы и выводы исследования мерзлоты",
+                methods_paragraph="Спутниковая интерферометрия InSAR по 120 арктическим бассейнам.",
+                results_paragraph="Скорость просадки грунта выросла на 14% за последнее десятилетие.",
+                conclusions_paragraph="Локальный гидрологический дренаж усиливает деградацию мерзлоты.",
+            )
+        return HistorySubagentOutput(
+            year=1895,
+            event_key="1895_polar_expedition",
+            event_title_ru="Экспедиция к северным широтам",
+            brief_summary="Историческая экспедиция зафиксировала новые данные о течениях.",
+            details_title="Подробнее об экспедиции 1895 года",
+            details_paragraphs=("Маршрут пролегал через Баренцево море.",),
+            source_label="",
+            source_url="",
+        )
+
+    runner = MagicMock(spec=SubagentRunner)
+    runner.run = AsyncMock(side_effect=_fake_run)
+    return runner
 
 
 def _make_ctx(
@@ -84,7 +167,7 @@ def _make_ctx(
         slot_label="Утренний",
         reference_local_dt=datetime(target_date.year, target_date.month, target_date.day, 9, 0),
         bus=ArtifactBus(),
-        subagent=MagicMock(spec=SubagentRunner),
+        subagent=_make_stub_subagent(),
         history=parse_digest_history(recent_blobs or []),
         session_factory=MagicMock(),
     )
@@ -175,7 +258,7 @@ async def test_registry_selects_2_to_3_modifiers_with_antirepeat_and_runs_dag() 
     registry = ModifierRegistry(
         [
             WorldCityModifier(world_cities=catalog),
-            EarthNewsModifier(),
+            EarthNewsModifier(openalex_client=_make_mock_openalex()),
             ThisDayInHistoryModifier(),
         ]
     )
@@ -515,7 +598,7 @@ async def test_immich_memory_modifier_enriches_emits_rich_photo_and_avoids_repea
     briefs = ctx.bus.get(COMPOSER_BRIEFS)
     assert len(briefs) == 1
     assert "14 июля 2024" in briefs[0].body
-    assert "19:15" in briefs[0].body
+    assert "19:15" in media[0].caption
     assert "Парк Горького & Набережная, Якиманка" in briefs[0].body
     assert "+21.4°C" in briefs[0].body
     assert "55.7298" not in briefs[0].body
@@ -650,13 +733,14 @@ async def test_world_city_modifier_passes_low_elevation_and_emits_map_section() 
 
     briefs = ctx.bus.get(COMPOSER_BRIEFS)
     assert len(briefs) == 1
-    assert "высота: 150 м" in briefs[0].body
+    assert "высота 150 м" in briefs[0].body
     sections = ctx.bus.get(RICH_SECTIONS)
     assert len(sections) == 1
     assert sections[0].section_id == "world_city"
+    assert len(sections[0].blocks) == 2
     targets = ctx.bus.get(GEO_TARGETS)
     assert len(targets) == 1
-    assert targets[0].label == "Kirov"
+    assert targets[0].label == "Киров"
 
 
 @pytest.mark.asyncio
