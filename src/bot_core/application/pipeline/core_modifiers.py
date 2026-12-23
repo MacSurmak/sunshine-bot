@@ -45,8 +45,31 @@ from bot_core.infrastructure.clients.modifiers import ClimateAnomalyClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 
+_PRIORITY_NICKNAME: Final[int] = 1
 _PRIORITY_WEATHER: Final[int] = 10
 _PRIORITY_NOTES: Final[int] = 90
+
+_NICKNAME_GUIDANCE: Final[str] = (
+    "Сначала вызови инструмент `get_nickname_candidates` и выбери одно простое, тёплое, "
+    "уютное, милое или чуть забавное предметное русское существительное из живого "
+    "повседневного мира (избегай научной терминологии, книжного пафоса, абстракций и "
+    "сухой официальной лексики). В `submit_digest` передай `base_word` точно как в "
+    "списке, а `display_word` — строго существительное в его природном роде: по умолчанию "
+    "оставляй естественную исходную форму и смягчай уменьшительным суффиксом только если "
+    "исходная форма звучит слишком грубо, тяжеловесно или нелепо; не добавляй "
+    "автоматически притяжательные местоимения. Вплети обращение через `<b>...</b>` в "
+    "первое приветственное предложение и один раз естественно перекликнись с ним в тексте."
+)
+
+_WEATHER_GUIDANCE: Final[str] = (
+    "Указания по погоде: автор находится в том же текущем городе, что и адресат — говори "
+    "о текущем месте изнутри, а советы по одежде давай строго для текущего "
+    "местонахождения; отслеживаемые города вынеси отдельным коротким абзацем как контраст "
+    "без советов по одежде; погоду дополнительных мест из сводок вплетай внутрь их "
+    "смысловых абзацев; климатическую норму, отклонение, воздух, давление, ветер, "
+    "влажность, световой день и магнитосферу упоминай только когда они примечательны или "
+    "влияют на комфорт; ноль градусов пиши без знака плюс."
+)
 
 
 def _format_notes_brief(notes: list[ContextNote]) -> str:
@@ -63,6 +86,38 @@ def _format_notes_brief(notes: list[ContextNote]) -> str:
         when_label = f" ({', '.join(when_parts)})" if when_parts else ""
         lines.append(f"- {note.summary}{when_label}")
     return "\n".join(lines)
+
+
+class NicknameModifier:
+    """Activates blind nickname selection and injects general selection rules into context."""
+
+    @property
+    def id(self) -> str:
+        return "nickname"
+
+    @property
+    def title_ru(self) -> str:
+        return "Прозвище дня"
+
+    @property
+    def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
+        return (COMPOSER_BRIEFS,)
+
+    @property
+    def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
+        return ()
+
+    async def run(self, ctx: PipelineContext) -> None:
+        ctx.bus.publish(
+            COMPOSER_BRIEFS,
+            ComposerBrief(
+                modifier_id=self.id,
+                heading="Выбор прозвища",
+                body=_NICKNAME_GUIDANCE,
+                summary_label="прозвище",
+                priority=_PRIORITY_NICKNAME,
+            ),
+        )
 
 
 class SavedPlacesModifier:
@@ -202,7 +257,7 @@ class WeatherModifier:
                 ComposerBrief(
                     modifier_id=self.id,
                     heading=horizon,
-                    body="\n".join(prompt_lines),
+                    body=_WEATHER_GUIDANCE + "\n" + "\n".join(prompt_lines),
                     summary_label=f"{self.title_ru} ({total_cities})",
                     priority=_PRIORITY_WEATHER,
                 ),

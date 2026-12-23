@@ -188,12 +188,7 @@ def build_rich_digest(
         if before_paras:
             if after_section:
                 _append_divider_if_needed(blocks)
-            if is_valid_section and len(before_paras) > 1:
-                blocks.extend(before_paras[:-1])
-                _append_divider_if_needed(blocks)
-                blocks.append(before_paras[-1])
-            else:
-                blocks.extend(before_paras)
+            blocks.extend(before_paras)
             after_section = False
 
         if is_valid_section and section is not None:

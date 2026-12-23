@@ -147,17 +147,33 @@ class DigestSlotSettings(_StrictModel):
     label: str = Field(min_length=1, max_length=64)
     hour: int = Field(ge=0, le=23)
     minute: int = Field(ge=0, le=59)
+    window_end_hour: int | None = Field(default=None, ge=0, le=23)
+    window_end_minute: int | None = Field(default=None, ge=0, le=59)
     required: tuple[str, ...] = ()
     random_pool: tuple[str, ...] = ()
     random_min: int = Field(default=0, ge=0, le=20)
     random_max: int = Field(default=0, ge=0, le=20)
     exclude_same_day_from: tuple[str, ...] = ()
 
+    @property
+    def has_random_window(self) -> bool:
+        """True when this slot schedules at a random minute inside `[start, window_end]`."""
+        return self.window_end_hour is not None and self.window_end_minute is not None
+
     @model_validator(mode="after")
     def _validate_random_bounds(self) -> DigestSlotSettings:
         if self.random_min > self.random_max:
             msg = f"Slot '{self.id}': random_min ({self.random_min}) > random_max ({self.random_max})"
             raise ValueError(msg)
+        if (self.window_end_hour is None) != (self.window_end_minute is None):
+            msg = f"Slot '{self.id}': set both window_end_hour and window_end_minute, or omit both"
+            raise ValueError(msg)
+        if self.window_end_hour is not None and self.window_end_minute is not None:
+            start_min = self.hour * 60 + self.minute
+            end_min = self.window_end_hour * 60 + self.window_end_minute
+            if end_min <= start_min:
+                msg = f"Slot '{self.id}': window_end must be strictly after start time"
+                raise ValueError(msg)
         return self
 
 

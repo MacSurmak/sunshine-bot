@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -27,7 +27,11 @@ from aiogram.types import (
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
-from bot_core.application.digest_service import DigestService, _validate_submitted_digest
+from bot_core.application.digest_service import (
+    DigestService,
+    _build_composer_tools,
+    _validate_submitted_digest,
+)
 from bot_core.application.digest_trace import (
     DigestTraceRecorder,
     ProgressCallback,
@@ -111,6 +115,7 @@ from bot_core.infrastructure.clients.openweather import OpenWeatherClient, Weath
 from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import LexiconRegistry
+from bot_core.main import _pick_random_slot_time
 from bot_core.presentation.callbacks import TestBuilderCb as BuilderCb
 from bot_core.presentation.handlers.sunshine import (
     cb_test_builder_random,
@@ -276,7 +281,6 @@ def test_rich_builder_converts_html_expands_inline_sections_and_builds_all_block
     assert block_types == [
         InputRichBlockParagraph,
         InputRichBlockParagraph,
-        InputRichBlockDivider,
         InputRichBlockParagraph,
         InputRichBlockSlideshow,
         InputRichBlockDivider,
@@ -992,6 +996,7 @@ def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
     submitted, err = _validate_submitted_digest(
         arguments={"base_word": "микрочип", "display_word": "микрочипчик", "html_text": bad_text},
         offered_sources=offered,
+        include_nickname=True,
     )
     assert submitted is None
     assert "gender slip" in err.lower()
@@ -1003,6 +1008,68 @@ def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
     submitted_ok, err_ok = _validate_submitted_digest(
         arguments={"base_word": "микрочип", "display_word": "микрочипчик", "html_text": good_text},
         offered_sources=offered,
+        include_nickname=True,
     )
     assert submitted_ok is not None
     assert err_ok == ""
+
+    plain_ok, plain_err = _validate_submitted_digest(
+        arguments={"html_text": good_text},
+        offered_sources={},
+        include_nickname=False,
+    )
+    assert plain_ok is not None
+    assert plain_ok.base_word == ""
+    assert plain_ok.word_source == "none"
+    assert plain_err == ""
+
+
+def test_random_window_slot_settings_and_picker() -> None:
+    """DigestSlotSettings validates random windows and _pick_random_slot_time stays in bounds."""
+    plain_tools = _build_composer_tools(include_nickname=False)
+    assert len(plain_tools) == 1
+    assert plain_tools[0]["function"]["name"] == "submit_digest"
+
+    nick_tools = _build_composer_tools(include_nickname=True)
+    assert len(nick_tools) == 2
+
+    slot = DigestSlotSettings(
+        id="day_1",
+        label="Дневной выпуск",
+        hour=12,
+        minute=0,
+        window_end_hour=14,
+        window_end_minute=30,
+        required=(),
+        random_pool=("immich_memory",),
+        random_min=1,
+        random_max=1,
+    )
+    assert slot.has_random_window is True
+
+    early = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    picked = _pick_random_slot_time(slot, now_local=early)
+    assert picked is not None
+    assert datetime(2026, 12, 23, 12, 0, tzinfo=UTC) <= picked <= datetime(2026, 12, 23, 14, 30, tzinfo=UTC)
+
+    late = datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
+    assert _pick_random_slot_time(slot, now_local=late) is None
+
+    with pytest.raises(ValidationError):
+        DigestSlotSettings(
+            id="bad_partial",
+            label="Bad",
+            hour=12,
+            minute=0,
+            window_end_hour=14,
+        )
+
+    with pytest.raises(ValidationError):
+        DigestSlotSettings(
+            id="bad_order",
+            label="Bad",
+            hour=14,
+            minute=30,
+            window_end_hour=12,
+            window_end_minute=0,
+        )

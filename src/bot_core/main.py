@@ -32,9 +32,11 @@ Extension Point:
 from __future__ import annotations
 
 import asyncio
+import secrets
 import signal
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 
@@ -50,6 +52,7 @@ from bot_core.application.broadcast import BroadcastService
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
 from bot_core.application.pipeline.core_modifiers import (
+    NicknameModifier,
     NotesModifier,
     SavedPlacesModifier,
     WeatherModifier,
@@ -63,7 +66,7 @@ from bot_core.application.pipeline.thematic_modifiers import (
     WorldCityModifier,
 )
 from bot_core.bootstrap import build_bot, resolve_locales_dir, resolve_prompts_dir
-from bot_core.config.settings import Settings, load_settings
+from bot_core.config.settings import DigestSlotSettings, Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
 from bot_core.infrastructure.clients.geo import (
     GeoTelemetryClient,
@@ -224,6 +227,7 @@ def _build_modifier_registry(
     """Registers all active v3.0 DAG modifier adapters based on live configuration."""
     registry = ModifierRegistry(
         [
+            NicknameModifier(),
             SavedPlacesModifier(),
             NotesModifier(),
             WeatherModifier(
@@ -380,6 +384,107 @@ def _build_dispatcher(
     return dp
 
 
+def _pick_random_slot_time(slot: DigestSlotSettings, *, now_local: datetime) -> datetime | None:
+    """Picks a cryptographically random run time within `[start, window_end]` today."""
+    if slot.window_end_hour is None or slot.window_end_minute is None:
+        return None
+    start_dt = now_local.replace(hour=slot.hour, minute=slot.minute, second=0, microsecond=0)
+    end_dt = now_local.replace(
+        hour=slot.window_end_hour,
+        minute=slot.window_end_minute,
+        second=0,
+        microsecond=0,
+    )
+    if now_local >= end_dt:
+        return None
+    effective_start = max(start_dt, now_local + timedelta(minutes=1))
+    if effective_start >= end_dt:
+        return None
+    span_seconds = int((end_dt - effective_start).total_seconds())
+    return effective_start + timedelta(seconds=secrets.randbelow(span_seconds + 1))
+
+
+def _schedule_today_random_slots(
+    *,
+    scheduler_manager: SchedulerManager,
+    random_slots: tuple[DigestSlotSettings, ...],
+    settings: Settings,
+    digest_service: DigestService,
+) -> None:
+    """Schedules one-shot date jobs for all remaining random-window slots today."""
+    now_local = datetime.now(settings.tz)
+    planned: list[str] = []
+    for slot in random_slots:
+        run_dt = _pick_random_slot_time(slot, now_local=now_local)
+        if run_dt is None:
+            continue
+        scheduler_manager.add_date_job(
+            partial(digest_service.run_scheduled_digest, slot.id),
+            job_id=f"digest_{slot.id}",
+            run_date=run_dt,
+        )
+        planned.append(f"{slot.id} {run_dt.strftime('%H:%M')}")
+    if planned:
+        logger.info(
+            "Planned today's random-window digests ({}): {}",
+            settings.app.timezone,
+            ", ".join(planned),
+        )
+
+
+def _schedule_digest_slots(
+    *,
+    scheduler_manager: SchedulerManager,
+    settings: Settings,
+    digest_service: DigestService,
+) -> None:
+    """Registers fixed cron slots and a daily 00:05 planner for random-window slots."""
+    fixed_labels: list[str] = []
+    random_slots: list[DigestSlotSettings] = []
+    for slot in settings.digest.slots:
+        if slot.has_random_window:
+            random_slots.append(slot)
+            continue
+        scheduler_manager.add_cron_job(
+            partial(digest_service.run_scheduled_digest, slot.id),
+            job_id=f"digest_{slot.id}",
+            hour=str(slot.hour),
+            minute=str(slot.minute),
+        )
+        fixed_labels.append(f"{slot.id} {slot.hour:02d}:{slot.minute:02d}")
+
+    if fixed_labels:
+        logger.info(
+            "Scheduled fixed digest crons ({}): {}",
+            settings.app.timezone,
+            ", ".join(fixed_labels),
+        )
+
+    if random_slots:
+        frozen_random = tuple(random_slots)
+
+        async def _daily_random_planner() -> None:
+            _schedule_today_random_slots(
+                scheduler_manager=scheduler_manager,
+                random_slots=frozen_random,
+                settings=settings,
+                digest_service=digest_service,
+            )
+
+        scheduler_manager.add_cron_job(
+            _daily_random_planner,
+            job_id="digest_random_window_planner",
+            hour="0",
+            minute="5",
+        )
+        _schedule_today_random_slots(
+            scheduler_manager=scheduler_manager,
+            random_slots=frozen_random,
+            settings=settings,
+            digest_service=digest_service,
+        )
+
+
 async def run_bot(settings: Settings) -> None:
     """Bootstraps all dependencies and runs the bot until shutdown."""
     configure_logging(settings.app.log_level, log_file=settings.app.log_file)
@@ -456,21 +561,12 @@ async def run_bot(settings: Settings) -> None:
     scheduler_manager: SchedulerManager | None = None
     if settings.scheduler.enabled and not settings.scheduler.standalone_mode:
         scheduler_manager = SchedulerManager(settings.tz)
-        scheduled_labels: list[str] = []
-        for slot in settings.digest.slots:
-            scheduler_manager.add_cron_job(
-                partial(sunshine.digest_service.run_scheduled_digest, slot.id),
-                job_id=f"digest_{slot.id}",
-                hour=str(slot.hour),
-                minute=str(slot.minute),
-            )
-            scheduled_labels.append(f"{slot.id} {slot.hour:02d}:{slot.minute:02d}")
-        scheduler_manager.start()
-        logger.info(
-            "Scheduled digest crons ({}): {}",
-            settings.app.timezone,
-            ", ".join(scheduled_labels),
+        _schedule_digest_slots(
+            scheduler_manager=scheduler_manager,
+            settings=settings,
+            digest_service=sunshine.digest_service,
         )
+        scheduler_manager.start()
 
     stop_event = asyncio.Event()
     _install_signal_handlers(stop_event)
