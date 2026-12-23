@@ -162,6 +162,7 @@ class SamplerConfig:
     taste_pool_size: int
     taste_count: int
     taste_temperature: float
+    explore_top_k: int
     explore_pool_size: int
     explore_count: int
     explore_temperature: float
@@ -202,14 +203,14 @@ def make_sampler_config(
     """Creates canonical v3.1 hyperparameters scaled to the requested shortlist split."""
     pool_size = max(80, max(taste_count, explore_count) * 4)
     return SamplerConfig(
-        prior_weight=0.80,
-        prior_floor_ratio=0.35,
+        prior_weight=1.60,
+        prior_floor_ratio=0.40,
         prior_decay_reactions=30.0,
-        like_weight=1.10,
-        dislike_weight=1.20,
-        familiarity_weight=0.35,
+        like_weight=1.25,
+        dislike_weight=1.30,
+        familiarity_weight=0.40,
         repulsion_weight=1.40,
-        form_penalty_weight=1.00,
+        form_penalty_weight=1.10,
         tau_like_days=45.0,
         tau_dislike_days=90.0,
         tau_repulsion_days=14.0,
@@ -217,9 +218,10 @@ def make_sampler_config(
         taste_pool_size=pool_size,
         taste_count=taste_count,
         taste_temperature=0.35,
+        explore_top_k=max(2500, pool_size * 10),
         explore_pool_size=pool_size,
         explore_count=explore_count,
-        explore_temperature=0.85,
+        explore_temperature=0.45,
         lambda_mmr=0.45,
     )
 
@@ -479,7 +481,7 @@ def sample_blind_shortlist(
         raise SamplerError(msg)
 
     selected_taste: list[int] = []
-    if state.likes:
+    if cfg.taste_count > 0:
         taste_domain = _truncate_top_k(eligible_idx, taste_logits, cfg.taste_top_k)
         taste_pool = _softmax_sample_pool(
             taste_domain,
@@ -502,8 +504,9 @@ def sample_blind_shortlist(
     for idx in selected_taste:
         explore_mask[idx] = False
     explore_idx = np.flatnonzero(explore_mask)
+    explore_domain = _truncate_top_k(explore_idx, base_logits, cfg.explore_top_k)
     explore_pool = _softmax_sample_pool(
-        explore_idx,
+        explore_domain,
         base_logits,
         cfg.explore_pool_size,
         cfg.explore_temperature,

@@ -9,17 +9,18 @@ Responsibility:
     deleted or overwritten.
 
 Invariants:
-    - Ephemeral active navigation screen message IDs are persisted in AOF-backed
-      internal Redis (`ui:screen:{chat_id}`) as plain integer strings.
-    - Per-chat `asyncio.Lock` prevents concurrent updates from spawning duplicate screens.
+    - The single active interactive message per chat is persisted in AOF-backed
+      internal Redis (`ui:screen:{chat_id}`) as `<msg_id>:e` (editable navigation
+      screen) or `<msg_id>:p` (immutable content card or Rich Message).
+    - Per-chat `asyncio.Lock` prevents concurrent updates from spawning duplicate keyboards.
     - Editing in place is used ONLY when a text-only callback originates from the
-      currently active text-only navigation screen (`prev_id is not None` and
-      `source_callback.message.message_id == prev_id`).
+      currently active editable navigation screen (`prev.editable` and
+      `source_callback.message.message_id == prev.message_id`).
     - Retiring a prior screen ALWAYS strips its inline keyboard
       (`edit_message_reply_markup(reply_markup=None)`) and NEVER calls `delete_message`.
-    - Permanent content cards (`send_card`, `send_rich_notice`) do NOT register as the
-      editable navigation screen in Redis, so clicking a button on a card opens the next
-      screen below without ever overwriting or deleting the card.
+    - Permanent content cards (`send_card`) and Rich Messages (`send_rich_notice`) register
+      as `<msg_id>:p`, so their content is never overwritten while their inline buttons are
+      ALWAYS stripped as soon as any subsequent screen, card, command, or digest appears.
     - `TelegramForbiddenError` automatically marks `users.is_active = False` in PostgreSQL.
 
 Dependencies:
@@ -36,6 +37,7 @@ Extension Point:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import Final
 
 from aiogram import Bot
@@ -66,12 +68,37 @@ def _is_media_message(msg: Message) -> bool:
     return bool(msg.photo or msg.document or msg.video or msg.audio or msg.animation)
 
 
-def _parse_screen_id(raw: bytes | str | None) -> int | None:
-    """Parses `<msg_id>` from Redis, failing fast on corrupted non-integer values."""
+_MODE_EDITABLE: Final[str] = "e"
+_MODE_PERMANENT: Final[str] = "p"
+
+
+@dataclass(frozen=True)
+class ActiveScreen:
+    """Tracks the single message in a chat that currently owns an inline keyboard."""
+
+    message_id: int
+    editable: bool
+
+
+def _parse_active_screen(raw: bytes | str | None) -> ActiveScreen | None:
+    """Parses `<msg_id>:<e|p>` (or plain `<msg_id>`) from Redis, failing fast on garbage."""
     if raw is None:
         return None
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-    return int(text)
+    if ":" not in text:
+        return ActiveScreen(message_id=int(text), editable=True)
+    msg_part, mode_part = text.split(":", maxsplit=1)
+    if mode_part == _MODE_EDITABLE:
+        return ActiveScreen(message_id=int(msg_part), editable=True)
+    if mode_part == _MODE_PERMANENT:
+        return ActiveScreen(message_id=int(msg_part), editable=False)
+    msg = f"Invalid active screen mode in Redis: {text!r}"
+    raise ValueError(msg)
+
+
+def _format_active_screen(screen: ActiveScreen) -> str:
+    mode = _MODE_EDITABLE if screen.editable else _MODE_PERMANENT
+    return f"{screen.message_id}:{mode}"
 
 
 class ScreenManager:
@@ -105,18 +132,18 @@ class ScreenManager:
             await repo.set_active(telegram_id, is_active=False)
             await session.commit()
 
-    async def _load_active_screen_id(self, chat_id: int) -> int | None:
-        """Reads the active navigation screen message ID from Redis."""
+    async def _load_active_screen(self, chat_id: int) -> ActiveScreen | None:
+        """Reads the active interactive message metadata from Redis."""
         raw: bytes | str | None = await self._redis.get(RedisKeys.active_screen(chat_id))
-        return _parse_screen_id(raw)
+        return _parse_active_screen(raw)
 
-    async def _save_active_screen_id(self, chat_id: int, msg_id: int | None) -> None:
-        """Persists or clears the active navigation screen message ID in Redis."""
+    async def _save_active_screen(self, chat_id: int, screen: ActiveScreen | None) -> None:
+        """Persists or clears the active interactive message metadata in Redis."""
         key = RedisKeys.active_screen(chat_id)
-        if msg_id is None:
+        if screen is None:
             await self._redis.delete(key)
             return
-        await self._redis.set(key, str(msg_id))
+        await self._redis.set(key, _format_active_screen(screen))
 
     async def _strip_reply_markup(self, chat_id: int, message_id: int) -> None:
         """Removes inline keyboard buttons while preserving the message content in history."""
@@ -333,7 +360,6 @@ class ScreenManager:
         force_new: bool = False,
         photo: str | InputFile | None = None,
         document: str | InputFile | None = None,
-        keep_source_markup: bool = False,
     ) -> Message | None:
         """Renders the single active interactive navigation screen for `chat_id`."""
         if photo is not None and document is not None:
@@ -343,16 +369,18 @@ class ScreenManager:
         has_media = photo is not None or document is not None
 
         async with self._get_lock(chat_id):
-            prev_id = await self._load_active_screen_id(chat_id)
+            prev = await self._load_active_screen(chat_id)
+            prev_id = prev.message_id if prev is not None else None
 
             can_edit = (
                 not force_new
                 and not has_media
-                and prev_id is not None
+                and prev is not None
+                and prev.editable
                 and source_callback is not None
                 and isinstance(source_callback.message, Message)
                 and not _is_media_message(source_callback.message)
-                and source_callback.message.message_id == prev_id
+                and source_callback.message.message_id == prev.message_id
             )
 
             if can_edit and source_callback is not None and isinstance(source_callback.message, Message):
@@ -368,8 +396,7 @@ class ScreenManager:
 
             await self._retire_previous(chat_id, prev_id)
             if (
-                not keep_source_markup
-                and source_callback is not None
+                source_callback is not None
                 and isinstance(source_callback.message, Message)
                 and source_callback.message.message_id != prev_id
             ):
@@ -383,7 +410,12 @@ class ScreenManager:
                 document=document,
             )
             if sent is not None:
-                await self._save_active_screen_id(chat_id, sent.message_id)
+                await self._save_active_screen(
+                    chat_id,
+                    ActiveScreen(message_id=sent.message_id, editable=not has_media),
+                )
+            else:
+                await self._save_active_screen(chat_id, None)
             return sent
 
     async def push_screen(
@@ -414,31 +446,37 @@ class ScreenManager:
         source_callback: CallbackQuery | None = None,
         photo: str | InputFile | None = None,
         document: str | InputFile | None = None,
-        keep_source_markup: bool = False,
     ) -> Message | None:
-        """Sends a permanent content card that will never be overwritten by subsequent navigation screens."""
+        """Sends an immutable content card and tracks its keyboard so future screens strip its buttons."""
         if photo is not None and document is not None:
             msg = "Pass either `photo` or `document` to send_card(), not both"
             raise ValueError(msg)
 
         async with self._get_lock(chat_id):
-            prev_id = await self._load_active_screen_id(chat_id)
+            prev = await self._load_active_screen(chat_id)
+            prev_id = prev.message_id if prev is not None else None
             await self._retire_previous(chat_id, prev_id)
             if (
-                not keep_source_markup
-                and source_callback is not None
+                source_callback is not None
                 and isinstance(source_callback.message, Message)
                 and source_callback.message.message_id != prev_id
             ):
                 await self._retire_previous(chat_id, source_callback.message.message_id)
-            await self._save_active_screen_id(chat_id, None)
-            return await self._send_payload(
+            sent = await self._send_payload(
                 chat_id=chat_id,
                 text=text,
                 reply_markup=reply_markup,
                 photo=photo,
                 document=document,
             )
+            if sent is not None and reply_markup is not None:
+                await self._save_active_screen(
+                    chat_id,
+                    ActiveScreen(message_id=sent.message_id, editable=False),
+                )
+            else:
+                await self._save_active_screen(chat_id, None)
+            return sent
 
     async def send_rich_notice(
         self,
@@ -447,23 +485,36 @@ class ScreenManager:
         rich_message: InputRichMessage,
         reply_markup: InlineKeyboardMarkup | None = None,
     ) -> Message | None:
-        """Sends a native Telegram Bot API 10+ Rich Message without legacy fallback."""
-        try:
-            return await self._bot.send_rich_message(
-                chat_id=chat_id,
-                rich_message=rich_message,
-                reply_markup=reply_markup,
-            )
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after)
-            return await self._bot.send_rich_message(
-                chat_id=chat_id,
-                rich_message=rich_message,
-                reply_markup=reply_markup,
-            )
-        except TelegramForbiddenError:
-            await self._mark_inactive(chat_id)
-            return None
+        """Sends a native Bot API 10+ Rich Message, retiring prior buttons and tracking its own."""
+        async with self._get_lock(chat_id):
+            prev = await self._load_active_screen(chat_id)
+            await self._retire_previous(chat_id, prev.message_id if prev is not None else None)
+            try:
+                sent = await self._bot.send_rich_message(
+                    chat_id=chat_id,
+                    rich_message=rich_message,
+                    reply_markup=reply_markup,
+                )
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after)
+                sent = await self._bot.send_rich_message(
+                    chat_id=chat_id,
+                    rich_message=rich_message,
+                    reply_markup=reply_markup,
+                )
+            except TelegramForbiddenError:
+                await self._mark_inactive(chat_id)
+                await self._save_active_screen(chat_id, None)
+                return None
+
+            if sent is not None and reply_markup is not None:
+                await self._save_active_screen(
+                    chat_id,
+                    ActiveScreen(message_id=sent.message_id, editable=False),
+                )
+            else:
+                await self._save_active_screen(chat_id, None)
+            return sent
 
     async def send_notice(
         self,
@@ -507,24 +558,30 @@ class ScreenManager:
         chat_id: int,
         message_id: int,
         reply_markup: InlineKeyboardMarkup | None = None,
+        only_if_active: bool = False,
     ) -> None:
         """Updates only the inline keyboard of a message (safe for Bot API 10+ Rich Messages)."""
-        try:
-            await self._bot.edit_message_reply_markup(
-                chat_id=chat_id,
-                message_id=message_id,
-                reply_markup=reply_markup,
-            )
-        except TelegramBadRequest as exc:
-            if _NOT_MODIFIED_MARKER not in str(exc).lower():
-                logger.warning(
-                    "Reply markup edit failed for chat_id={} message_id={}: {}",
-                    chat_id,
-                    message_id,
-                    exc,
+        async with self._get_lock(chat_id):
+            if only_if_active:
+                active = await self._load_active_screen(chat_id)
+                if active is None or active.message_id != message_id:
+                    return
+            try:
+                await self._bot.edit_message_reply_markup(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    reply_markup=reply_markup,
                 )
-        except TelegramForbiddenError:
-            await self._mark_inactive(chat_id)
+            except TelegramBadRequest as exc:
+                if _NOT_MODIFIED_MARKER not in str(exc).lower():
+                    logger.warning(
+                        "Reply markup edit failed for chat_id={} message_id={}: {}",
+                        chat_id,
+                        message_id,
+                        exc,
+                    )
+            except TelegramForbiddenError:
+                await self._mark_inactive(chat_id)
 
     def lexicon_for(self, lang: str | None) -> LexiconSchema:
         """Returns the typed LexiconSchema for an explicit language code."""
@@ -570,7 +627,6 @@ class Responder:
         force_new: bool = False,
         photo: str | InputFile | None = None,
         document: str | InputFile | None = None,
-        keep_source_markup: bool = False,
     ) -> Message | None:
         """Renders the active navigation screen (text, photo, or document) for the current chat."""
         return await self._screen_manager.show_screen(
@@ -581,7 +637,6 @@ class Responder:
             force_new=force_new,
             photo=photo,
             document=document,
-            keep_source_markup=keep_source_markup,
         )
 
     async def send_card(
@@ -591,9 +646,8 @@ class Responder:
         reply_markup: InlineKeyboardMarkup | None = None,
         photo: str | InputFile | None = None,
         document: str | InputFile | None = None,
-        keep_source_markup: bool = False,
     ) -> Message | None:
-        """Sends a permanent content card in the current chat without overwriting it later."""
+        """Sends an immutable content card in the current chat without overwriting it later."""
         return await self._screen_manager.send_card(
             chat_id=self._chat_id,
             text=text,
@@ -601,7 +655,6 @@ class Responder:
             source_callback=self._source_callback,
             photo=photo,
             document=document,
-            keep_source_markup=keep_source_markup,
         )
 
     async def send_to(
@@ -635,10 +688,12 @@ class Responder:
         chat_id: int,
         message_id: int,
         reply_markup: InlineKeyboardMarkup | None = None,
+        only_if_active: bool = False,
     ) -> None:
         """Updates only the inline keyboard of a message without altering Rich Message blocks."""
         await self._screen_manager.edit_reply_markup(
             chat_id=chat_id,
             message_id=message_id,
             reply_markup=reply_markup,
+            only_if_active=only_if_active,
         )

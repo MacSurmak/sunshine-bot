@@ -950,6 +950,7 @@ async def cb_digest_reaction(
                     is_admin=delivery.is_admin,
                     reaction_badge=badge,
                 ),
+                only_if_active=delivery.chat_id != user.telegram_id,
             )
     elif isinstance(callback.message, Message):
         await responder.edit_reply_markup(
@@ -1184,7 +1185,6 @@ async def _render_test_builder(
     digest_service: DigestService,
     responder: Responder,
     force_new: bool = False,
-    keep_source_markup: bool = False,
     banner: str | None = None,
 ) -> None:
     """Renders the dynamic modifier checklist keyboard for admin dry-run tests."""
@@ -1200,7 +1200,6 @@ async def _render_test_builder(
             selected_ids=selected,
         ),
         force_new=force_new,
-        keep_source_markup=keep_source_markup,
     )
 
 
@@ -1266,7 +1265,6 @@ async def cb_test_digest_builder(
         state=state,
         digest_service=digest_service,
         responder=responder,
-        keep_source_markup=True,
     )
 
 

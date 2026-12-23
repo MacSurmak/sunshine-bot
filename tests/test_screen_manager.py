@@ -32,7 +32,15 @@ import pytest
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.methods import EditMessageReplyMarkup, EditMessageText, SendMessage
-from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    Chat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputRichBlockDivider,
+    InputRichMessage,
+    Message,
+)
 from redis.asyncio import Redis
 
 from bot_core.domain.enums import UserRole
@@ -108,7 +116,7 @@ async def test_screen_manager_persists_in_redis_across_restart(
     first = await sm_before_restart.show_screen(chat_id=1001, text="Screen 1", force_new=True)
     assert first is not None
     assert first.message_id == _MSG_ID_FIRST
-    assert await fake_redis.get(RedisKeys.active_screen(1001)) == str(_MSG_ID_FIRST)
+    assert await fake_redis.get(RedisKeys.active_screen(1001)) == f"{_MSG_ID_FIRST}:e"
 
     sm_after_restart = ScreenManager(
         bot=mock_bot,
@@ -125,7 +133,7 @@ async def test_screen_manager_persists_in_redis_across_restart(
         reply_markup=None,
     )
     mock_bot.delete_message.assert_not_awaited()
-    assert await fake_redis.get(RedisKeys.active_screen(1001)) == str(_MSG_ID_SECOND)
+    assert await fake_redis.get(RedisKeys.active_screen(1001)) == f"{_MSG_ID_SECOND}:e"
 
 
 @pytest.mark.asyncio
@@ -160,7 +168,7 @@ async def test_screen_manager_serializes_concurrent_updates_per_chat(
         reply_markup=None,
     )
     mock_bot.delete_message.assert_not_awaited()
-    assert await fake_redis.get(RedisKeys.active_screen(1010)) == "102"
+    assert await fake_redis.get(RedisKeys.active_screen(1010)) == "102:e"
 
 
 @pytest.mark.asyncio
@@ -346,16 +354,24 @@ def test_split_html_text_preserves_nested_tags_and_entities() -> None:
 
 
 @pytest.mark.asyncio
-async def test_screen_manager_send_card_is_never_overwritten_on_navigation(
+async def test_screen_manager_send_card_is_never_overwritten_and_retires_on_command(
     db_manager: DatabaseManager,
     fake_redis: Redis,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """send_card clears active_screen so clicking a button on the card strips buttons and opens menu below."""
-    await fake_redis.set(RedisKeys.active_screen(1007), "500")
+    """send_card tracks its keyboard as permanent (:p) so both callbacks and /start strip its buttons."""
+    await fake_redis.set(RedisKeys.active_screen(1007), "500:e")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="Back", callback_data="menu:main")]]
+    )
     mock_bot = MagicMock(spec=Bot)
     mock_bot.send_message = AsyncMock(
-        side_effect=[_make_sent_message(1007, 501), _make_sent_message(1007, 502)]
+        side_effect=[
+            _make_sent_message(1007, 501),
+            _make_sent_message(1007, 502),
+            _make_sent_message(1007, 503),
+            _make_sent_message(1007, 504),
+        ]
     )
     mock_bot.edit_message_text = AsyncMock()
     mock_bot.edit_message_reply_markup = AsyncMock(return_value=True)
@@ -371,29 +387,47 @@ async def test_screen_manager_send_card_is_never_overwritten_on_navigation(
     card_msg = await sm.send_card(
         chat_id=1007,
         text="<b>Погода в Москве</b>",
+        reply_markup=kb,
     )
     assert card_msg is not None
     assert card_msg.message_id == 501
-    assert await fake_redis.get(RedisKeys.active_screen(1007)) is None
+    assert await fake_redis.get(RedisKeys.active_screen(1007)) == "501:p"
     mock_bot.edit_message_reply_markup.assert_awaited_once_with(
         chat_id=1007,
         message_id=500,
         reply_markup=None,
     )
 
+    # 1) Clicking a button on the card strips card buttons and opens menu below (never edits card text)
     cb = MagicMock(spec=CallbackQuery)
     cb.message = _make_sent_message(1007, 501)
-    menu_msg = await sm.show_screen(chat_id=1007, text="Меню погоды", source_callback=cb)
+    menu_msg = await sm.show_screen(chat_id=1007, text="Меню погоды", reply_markup=kb, source_callback=cb)
     assert menu_msg is not None
     assert menu_msg.message_id == 502
     mock_bot.edit_message_text.assert_not_awaited()
-    mock_bot.delete_message.assert_not_awaited()
     mock_bot.edit_message_reply_markup.assert_awaited_with(
         chat_id=1007,
         message_id=501,
         reply_markup=None,
     )
-    assert await fake_redis.get(RedisKeys.active_screen(1007)) == "502"
+    assert await fake_redis.get(RedisKeys.active_screen(1007)) == "502:e"
+
+    # 2) Sending a second card then typing /start (no callback) MUST strip the card's buttons
+    card2 = await sm.send_card(chat_id=1007, text="<b>Ноябрьск</b>", reply_markup=kb)
+    assert card2 is not None
+    assert card2.message_id == 503
+    assert await fake_redis.get(RedisKeys.active_screen(1007)) == "503:p"
+
+    start_msg = await sm.show_screen(chat_id=1007, text="Главное меню", reply_markup=kb, force_new=True)
+    assert start_msg is not None
+    assert start_msg.message_id == 504
+    mock_bot.edit_message_reply_markup.assert_awaited_with(
+        chat_id=1007,
+        message_id=503,
+        reply_markup=None,
+    )
+    mock_bot.delete_message.assert_not_awaited()
+    assert await fake_redis.get(RedisKeys.active_screen(1007)) == "504:e"
 
 
 @pytest.mark.asyncio
@@ -437,21 +471,23 @@ async def test_screen_manager_edit_message_updates_card_in_place_without_touchin
 
 
 @pytest.mark.asyncio
-async def test_screen_manager_keep_source_markup_preserves_digest_buttons(
+async def test_screen_manager_rich_notice_retires_prior_and_is_retired_by_next_screen(
     db_manager: DatabaseManager,
     fake_redis: Redis,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """Opening a new screen with keep_source_markup=True never deletes or strips the clicked digest."""
-    await fake_redis.set(RedisKeys.active_screen(1006), "200")
+    """send_rich_notice strips prior screen buttons and registers itself as :p for future retirement."""
+    await fake_redis.set(RedisKeys.active_screen(1009), "700:e")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="5", callback_data="dr:1:5")]]
+    )
+    rich = InputRichMessage(blocks=[InputRichBlockDivider()])
 
     mock_bot = MagicMock(spec=Bot)
-    mock_bot.delete_message = AsyncMock()
+    mock_bot.send_rich_message = AsyncMock(return_value=_make_sent_message(1009, 701))
+    mock_bot.send_message = AsyncMock(return_value=_make_sent_message(1009, 702))
     mock_bot.edit_message_reply_markup = AsyncMock(return_value=True)
-    mock_bot.send_message = AsyncMock(return_value=_make_sent_message(1006, _MSG_ID_CLEAN))
-
-    digest_cb = MagicMock(spec=CallbackQuery)
-    digest_cb.message = _make_sent_message(1006, 150)
+    mock_bot.delete_message = AsyncMock()
 
     sm = ScreenManager(
         bot=mock_bot,
@@ -460,18 +496,41 @@ async def test_screen_manager_keep_source_markup_preserves_digest_buttons(
         lexicon=test_lexicon,
     )
 
-    sent = await sm.show_screen(
-        chat_id=1006,
-        text="Test builder opened below digest",
-        source_callback=digest_cb,
-        force_new=True,
-        keep_source_markup=True,
-    )
+    sent = await sm.send_rich_notice(chat_id=1009, rich_message=rich, reply_markup=kb)
     assert sent is not None
-    assert sent.message_id == _MSG_ID_CLEAN
-    mock_bot.delete_message.assert_not_awaited()
+    assert sent.message_id == 701
+    assert await fake_redis.get(RedisKeys.active_screen(1009)) == "701:p"
     mock_bot.edit_message_reply_markup.assert_awaited_once_with(
-        chat_id=1006,
-        message_id=200,
+        chat_id=1009,
+        message_id=700,
         reply_markup=None,
     )
+
+    # Active peer update succeeds when message_id matches active screen
+    await sm.edit_reply_markup(
+        chat_id=1009,
+        message_id=701,
+        reply_markup=kb,
+        only_if_active=True,
+    )
+    assert mock_bot.edit_message_reply_markup.await_count == 2
+
+    # Subsequent /start strips the Rich Message's buttons without deleting it
+    await sm.show_screen(chat_id=1009, text="Меню", reply_markup=kb, force_new=True)
+    mock_bot.edit_message_reply_markup.assert_awaited_with(
+        chat_id=1009,
+        message_id=701,
+        reply_markup=None,
+    )
+    assert await fake_redis.get(RedisKeys.active_screen(1009)) == "702:e"
+
+    # Late peer update on old digest 701 is skipped because 702 is now active
+    prev_calls = mock_bot.edit_message_reply_markup.await_count
+    await sm.edit_reply_markup(
+        chat_id=1009,
+        message_id=701,
+        reply_markup=kb,
+        only_if_active=True,
+    )
+    assert mock_bot.edit_message_reply_markup.await_count == prev_calls
+    mock_bot.delete_message.assert_not_awaited()
