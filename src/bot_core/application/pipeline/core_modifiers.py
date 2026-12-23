@@ -26,39 +26,110 @@ Extension Point:
 
 from __future__ import annotations
 
+import secrets
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Final
+
+from pydantic import BaseModel, Field
 
 from bot_core.application.city_telemetry import collect_unified_weather_context
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
+    NICKNAME_SELECTIONS,
     WEATHER_REPORTS,
     ComposerBrief,
     GeoTarget,
+    NicknameSelection,
 )
 from bot_core.application.pipeline.bus import ArtifactKey, ArtifactPayload
 from bot_core.application.pipeline.context import PipelineContext
-from bot_core.domain.formatting import WEEKDAYS_RU, format_russian_date
-from bot_core.domain.sunshine import ContextNote
+from bot_core.application.pipeline.subagent import SubagentSpec, SubagentTool
+from bot_core.domain.formatting import WEEKDAYS_RU, JsonValue, format_russian_date
+from bot_core.domain.sunshine import ContextNote, DailyDigest, DigestReaction
 from bot_core.infrastructure.clients.geo import GeoTelemetryClient
+from bot_core.infrastructure.clients.llm import ToolSchema
 from bot_core.infrastructure.clients.modifiers import ClimateAnomalyClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
+from bot_core.infrastructure.nicknames.sampler import (
+    RATING_WEIGHTS,
+    NicknameSpace,
+    ReactionRecord,
+    SamplerError,
+    SamplerState,
+    make_sampler_config,
+    sample_blind_shortlist,
+)
 
 _PRIORITY_NICKNAME: Final[int] = 1
 _PRIORITY_WEATHER: Final[int] = 10
 _PRIORITY_NOTES: Final[int] = 90
+_SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
+_MAX_SHORTLIST_CALLS: Final[int] = 4
+_NICKNAME_PROMPT_NAME: Final[str] = "subagent_nickname"
+_GET_NICKNAME_TOOL_NAME: Final[str] = "get_nickname_candidates"
 
-_NICKNAME_GUIDANCE: Final[str] = (
-    "Сначала вызови инструмент `get_nickname_candidates` и выбери одно простое, тёплое, "
-    "уютное, милое или чуть забавное предметное русское существительное из живого "
-    "повседневного мира (избегай научной терминологии, книжного пафоса, абстракций и "
-    "сухой официальной лексики). В `submit_digest` передай `base_word` точно как в "
-    "списке, а `display_word` — строго существительное в его природном роде: по умолчанию "
-    "оставляй естественную исходную форму и смягчай уменьшительным суффиксом только если "
-    "исходная форма звучит слишком грубо, тяжеловесно или нелепо; не добавляй "
-    "автоматически притяжательные местоимения. Вплети обращение через `<b>...</b>` в "
-    "первое приветственное предложение и один раз естественно перекликнись с ним в тексте."
+
+class _NicknameSubagentOutput(BaseModel):
+    base_word: str = Field(min_length=1, max_length=64)
+    display_word: str = Field(min_length=1, max_length=64)
+
+
+def build_sampler_state(
+    *,
+    digests: Sequence[DailyDigest],
+    cooldown_words: set[str],
+    space: NicknameSpace,
+    now_utc: datetime,
+) -> SamplerState:
+    """Builds `SamplerState` from recent DB digests and shortlist cooldown words."""
+    shown_indices: list[int] = []
+    shown_ages: list[float] = []
+    likes: list[ReactionRecord] = []
+    dislikes: list[ReactionRecord] = []
+
+    for digest in digests:
+        idx = space.word_to_index.get(digest.base_word)
+        if idx is None:
+            continue
+        created = digest.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        age_days = max(0.0, (now_utc - created).total_seconds() / 86400.0)
+        shown_indices.append(idx)
+        shown_ages.append(age_days)
+        if digest.reaction in (DigestReaction.RATE_5.value, DigestReaction.RATE_4.value):
+            weight = (
+                digest.reaction_weight
+                if digest.reaction_weight > 0.0
+                else RATING_WEIGHTS[digest.reaction]
+            )
+            likes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
+        elif digest.reaction in (DigestReaction.RATE_1.value, DigestReaction.RATE_2.value):
+            weight = (
+                digest.reaction_weight
+                if digest.reaction_weight > 0.0
+                else RATING_WEIGHTS[digest.reaction]
+            )
+            dislikes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
+
+    excluded = frozenset(
+        space.word_to_index[word] for word in cooldown_words if word in space.word_to_index
+    )
+    return SamplerState(
+        shown_indices=tuple(shown_indices),
+        shown_age_days=tuple(shown_ages),
+        likes=tuple(likes),
+        dislikes=tuple(dislikes),
+        session_excluded=excluded,
+    )
+
+_NOTES_GUIDANCE: Final[str] = (
+    "Это напоминания о делах и планах для девушки (или общих планах пары, если это "
+    "следует из смысла заметки) — мягко, тепло и естественно напомни ей о них с "
+    "точными датами, не переписывая заметки как свои собственные задачи и не оформляя сухим списком."
 )
 
 _WEATHER_GUIDANCE: Final[str] = (
@@ -89,7 +160,20 @@ def _format_notes_brief(notes: list[ContextNote]) -> str:
 
 
 class NicknameModifier:
-    """Activates blind nickname selection and injects general selection rules into context."""
+    """Self-contained subagent DAG modifier that samples and selects one daily nickname."""
+
+    def __init__(
+        self,
+        *,
+        space: NicknameSpace,
+        taste_count: int,
+        explore_count: int,
+        history_context_days: int,
+    ) -> None:
+        self._space = space
+        self._taste_count = taste_count
+        self._explore_count = explore_count
+        self._history_context_days = history_context_days
 
     @property
     def id(self) -> str:
@@ -101,20 +185,156 @@ class NicknameModifier:
 
     @property
     def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (COMPOSER_BRIEFS,)
+        return (COMPOSER_BRIEFS, NICKNAME_SELECTIONS)
 
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
 
     async def run(self, ctx: PipelineContext) -> None:
+        now_utc = datetime.now(UTC)
+        local_today = ctx.reference_local_dt.date()
+        async with ctx.session_factory() as session:
+            repo = SunshineRepository(session)
+            since_utc = now_utc - timedelta(days=self._history_context_days)
+            recent_digests = await repo.list_digests_since(since_utc)
+            cooldown_words = await repo.get_recent_shortlist_words(
+                ref_date=local_today,
+                cooldown_days=_SHORTLIST_COOLDOWN_DAYS,
+            )
+
+        base_state = build_sampler_state(
+            digests=recent_digests,
+            cooldown_words=cooldown_words,
+            space=self._space,
+            now_utc=now_utc,
+        )
+        already_offered: set[str] = set()
+        offered_sources: dict[str, str] = {}
+        batches: list[tuple[tuple[str, str], ...]] = []
+        sampler_cfg = make_sampler_config(
+            taste_count=self._taste_count,
+            explore_count=self._explore_count,
+        )
+
+        async def _handle_candidates(arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
+            del arguments
+            if len(batches) >= _MAX_SHORTLIST_CALLS:
+                return {
+                    "error": (
+                        f"Batch limit ({_MAX_SHORTLIST_CALLS}) reached. "
+                        "Choose the best word from previously offered batches."
+                    )
+                }
+            extra_excluded = frozenset(
+                self._space.word_to_index[w]
+                for w in already_offered
+                if w in self._space.word_to_index
+            )
+            effective_state = SamplerState(
+                shown_indices=base_state.shown_indices,
+                shown_age_days=base_state.shown_age_days,
+                likes=base_state.likes,
+                dislikes=base_state.dislikes,
+                session_excluded=base_state.session_excluded | extra_excluded,
+            )
+            try:
+                shortlist = sample_blind_shortlist(
+                    self._space,
+                    effective_state,
+                    sampler_cfg,
+                    seed=secrets.randbits(63),
+                )
+            except SamplerError as exc:
+                return {"error": f"Nickname sampler failed: {exc}"}
+
+            words: list[JsonValue] = list(shortlist.blind_words)
+            batch_pairs: list[tuple[str, str]] = []
+            for word in shortlist.blind_words:
+                source = shortlist.source_by_word.get(word, "explore")
+                already_offered.add(word)
+                offered_sources[word] = source
+                batch_pairs.append((word, source))
+            batches.append(tuple(batch_pairs))
+            return {
+                "candidates": words,
+                "remaining_batches": _MAX_SHORTLIST_CALLS - len(batches),
+            }
+
+        def _validate_choice(out: _NicknameSubagentOutput) -> str | None:
+            if not offered_sources:
+                return "Call get_nickname_candidates before calling submit_result."
+            base = out.base_word.strip()
+            if base not in offered_sources:
+                return (
+                    f"base_word '{base}' was not in any offered batch. "
+                    "Pick an exact word from get_nickname_candidates."
+                )
+            if not out.display_word.strip():
+                return "display_word must not be empty."
+            return None
+
+        tool_schema: ToolSchema = {
+            "type": "function",
+            "function": {
+                "name": _GET_NICKNAME_TOOL_NAME,
+                "description": (
+                    "Return a fresh blind shuffled batch of candidate Russian nouns for the "
+                    "nickname. Call this first; call again only if no candidate fits."
+                ),
+                "parameters": {"type": "object", "properties": {}, "required": []},
+            },
+        }
+        spec = SubagentSpec(
+            name=self.id,
+            prompt_name=_NICKNAME_PROMPT_NAME,
+            output_schema=_NicknameSubagentOutput,
+            tools=(
+                SubagentTool(
+                    name=_GET_NICKNAME_TOOL_NAME,
+                    schema=tool_schema,
+                    handler=_handle_candidates,
+                ),
+            ),
+            max_steps=6,
+            post_validate=_validate_choice,
+        )
+        result = await ctx.subagent.run(
+            spec,
+            user_prompt=(
+                f"Выпуск: {ctx.slot_label}. "
+                "Запроси `get_nickname_candidates`, выбери одно подходящее прозвище и "
+                "вызови `submit_result`."
+            ),
+            on_step=ctx.on_progress,
+            on_llm_call=ctx.on_llm_call,
+        )
+        base_word = result.base_word.strip()
+        display_word = result.display_word.strip()
+        word_source = offered_sources[base_word]
+
+        ctx.bus.publish(
+            NICKNAME_SELECTIONS,
+            NicknameSelection(
+                base_word=base_word,
+                display_word=display_word,
+                word_source=word_source,
+                offered_words=tuple(sorted(already_offered)),
+                batches=tuple(batches),
+            ),
+        )
         ctx.bus.publish(
             COMPOSER_BRIEFS,
             ComposerBrief(
                 modifier_id=self.id,
-                heading="Выбор прозвища",
-                body=_NICKNAME_GUIDANCE,
-                summary_label="прозвище",
+                heading="Прозвище для обращения",
+                body=(
+                    f"Выбранное прозвище: «{display_word}».\n"
+                    f"Вплети обращение через `<b>{display_word}</b>` в первое приветственное "
+                    "предложение и один раз естественно перекликнись с ним в тексте "
+                    "(не придумывай и не меняй прозвище)."
+                ),
+                summary_label=f"прозвище «{display_word}»",
                 priority=_PRIORITY_NICKNAME,
             ),
         )
@@ -186,8 +406,8 @@ class NotesModifier:
             COMPOSER_BRIEFS,
             ComposerBrief(
                 modifier_id=self.id,
-                heading="Активные заметки и напоминания (мягко вплети в текст с точными датами)",
-                body=_format_notes_brief(notes),
+                heading="Активные заметки и напоминания",
+                body=f"{_NOTES_GUIDANCE}\n\n{_format_notes_brief(notes)}",
                 summary_label=f"заметки ({len(notes)})",
                 priority=_PRIORITY_NOTES,
             ),

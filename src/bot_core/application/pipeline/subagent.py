@@ -72,6 +72,7 @@ class SubagentSpec[OutputT: BaseModel]:
     output_schema: type[OutputT]
     tools: tuple[SubagentTool, ...] = ()
     max_steps: int = 6
+    post_validate: Callable[[OutputT], str | None] | None = None
 
 
 def _build_submit_schema(output_schema: type[BaseModel]) -> ToolSchema:
@@ -153,15 +154,19 @@ class SubagentRunner:
         if isinstance(query, str) and query.strip():
             short_q = query.strip()[:48]
             results = payload.get("results")
-            if isinstance(results, list):
-                return f"Субагент {spec_name}: {tool_name}(«{short_q}») → {len(results)} снипп."
             papers = payload.get("papers")
-            if isinstance(papers, list):
-                return f"Субагент {spec_name}: {tool_name}(«{short_q}») → {len(papers)} статей"
-            return f"Субагент {spec_name}: {tool_name}(«{short_q}»)"
+            suffix = (
+                f" → {len(results)} снипп."
+                if isinstance(results, list)
+                else (f" → {len(papers)} статей" if isinstance(papers, list) else "")
+            )
+            return f"Субагент {spec_name}: {tool_name}(«{short_q}»){suffix}"
         doi = arguments.get("doi")
         if isinstance(doi, str) and doi.strip():
             return f"Субагент {spec_name}: {tool_name}({doi.strip()}) → ok"
+        candidates = payload.get("candidates")
+        if isinstance(candidates, list):
+            return f"Субагент {spec_name}: {tool_name} → {len(candidates)} вариантов"
         return f"Субагент {spec_name}: {tool_name} → ok"
 
     async def _execute_loop[OutputT: BaseModel](
@@ -200,6 +205,11 @@ class SubagentRunner:
                         spec.output_schema,
                         tool_call.arguments,
                     )
+                    if validated is not None and spec.post_validate is not None:
+                        post_err = spec.post_validate(validated)
+                        if post_err is not None:
+                            validated = None
+                            error_text = post_err
                     if validated is not None:
                         if on_step is not None:
                             await on_step(f"Субагент {spec.name}: готово ✓")

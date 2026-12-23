@@ -298,7 +298,6 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
     prompts_dir = tmp_path / "prompts_v3"
     prompts_dir.mkdir()
     (prompts_dir / "composer.md").write_text("Composer prompt", encoding="utf-8")
-    space = _build_synthetic_space(tmp_path)
 
     async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
@@ -357,24 +356,16 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
         tools: list[ToolSchema] | None = None,
     ) -> LlmResponse:
         del tools
-        if len(messages) == 2:
-            seen_prompts.append(str(messages[1]["content"]))
-            return LlmResponse(
-                content="",
-                tool_calls=(LlmToolCall(call_id="c1", name="get_nickname_candidates", arguments={}, raw_arguments="{}"),),
-                finish_reason="tool_calls",
-            )
+        seen_prompts.append(str(messages[1]["content"]))
         return LlmResponse(
             content="",
             tool_calls=(
                 LlmToolCall(
-                    call_id="c2",
+                    call_id="c1",
                     name="submit_digest",
                     arguments={
-                        "base_word": "word001",
-                        "display_word": "word001",
                         "html_text": (
-                            "Добрый вечер, <b>word001</b>! Завтра в Москве обещают мягкую зимнюю погоду "
+                            "Добрый вечер! Завтра в Москве обещают мягкую зимнюю погоду "
                             "до 0°C и лёгкий снег.\n\n[[section:weather_table]]"
                         ),
                     },
@@ -413,7 +404,6 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
             spec=SubagentRunner,
             run=AsyncMock(side_effect=SubagentError("disabled in evening test")),
         ),
-        nickname_space=space,
     )
 
     # 1. Dry-run evening test uses configured 20:30 slot time and writes 0 DB rows

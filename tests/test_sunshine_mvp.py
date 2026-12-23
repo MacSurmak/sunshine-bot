@@ -44,7 +44,6 @@ from bot_core.application.digest_service import (
     DigestDeliveryResult,
     DigestGenerationError,
     DigestService,
-    build_sampler_state,
     sanitize_telegram_html,
 )
 from bot_core.application.digest_trace import (
@@ -63,6 +62,7 @@ from bot_core.application.pipeline.core_modifiers import (
     NotesModifier,
     SavedPlacesModifier,
     WeatherModifier,
+    build_sampler_state,
 )
 from bot_core.application.pipeline.subagent import SubagentSpec
 from bot_core.application.pipeline.subagent_tools import (
@@ -329,6 +329,12 @@ def _make_mvp_subagent() -> SubagentRunner:
                 source_label="",
                 source_url="",
             )
+        if spec.name == "nickname":
+            payload = await spec.tools[0].handler({})
+            cands = payload["candidates"]
+            assert isinstance(cands, list)
+            word = str(cands[0])
+            return spec.output_schema(base_word=word, display_word=word)
         if spec.name == "immich_memory":
             return ImmichMemorySubagentOutput(
                 place_title="Москва",
@@ -383,7 +389,12 @@ def _build_v3_service(
     prompt_loader = PromptLoader(prompts_dir)
     registry = ModifierRegistry(
         [
-            NicknameModifier(),
+            NicknameModifier(
+                space=space,
+                taste_count=settings.digest.taste_count,
+                explore_count=settings.digest.explore_count,
+                history_context_days=settings.digest.history_context_days,
+            ),
             SavedPlacesModifier(),
             NotesModifier(),
             WeatherModifier(forecast_tomorrow=False, weather_client=weather_client),
@@ -408,7 +419,6 @@ def _build_v3_service(
         settings=settings,
         registry=registry,
         subagent_runner=_make_mvp_subagent(),
-        nickname_space=space,
     )
 
 
@@ -658,7 +668,6 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
     )
 
     step = {"n": 0}
-    chosen_word = {"w": ""}
     seen_tool_names: list[str] = []
 
     async def fake_complete(
@@ -673,25 +682,17 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
                     fn_name = fn_block.get("name")
                     if isinstance(fn_name, str):
                         seen_tool_names.append(fn_name)
+        _ = messages
         step["n"] += 1
-        if step["n"] == 1:
-            return LlmResponse(
-                content="",
-                tool_calls=(LlmToolCall("c1", "get_nickname_candidates", {}, "{}"),),
-                finish_reason="tool_calls",
-            )
-        chosen_word["w"] = json.loads(str(messages[-1]["content"]))["candidates"][0]
         return LlmResponse(
             content="",
             tool_calls=(
                 LlmToolCall(
-                    "c2",
+                    "c1",
                     "submit_digest",
                     {
-                        "base_word": chosen_word["w"],
-                        "display_word": chosen_word["w"],
                         "html_text": (
-                            f"Доброе утро, <b>{chosen_word['w']}</b>! В Москве сегодня -2°C, "
+                            "Доброе утро, <b>солнышко</b>! В Москве сегодня -2°C, "
                             "воздух чистый и спокойный."
                         ),
                     },
@@ -724,7 +725,8 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
     )
     assert res.digest_id is None
     assert "search_web" not in seen_tool_names
-    assert set(seen_tool_names) == {"get_nickname_candidates", "submit_digest"}
+    assert res.base_word != ""
+    assert set(seen_tool_names) == {"submit_digest"}
     mock_searxng.search.assert_awaited_once()
     mock_screen.send_rich_notice.assert_awaited_once()
 
@@ -1136,25 +1138,16 @@ async def test_scheduled_morning_digest_broadcasts_identical_rich_message_with_i
         *,
         tools: Sequence[ToolSchema] | None = None,
     ) -> LlmResponse:
-        _ = tools
-        if len(messages) == 2:
-            return LlmResponse(
-                content="",
-                tool_calls=(LlmToolCall("b1", "get_nickname_candidates", {}, "{}"),),
-                finish_reason="tool_calls",
-            )
-        cand = json.loads(str(messages[-1]["content"]))["candidates"][0]
+        _ = (messages, tools)
         return LlmResponse(
             content="",
             tool_calls=(
                 LlmToolCall(
-                    "b2",
+                    "b1",
                     "submit_digest",
                     {
-                        "base_word": cand,
-                        "display_word": cand,
                         "html_text": (
-                            f"Доброе утро, <b>{cand}</b>! В Москве -1°C, а на фото тёплый август.\n\n"
+                            "Доброе утро, <b>солнышко</b>! В Москве сегодня -1°C, а на фото тёплый август.\n\n"
                             "[[section:weather_table]]\n\n[[section:immich_memory]]"
                         ),
                     },
@@ -1384,25 +1377,16 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
         tools: Sequence[ToolSchema] | None = None,
     ) -> LlmResponse:
         _ = tools
-        if messages[-1].get("role") == "user":
-            seen_user_prompts.append(str(messages[1]["content"]))
-            return LlmResponse(
-                content="",
-                tool_calls=(LlmToolCall("nc1", "get_nickname_candidates", {}, "{}"),),
-                finish_reason="tool_calls",
-            )
-        cand = json.loads(str(messages[-1]["content"]))["candidates"][0]
+        seen_user_prompts.append(str(messages[1]["content"]))
         return LlmResponse(
             content="",
             tool_calls=(
                 LlmToolCall(
-                    "nc2",
+                    "nc1",
                     "submit_digest",
                     {
-                        "base_word": cand,
-                        "display_word": cand,
                         "html_text": (
-                            f"<b>{cand}</b>, доброе утро! В Ноябрьске сегодня бодрые -13°C и чистый воздух."
+                            "Доброе утро! В Ноябрьске сегодня бодрые -13°C и чистый воздух."
                         ),
                     },
                     "{}",
