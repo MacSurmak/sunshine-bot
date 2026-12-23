@@ -170,9 +170,10 @@ def format_admin_trace_html(
         display_word=html.escape(display_word),
         source=html.escape(word_source),
     )
+    first_line, sep, rest = headline.partition("\n")
     if trace.llm_calls > 0:
-        first_line, sep, rest = headline.partition("\n")
-        headline = f"{first_line} · LLM: {trace.llm_calls}{sep}{rest}"
+        first_line = f"{first_line} · LLM: {trace.llm_calls}"
+    headline = f"{first_line}{sep}{rest}" if base_word else first_line
     words_block = _format_batch_lines(
         trace.shortlist_batches,
         chosen_base_word=base_word,

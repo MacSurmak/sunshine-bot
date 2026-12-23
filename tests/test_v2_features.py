@@ -447,9 +447,15 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
     assert "<b>word001</b> [E]" in trace_html
     assert "word002 [T]" in trace_html
 
-    # 3. Scheduled evening broadcast sends Rich Message to both users, but trace ONLY to admin (1001)
+    # 3. Scheduled evening broadcast sends Rich Message to both users (plain nav kb, no nickname ratings),
+    # and sends trace ONLY to admin (1001) cleanly omitting the nickname line and shortlist blockquote
     await service.run_scheduled_digest("evening")
     assert mock_screen.send_rich_notice.await_count == 3  # 1 dry-run + 2 prod recipients
+    prod_kb = mock_screen.send_rich_notice.await_args.kwargs["reply_markup"]
+    prod_cbs = [btn.callback_data for row in prod_kb.inline_keyboard for btn in row]
+    assert not any(cb and cb.startswith("react:") for cb in prod_cbs)
     assert mock_screen.send_notice.await_count == 1
     assert mock_screen.send_notice.await_args.kwargs["chat_id"] == 1001
-    assert "<blockquote expandable>" in mock_screen.send_notice.await_args.kwargs["text"]
+    trace_text = mock_screen.send_notice.await_args.kwargs["text"]
+    assert "<blockquote expandable>" not in trace_text
+    assert "Слово:" not in trace_text

@@ -101,6 +101,7 @@ from bot_core.infrastructure.nicknames.sampler import (
 from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 from bot_core.presentation.keyboards.sunshine_kb import (
     digest_reaction_kb,
+    plain_digest_kb,
     test_digest_result_kb,
 )
 from bot_core.presentation.messaging.screen_manager import ScreenManager
@@ -121,8 +122,31 @@ _BLOCK_BREAK_TAGS: Final[frozenset[str]] = frozenset({"p", "div"})
 _GET_NICKNAME_TOOL_NAME: Final[str] = "get_nickname_candidates"
 _SUBMIT_DIGEST_TOOL_NAME: Final[str] = "submit_digest"
 
-def _build_composer_tools() -> tuple[ToolSchema, ...]:
+def _build_composer_tools(*, include_nickname: bool) -> tuple[ToolSchema, ...]:
     """Builds the OpenAI function-calling tool schemas for the composer LLM loop."""
+    html_prop: dict[str, JsonValue] = {
+        "type": "string",
+        "description": (
+            "Final Russian Telegram digest text with basic inline HTML "
+            "(<b>, <i>, <u>, <s>, <code>) and standalone [[section:<id>]] "
+            "markers placed after corresponding paragraphs."
+        ),
+    }
+    if not include_nickname:
+        submit_plain: ToolSchema = {
+            "type": "function",
+            "function": {
+                "name": _SUBMIT_DIGEST_TOOL_NAME,
+                "description": "Submit the final composed Russian digest.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"html_text": html_prop},
+                    "required": ["html_text"],
+                },
+            },
+        }
+        return (submit_plain,)
+
     nickname_schema: ToolSchema = {
         "type": "function",
         "function": {
@@ -134,7 +158,7 @@ def _build_composer_tools() -> tuple[ToolSchema, ...]:
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     }
-    submit_schema: ToolSchema = {
+    submit_with_nickname: ToolSchema = {
         "type": "function",
         "function": {
             "name": _SUBMIT_DIGEST_TOOL_NAME,
@@ -150,22 +174,15 @@ def _build_composer_tools() -> tuple[ToolSchema, ...]:
                     },
                     "display_word": {
                         "type": "string",
-                        "description": "Noun-only vocative/diminutive form of base_word.",
+                        "description": "Noun-only vocative form of base_word.",
                     },
-                    "html_text": {
-                        "type": "string",
-                        "description": (
-                            "Final Russian Telegram digest text with basic inline HTML "
-                            "(<b>, <i>, <u>, <s>, <code>) and standalone [[section:<id>]] "
-                            "markers placed after corresponding paragraphs."
-                        ),
-                    },
+                    "html_text": html_prop,
                 },
                 "required": ["base_word", "display_word", "html_text"],
             },
         },
     }
-    return (nickname_schema, submit_schema)
+    return (nickname_schema, submit_with_nickname)
 
 
 class DigestGenerationError(BotCoreError):
@@ -393,6 +410,7 @@ def _format_composer_user_prompt(
     reference_local_dt: datetime,
     briefs: Sequence[ComposerBrief],
     sections: Sequence[RichSection],
+    include_nickname: bool,
 ) -> str:
     """Assembles the clean, past-text-free factual user prompt for `DigestComposer`."""
     date_ru = f"{format_russian_date(reference_local_dt.date())} ({WEEKDAYS_RU[reference_local_dt.weekday()]})"
@@ -414,10 +432,16 @@ def _format_composer_user_prompt(
             lines.append(f"- [[section:{sec.section_id}]] — {sec.title}")
         lines.append("")
 
-    lines.append(
-        "Сначала запроси `get_nickname_candidates`, затем сплети все факты в цельное живое письмо "
-        "без упоминания служебных названий рубрик и отправь его через `submit_digest`."
-    )
+    if include_nickname:
+        lines.append(
+            "Сначала запроси `get_nickname_candidates`, затем сплети все факты в цельное живое письмо "
+            "без упоминания служебных названий рубрик и отправь его через `submit_digest`."
+        )
+    else:
+        lines.append(
+            "Сплети все факты в цельное живое письмо "
+            "без упоминания служебных названий рубрик и отправь его через `submit_digest`."
+        )
     return "\n".join(lines)
 
 
@@ -437,24 +461,16 @@ def _check_digest_body(sanitized: str) -> str | None:
     return None
 
 
-def _validate_submitted_digest(
-    *,
+def _validate_nickname_fields(
     arguments: dict[str, JsonValue],
     offered_sources: dict[str, str],
-) -> tuple[_SubmittedDigest | None, str]:
+) -> tuple[tuple[str, str, str] | None, str]:
     base_raw = arguments.get("base_word")
     display_raw = arguments.get("display_word")
-    html_raw = arguments.get("html_text")
-    if (
-        not isinstance(base_raw, str)
-        or not isinstance(display_raw, str)
-        or not isinstance(html_raw, str)
-    ):
+    if not isinstance(base_raw, str) or not isinstance(display_raw, str):
         return None, "base_word, display_word, and html_text must all be non-empty strings."
-
     base_word = base_raw.strip()
     display_word = display_raw.strip()
-    sanitized = sanitize_telegram_html(html_raw)
     if not base_word or not display_word:
         return None, "base_word and display_word must not be empty."
     if not offered_sources:
@@ -464,15 +480,44 @@ def _validate_submitted_digest(
             None,
             f"base_word '{base_word}' was not in any offered batch. Pick an exact word from get_nickname_candidates.",
         )
+    return (base_word, display_word, offered_sources[base_word]), ""
+
+
+def _validate_submitted_digest(
+    *,
+    arguments: dict[str, JsonValue],
+    offered_sources: dict[str, str],
+    include_nickname: bool,
+) -> tuple[_SubmittedDigest | None, str]:
+    html_raw = arguments.get("html_text")
+    if not isinstance(html_raw, str):
+        return None, "html_text must be a non-empty string."
+
+    sanitized = sanitize_telegram_html(html_raw)
     body_err = _check_digest_body(sanitized)
     if body_err is not None:
         return None, body_err
 
+    if not include_nickname:
+        return (
+            _SubmittedDigest(
+                base_word="",
+                display_word="",
+                word_source="none",
+                html_text=sanitized,
+            ),
+            "",
+        )
+
+    nick_tuple, nick_err = _validate_nickname_fields(arguments, offered_sources)
+    if nick_tuple is None:
+        return None, nick_err
+    base_word, display_word, word_source = nick_tuple
     return (
         _SubmittedDigest(
             base_word=base_word,
             display_word=display_word,
-            word_source=offered_sources[base_word],
+            word_source=word_source,
             html_text=sanitized,
         ),
         "",
@@ -639,10 +684,11 @@ class DigestService:
         system_prompt: str,
         user_prompt: str,
         sampler_state: SamplerState,
+        include_nickname: bool,
         trace: DigestTraceRecorder,
         on_progress: Callable[[str], Awaitable[None]] | None,
     ) -> tuple[_SubmittedDigest, tuple[str, ...]]:
-        tools = _build_composer_tools()
+        tools = _build_composer_tools(include_nickname=include_nickname)
         messages: list[ChatMessage] = [
             {"role": "system", "content": system_prompt},
             make_user_message(user_prompt),
@@ -667,15 +713,16 @@ class DigestService:
             messages.append(response.to_assistant_message())
 
             if not response.tool_calls:
-                messages.append(
-                    make_user_message(
-                        "Используй инструменты: сначала `get_nickname_candidates`, затем `submit_digest`."
-                    )
+                nudge = (
+                    "Используй инструменты: сначала `get_nickname_candidates`, затем `submit_digest`."
+                    if include_nickname
+                    else "Отправь готовый текст через инструмент `submit_digest`."
                 )
+                messages.append(make_user_message(nudge))
                 continue
 
             for tool_call in response.tool_calls:
-                if tool_call.name == _GET_NICKNAME_TOOL_NAME:
+                if tool_call.name == _GET_NICKNAME_TOOL_NAME and include_nickname:
                     payload, shortlist_calls = self._execute_nickname_candidates(
                         state=sampler_state,
                         already_offered=already_offered,
@@ -689,9 +736,15 @@ class DigestService:
                     submitted, err = _validate_submitted_digest(
                         arguments=tool_call.arguments,
                         offered_sources=offered_sources,
+                        include_nickname=include_nickname,
                     )
                     if submitted is not None:
-                        await _notify(f"Дайджест готов · прозвище «{submitted.display_word}»")
+                        ready_msg = (
+                            f"Дайджест готов · прозвище «{submitted.display_word}»"
+                            if submitted.display_word
+                            else "Дайджест готов"
+                        )
+                        await _notify(ready_msg)
                         return submitted, tuple(sorted(already_offered))
                     logger.warning("Composer submit_digest rejected on step {}: {}", step, err)
                     messages.append(
@@ -782,17 +835,20 @@ class DigestService:
         if summary_labels:
             await _notify("Модификаторы: " + ", ".join(summary_labels))
 
+        include_nickname = "nickname" in dag_report.succeeded_ids
         system_prompt = await self._load_composer_prompt()
         user_prompt = _format_composer_user_prompt(
             slot_label=slot_label,
             reference_local_dt=reference_local_dt,
             briefs=briefs,
             sections=sections,
+            include_nickname=include_nickname,
         )
         submitted, offered_words = await self._run_composer_loop(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             sampler_state=sampler_state,
+            include_nickname=include_nickname,
             trace=trace,
             on_progress=on_progress,
         )
@@ -848,14 +904,19 @@ class DigestService:
         generated: _GeneratedDigest,
     ) -> None:
         l10n = self._screen_manager.lexicon_for(recipient.lang)
-        sent = await self._screen_manager.send_rich_notice(
-            chat_id=recipient.telegram_id,
-            rich_message=generated.rich_message,
-            reply_markup=digest_reaction_kb(
+        reply_markup = (
+            digest_reaction_kb(
                 l10n,
                 digest_id=digest_id,
                 is_admin=recipient.is_admin,
-            ),
+            )
+            if generated.base_word
+            else plain_digest_kb(l10n, is_admin=recipient.is_admin)
+        )
+        sent = await self._screen_manager.send_rich_notice(
+            chat_id=recipient.telegram_id,
+            rich_message=generated.rich_message,
+            reply_markup=reply_markup,
         )
         if sent is None:
             logger.warning("Rich digest delivery skipped/blocked for chat {}", recipient.telegram_id)

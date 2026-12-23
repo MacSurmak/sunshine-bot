@@ -59,6 +59,7 @@ from bot_core.application.pipeline import (
     SubagentRunner,
 )
 from bot_core.application.pipeline.core_modifiers import (
+    NicknameModifier,
     NotesModifier,
     SavedPlacesModifier,
     WeatherModifier,
@@ -221,9 +222,11 @@ async def test_prompt_loader_reads_repo_prompts_and_blocks_traversal() -> None:
     loader = PromptLoader(_PROMPTS_DIR)
     agent = await loader.read("composer")
     note = await loader.read("note_parser")
-    assert "get_nickname_candidates" in agent
     assert "submit_digest" in agent
     assert "[[section:" in agent
+    agent_lower = agent.lower()
+    for forbidden in ("get_nickname_candidates", "погод", "одежд", "заметк", "прозвищ", "геомагнит"):
+        assert forbidden not in agent_lower
     assert "save_note" in note
 
     with pytest.raises(PromptLoadError):
@@ -380,6 +383,7 @@ def _build_v3_service(
     prompt_loader = PromptLoader(prompts_dir)
     registry = ModifierRegistry(
         [
+            NicknameModifier(),
             SavedPlacesModifier(),
             NotesModifier(),
             WeatherModifier(forecast_tomorrow=False, weather_client=weather_client),
@@ -716,7 +720,7 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
     res = await service.generate_test_digest(
         777,
         slot_id="morning",
-        modifier_ids=("saved_places", "weather_today", "this_day_in_history"),
+        modifier_ids=("nickname", "saved_places", "weather_today", "this_day_in_history"),
     )
     assert res.digest_id is None
     assert "search_web" not in seen_tool_names
@@ -1422,7 +1426,9 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
         settings=test_settings,
         space=space,
     )
-    await service.generate_test_digest(9090, modifier_ids=("saved_places", "weather_today"))
+    await service.generate_test_digest(
+        9090, modifier_ids=("nickname", "saved_places", "weather_today")
+    )
 
     mock_weather.get_air_quality.assert_awaited_once()
     assert "Текущее местонахождение (Текущая погода на сегодня): данные временно недоступны." in seen_user_prompts[0]

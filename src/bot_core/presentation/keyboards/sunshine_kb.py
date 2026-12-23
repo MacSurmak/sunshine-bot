@@ -210,6 +210,29 @@ def digest_reaction_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def plain_digest_kb(
+    l10n: LexiconSchema,
+    *,
+    is_admin: bool = False,
+) -> InlineKeyboardMarkup:
+    """Navigation keyboard below a delivered digest without nickname rating buttons."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_weather,
+                callback_data=SunshineCb(action="weather").pack(),
+            ),
+            InlineKeyboardButton(
+                text=l10n.common.btn_back_main,
+                callback_data=MenuCb(action="main").pack(),
+            ),
+        ]
+    ]
+    if is_admin:
+        rows.append(test_digest_entry_row(l10n))
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def test_digest_result_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
     """Keyboard below a dry-run admin test digest (no DB reaction buttons)."""
     return InlineKeyboardMarkup(

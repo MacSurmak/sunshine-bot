@@ -20,6 +20,7 @@ Extension Point:
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -54,6 +55,24 @@ class SchedulerManager:
             id=job_id,
             hour=hour,
             minute=minute,
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+
+    def add_date_job(
+        self,
+        func: Callable[[], Awaitable[None]],
+        *,
+        job_id: str,
+        run_date: datetime,
+    ) -> None:
+        """Registers an idempotent one-off async job scheduled at an exact timezone-aware time."""
+        self._scheduler.add_job(
+            func,
+            trigger="date",
+            id=job_id,
+            run_date=run_date,
             replace_existing=True,
             coalesce=True,
             max_instances=1,
