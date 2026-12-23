@@ -302,6 +302,7 @@ def test_rich_builder_converts_html_expands_inline_sections_and_builds_all_block
         "Обнимаю крепко."
     )
     rich_msg = build_rich_digest(composer_text, sections)
+    assert rich_msg.blocks is not None
     block_types = [type(b) for b in rich_msg.blocks]
     assert block_types == [
         InputRichBlockParagraph,
@@ -1064,7 +1065,9 @@ def test_slotless_daily_planner_guarantees_and_spacing() -> None:
     """Slotless daily planner guarantees first-message required modifiers, spacing, and slot_cost."""
     tools = _build_composer_tools()
     assert len(tools) == 1
-    assert tools[0]["function"]["name"] == "submit_digest"
+    fn = tools[0]["function"]
+    assert isinstance(fn, dict)
+    assert fn["name"] == "submit_digest"
 
     cfg = DigestSettings(
         window="09:00-22:00",

@@ -110,11 +110,10 @@ router: Final[Router] = Router(name="sunshine")
 async def _typing_while_busy(message: Message) -> AsyncIterator[None]:
     """Keeps native Telegram `typing` status alive while LLM or embedder work runs."""
     bot = message.bot
-    chat = getattr(message, "chat", None)
-    if bot is None or chat is None:
+    if bot is None:
         yield
         return
-    async with ChatActionSender.typing(bot=bot, chat_id=chat.id):
+    async with ChatActionSender.typing(bot=bot, chat_id=message.chat.id):
         yield
 _COLLECTION_PAGE_SIZE: Final[int] = 4
 _PREVIEW_MAX_LEN: Final[int] = 160

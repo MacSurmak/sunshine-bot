@@ -23,7 +23,7 @@ from bot_core.application.pipeline.subagent import SubagentRunner
 from bot_core.config.settings import Settings
 from bot_core.domain.models import UserRole
 from bot_core.infrastructure.clients.embedder import EmbedderClient
-from bot_core.infrastructure.clients.llm import LlmResponse, LlmToolCall, OpenWebUiClient
+from bot_core.infrastructure.clients.llm import ChatMessage, LlmResponse, LlmToolCall, OpenWebUiClient, ToolSchema
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
@@ -163,17 +163,16 @@ async def test_chat_agent_admin_adds_pet_name_embeds_and_pins_tomorrow(
     embedder = MagicMock(spec=EmbedderClient)
     embedder.embed_texts = AsyncMock(return_value=np.array([[0.0, 1.0]], dtype=np.float32))
 
-    call_idx = 0
+    call_log: list[int] = []
 
     async def fake_complete(
         *,
-        messages: list[dict[str, object]],
-        tools: list[dict[str, object]] | None = None,
+        messages: list[ChatMessage],
+        tools: list[ToolSchema] | None = None,
     ) -> LlmResponse:
-        nonlocal call_idx
-        call_idx += 1
+        call_log.append(1)
         _ = messages, tools
-        if call_idx == 1:
+        if len(call_log) == 1:
             return LlmResponse(
                 content="",
                 finish_reason="tool_calls",
@@ -256,22 +255,23 @@ async def test_chat_agent_non_admin_isolated_and_weather_works(
     (prompts_dir / "chat_agent.md").write_text("Chat agent system prompt", encoding="utf-8")
 
     seen_tool_names: list[str] = []
-    call_idx = 0
+    call_log: list[int] = []
 
     async def fake_complete(
         *,
-        messages: list[dict[str, object]],
-        tools: list[dict[str, object]] | None = None,
+        messages: list[ChatMessage],
+        tools: list[ToolSchema] | None = None,
     ) -> LlmResponse:
-        nonlocal call_idx
-        call_idx += 1
+        call_log.append(1)
         _ = messages
         if tools:
             for item in tools:
                 fn = item.get("function")
-                if isinstance(fn, dict) and isinstance(fn.get("name"), str):
-                    seen_tool_names.append(fn["name"])
-        if call_idx == 1:
+                if isinstance(fn, dict):
+                    raw_name = fn.get("name")
+                    if isinstance(raw_name, str):
+                        seen_tool_names.append(raw_name)
+        if len(call_log) == 1:
             return LlmResponse(
                 content="",
                 finish_reason="tool_calls",
@@ -294,9 +294,8 @@ async def test_chat_agent_non_admin_isolated_and_weather_works(
     snap = WeatherSnapshot(
         label="Ноябрьск",
         city_name="Ноябрьск",
-        country_code="RU",
-        temp_c=-18.0,
-        feels_like_c=-24.0,
+        temp_c=-18,
+        feels_like_c=-24,
         humidity_pct=80,
         wind_speed_ms=4,
         wind_advice_key="calm",
@@ -353,7 +352,7 @@ async def test_msg_chat_agent_sends_native_typing_status(test_settings: Settings
     mock_msg.chat.id = 4242
 
     mock_agent = MagicMock(spec=ChatAgentService)
-    async def _slow_reply(**_kwargs: object) -> ChatAgentReply:
+    async def _slow_reply(**_kwargs: str) -> ChatAgentReply:
         await asyncio.sleep(0.02)
         return ChatAgentReply(text="Готово!")
 

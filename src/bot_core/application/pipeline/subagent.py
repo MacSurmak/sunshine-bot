@@ -169,6 +169,18 @@ class SubagentRunner:
             return f"Субагент {spec_name}: {tool_name} → {len(candidates)} вариантов"
         return f"Субагент {spec_name}: {tool_name} → ok"
 
+    def _validate_with_post[OutputT: BaseModel](
+        self,
+        spec: SubagentSpec[OutputT],
+        arguments: dict[str, JsonValue],
+    ) -> tuple[OutputT | None, str]:
+        validated, error_text = self._validate_output(spec.output_schema, arguments)
+        if validated is not None and spec.post_validate is not None:
+            post_err = spec.post_validate(validated)
+            if post_err is not None:
+                return None, post_err
+        return validated, error_text
+
     async def _execute_loop[OutputT: BaseModel](
         self,
         *,
@@ -201,15 +213,7 @@ class SubagentRunner:
 
             for tool_call in response.tool_calls:
                 if tool_call.name == _SUBMIT_TOOL_NAME:
-                    validated, error_text = self._validate_output(
-                        spec.output_schema,
-                        tool_call.arguments,
-                    )
-                    if validated is not None and spec.post_validate is not None:
-                        post_err = spec.post_validate(validated)
-                        if post_err is not None:
-                            validated = None
-                            error_text = post_err
+                    validated, error_text = self._validate_with_post(spec, tool_call.arguments)
                     if validated is not None:
                         if on_step is not None:
                             await on_step(f"Субагент {spec.name}: готово ✓")

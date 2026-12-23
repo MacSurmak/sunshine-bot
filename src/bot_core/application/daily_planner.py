@@ -193,6 +193,20 @@ def _fill_optional_modifiers(
             current_cost += active_policies[chosen].slot_cost
 
 
+def _resolve_plan_count(
+    *,
+    settings: DigestSettings,
+    start_min: int,
+    end_min: int,
+    count_override: int | None,
+) -> int:
+    lo_count, hi_count = settings.daily_count_bounds
+    max_feasible = 1 + max(0, (end_min - start_min) // settings.min_gap_minutes)
+    if count_override is not None:
+        return min(count_override, max_feasible)
+    return _rand_inclusive(min(lo_count, max_feasible), min(hi_count, max_feasible))
+
+
 def build_daily_plan(
     *,
     plan_date: date,
@@ -215,12 +229,12 @@ def build_daily_plan(
     if start_min > end_min:
         return DailyPlan(plan_date=plan_date, entries=())
 
-    lo_count, hi_count = settings.daily_count_bounds
-    max_feasible = 1 + max(0, (end_min - start_min) // settings.min_gap_minutes)
-    if count_override is not None:
-        count = min(count_override, max_feasible)
-    else:
-        count = _rand_inclusive(min(lo_count, max_feasible), min(hi_count, max_feasible))
+    count = _resolve_plan_count(
+        settings=settings,
+        start_min=start_min,
+        end_min=end_min,
+        count_override=count_override,
+    )
     if count <= 0:
         return DailyPlan(plan_date=plan_date, entries=())
 

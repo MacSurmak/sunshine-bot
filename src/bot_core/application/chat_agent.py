@@ -480,7 +480,8 @@ class ChatAgentService:
         await session.commit()
 
         embedded_count = 0
-        embed_status = "skipped"
+        embed_status = "embedder_or_space_not_configured"
+        embed_error: str | None = None
         if self._space_store is not None and self._embedder is not None:
             vocab = self._space_store.space.word_to_index
             missing = [w for w in words if w.lower() not in vocab]
@@ -492,15 +493,19 @@ class ChatAgentService:
                     embedded_count = await self._space_store.append_words(missing, vectors)
                     embed_status = "embedded"
                 except (EmbedderError, SamplerError) as exc:
-                    logger.warning("Chat agent on-demand embedding skipped: {}", exc)
-                    embed_status = "embedder_unavailable"
+                    logger.error("Chat agent on-demand embedding failed: {}", exc)
+                    embed_status = "embedder_error"
+                    embed_error = str(exc)
 
-        return {
+        payload: dict[str, JsonValue] = {
             "status": "ok",
             "added": list(words),
             "embedded_count": embedded_count,
             "embed_status": embed_status,
         }
+        if embed_error is not None:
+            payload["embed_error"] = embed_error
+        return payload
 
     async def _tool_delete_pet_name(
         self,

@@ -30,15 +30,17 @@ _MAX_BODY_BYTES: Final[int] = 1024 * 1024
 
 
 def _env_str(name: str, default: str) -> str:
-    value = os.environ.get(name, "").strip()
+    if name not in os.environ:
+        return default
+    value = os.environ[name].strip()
     return value if value else default
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
+    if name not in os.environ:
         return default
-    return int(raw)
+    raw = os.environ[name].strip()
+    return int(raw) if raw else default
 
 
 def _extract_vectors(raw_stdout: str) -> list[list[float]]:

@@ -886,6 +886,8 @@ async def test_button_driven_note_add_flow(
 
         mock_message = MagicMock(spec=Message)
         mock_message.text = "завтра в 14:30 предзащита"
+        mock_message.bot = None
+        mock_message.chat = MagicMock(id=1002)
         await msg_note_add_input(
             mock_message,
             mock_state,
