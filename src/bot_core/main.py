@@ -32,11 +32,11 @@ Extension Point:
 from __future__ import annotations
 
 import asyncio
-import secrets
 import signal
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 
@@ -49,11 +49,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot_core import __version__
 from bot_core.application.broadcast import BroadcastService
+from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
 from bot_core.application.pipeline.core_modifiers import (
     NicknameModifier,
     NotesModifier,
+    PetNameModifier,
     SavedPlacesModifier,
     WeatherModifier,
 )
@@ -66,8 +68,9 @@ from bot_core.application.pipeline.thematic_modifiers import (
     WorldCityModifier,
 )
 from bot_core.bootstrap import build_bot, resolve_locales_dir, resolve_prompts_dir
-from bot_core.config.settings import DigestSlotSettings, Settings, load_settings
+from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
+from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.geo import (
     GeoTelemetryClient,
     WorldCityCatalog,
@@ -85,6 +88,7 @@ from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.health.server import HealthServer
 from bot_core.infrastructure.nicknames.sampler import (
     NicknameSpace,
+    NicknameSpaceStore,
     SamplerError,
     load_nickname_space,
 )
@@ -114,6 +118,8 @@ class _SunshineBundle:
     reverse_geocoder_client: ReverseGeocoderClient
     digest_service: DigestService
     note_service: NoteService
+    nickname_space_store: NicknameSpaceStore | None
+    embedder_client: EmbedderClient | None
 
 
 def _install_signal_handlers(stop_event: asyncio.Event) -> None:
@@ -219,7 +225,7 @@ def _build_modifier_registry(
     geo_client: GeoTelemetryClient,
     climate_client: ClimateAnomalyClient,
     reverse_geocoder: ReverseGeocoderClient,
-    nickname_space: NicknameSpace | None,
+    nickname_space_store: NicknameSpaceStore | None,
     world_cities: WorldCityCatalog | None,
     immich_client: ImmichClient | None,
     searxng_client: SearxngClient | None,
@@ -230,6 +236,7 @@ def _build_modifier_registry(
         [
             SavedPlacesModifier(),
             NotesModifier(),
+            PetNameModifier(),
             WeatherModifier(
                 forecast_tomorrow=False,
                 weather_client=openweather_client,
@@ -244,10 +251,10 @@ def _build_modifier_registry(
             ),
         ]
     )
-    if nickname_space is not None:
+    if nickname_space_store is not None:
         registry.register(
             NicknameModifier(
-                space=nickname_space,
+                space=nickname_space_store,
                 taste_count=settings.digest.taste_count,
                 explore_count=settings.digest.explore_count,
                 history_context_days=settings.digest.history_context_days,
@@ -293,6 +300,17 @@ def _build_sunshine_bundle(
     prompt_loader = PromptLoader(resolve_prompts_dir())
     geo_client = GeoTelemetryClient(http_client=http_client)
     nickname_space = _load_optional_nickname_space(settings.digest.space_path)
+    nickname_space_store = (
+        NicknameSpaceStore(path=Path(settings.digest.space_path), space=nickname_space)
+        if nickname_space is not None
+        else None
+    )
+    embedder_url = settings.digest.embedder_url.strip()
+    embedder_client = (
+        EmbedderClient(http_client=http_client, endpoint_url=embedder_url)
+        if embedder_url
+        else None
+    )
     world_cities = _load_optional_world_cities(settings.digest.world_cities_path)
     searxng_url = settings.llm.searxng_url.strip()
     searxng_client = (
@@ -319,7 +337,7 @@ def _build_sunshine_bundle(
         geo_client=geo_client,
         climate_client=climate_client,
         reverse_geocoder=reverse_geocoder,
-        nickname_space=nickname_space,
+        nickname_space_store=nickname_space_store,
         world_cities=world_cities,
         immich_client=immich_client,
         searxng_client=searxng_client,
@@ -344,6 +362,8 @@ def _build_sunshine_bundle(
             prompt_loader=prompt_loader,
             settings=settings,
         ),
+        nickname_space_store=nickname_space_store,
+        embedder_client=embedder_client,
     )
 
 
@@ -358,6 +378,8 @@ def _build_dispatcher(
     http_client: httpx.AsyncClient,
     vault: FernetVault | None,
     sunshine: _SunshineBundle,
+    daily_plan_store: DailyPlanStore,
+    reroll_plan_cb: Callable[[], Awaitable[DailyPlan]],
 ) -> Dispatcher:
     """Wires DI keys, outer middleware pipeline, and core + sunshine routers."""
     dp = Dispatcher(storage=redis_manager.fsm_storage)
@@ -372,6 +394,10 @@ def _build_dispatcher(
     dp["reverse_geocoder_client"] = sunshine.reverse_geocoder_client
     dp["digest_service"] = sunshine.digest_service
     dp["note_service"] = sunshine.note_service
+    dp["nickname_space_store"] = sunshine.nickname_space_store
+    dp["embedder_client"] = sunshine.embedder_client
+    dp["daily_plan_store"] = daily_plan_store
+    dp["reroll_plan_cb"] = reroll_plan_cb
 
     dp.update.outer_middleware(DbSessionMiddleware(db_manager.session_factory))
     dp.update.outer_middleware(
@@ -393,105 +419,63 @@ def _build_dispatcher(
     return dp
 
 
-def _pick_random_slot_time(slot: DigestSlotSettings, *, now_local: datetime) -> datetime | None:
-    """Picks a cryptographically random run time within `[start, window_end]` today."""
-    if slot.window_end_hour is None or slot.window_end_minute is None:
-        return None
-    start_dt = now_local.replace(hour=slot.hour, minute=slot.minute, second=0, microsecond=0)
-    end_dt = now_local.replace(
-        hour=slot.window_end_hour,
-        minute=slot.window_end_minute,
-        second=0,
-        microsecond=0,
-    )
-    if now_local >= end_dt:
-        return None
-    effective_start = max(start_dt, now_local + timedelta(minutes=1))
-    if effective_start >= end_dt:
-        return None
-    span_seconds = int((end_dt - effective_start).total_seconds())
-    return effective_start + timedelta(seconds=secrets.randbelow(span_seconds + 1))
+_PLAN_JOB_PREFIX: str = "digest_plan_"
 
 
-def _schedule_today_random_slots(
+def _schedule_daily_plan_jobs(
     *,
     scheduler_manager: SchedulerManager,
-    random_slots: tuple[DigestSlotSettings, ...],
-    settings: Settings,
+    plan: DailyPlan,
+    now_local: datetime,
     digest_service: DigestService,
 ) -> None:
-    """Schedules one-shot date jobs for all remaining random-window slots today."""
-    now_local = datetime.now(settings.tz)
-    planned: list[str] = []
-    for slot in random_slots:
-        run_dt = _pick_random_slot_time(slot, now_local=now_local)
-        if run_dt is None:
+    """Replaces all `digest_plan_*` jobs with one-shot date jobs for remaining entries today."""
+    scheduler_manager.remove_jobs_with_prefix(_PLAN_JOB_PREFIX)
+    scheduled_labels: list[str] = []
+    for entry in plan.entries:
+        if entry.run_at <= now_local:
             continue
         scheduler_manager.add_date_job(
-            partial(digest_service.run_scheduled_digest, slot.id),
-            job_id=f"digest_{slot.id}",
-            run_date=run_dt,
+            partial(digest_service.run_planned_digest, entry),
+            job_id=f"{_PLAN_JOB_PREFIX}{plan.plan_date.isoformat()}_{entry.index}",
+            run_date=entry.run_at,
         )
-        planned.append(f"{slot.id} {run_dt.strftime('%H:%M')}")
-    if planned:
-        logger.info(
-            "Planned today's random-window digests ({}): {}",
-            settings.app.timezone,
-            ", ".join(planned),
+        scheduled_labels.append(
+            f"{entry.run_at.strftime('%H:%M')} [{','.join(entry.modifier_ids)}]"
         )
+    logger.info(
+        "Scheduled daily plan for {} ({} upcoming): {}",
+        plan.plan_date.isoformat(),
+        len(scheduled_labels),
+        "; ".join(scheduled_labels) if scheduled_labels else "none remaining",
+    )
 
 
-def _schedule_digest_slots(
+async def _ensure_and_schedule_today_plan(
     *,
-    scheduler_manager: SchedulerManager,
+    daily_plan_store: DailyPlanStore,
+    scheduler_manager: SchedulerManager | None,
     settings: Settings,
     digest_service: DigestService,
-) -> None:
-    """Registers fixed cron slots and a daily 00:05 planner for random-window slots."""
-    fixed_labels: list[str] = []
-    random_slots: list[DigestSlotSettings] = []
-    for slot in settings.digest.slots:
-        if slot.has_random_window:
-            random_slots.append(slot)
-            continue
-        scheduler_manager.add_cron_job(
-            partial(digest_service.run_scheduled_digest, slot.id),
-            job_id=f"digest_{slot.id}",
-            hour=str(slot.hour),
-            minute=str(slot.minute),
-        )
-        fixed_labels.append(f"{slot.id} {slot.hour:02d}:{slot.minute:02d}")
-
-    if fixed_labels:
-        logger.info(
-            "Scheduled fixed digest crons ({}): {}",
-            settings.app.timezone,
-            ", ".join(fixed_labels),
-        )
-
-    if random_slots:
-        frozen_random = tuple(random_slots)
-
-        async def _daily_random_planner() -> None:
-            _schedule_today_random_slots(
-                scheduler_manager=scheduler_manager,
-                random_slots=frozen_random,
-                settings=settings,
-                digest_service=digest_service,
-            )
-
-        scheduler_manager.add_cron_job(
-            _daily_random_planner,
-            job_id="digest_random_window_planner",
-            hour="0",
-            minute="5",
-        )
-        _schedule_today_random_slots(
+) -> DailyPlan:
+    """Loads or generates today's plan in Redis and schedules upcoming APScheduler jobs."""
+    now_local = datetime.now(settings.tz)
+    recent_sets = await digest_service.recent_modifier_sets()
+    registered_ids = frozenset(desc.id for desc in digest_service.registered_modifiers())
+    plan = await daily_plan_store.get_or_create_plan(
+        plan_date=now_local.date(),
+        settings=settings.digest,
+        registered_ids=registered_ids,
+        recent_sets=recent_sets,
+    )
+    if scheduler_manager is not None:
+        _schedule_daily_plan_jobs(
             scheduler_manager=scheduler_manager,
-            random_slots=frozen_random,
-            settings=settings,
+            plan=plan,
+            now_local=now_local,
             digest_service=digest_service,
         )
+    return plan
 
 
 async def run_bot(settings: Settings) -> None:
@@ -543,6 +527,34 @@ async def run_bot(settings: Settings) -> None:
         session_factory=db_manager.session_factory,
         screen_manager=screen_manager,
     )
+    daily_plan_store = DailyPlanStore(redis_manager.client, tz=settings.tz)
+    scheduler_manager: SchedulerManager | None = (
+        SchedulerManager(settings.tz)
+        if settings.scheduler.enabled and not settings.scheduler.standalone_mode
+        else None
+    )
+
+    async def _reroll_today_plan() -> DailyPlan:
+        now_local = datetime.now(settings.tz)
+        recent_sets = await sunshine.digest_service.recent_modifier_sets()
+        registered_ids = frozenset(
+            desc.id for desc in sunshine.digest_service.registered_modifiers()
+        )
+        updated = await daily_plan_store.reroll_remaining_plan(
+            now_local=now_local,
+            settings=settings.digest,
+            registered_ids=registered_ids,
+            recent_sets=recent_sets,
+        )
+        if scheduler_manager is not None:
+            _schedule_daily_plan_jobs(
+                scheduler_manager=scheduler_manager,
+                plan=updated,
+                now_local=now_local,
+                digest_service=sunshine.digest_service,
+            )
+        return updated
+
     dp = _build_dispatcher(
         settings=settings,
         db_manager=db_manager,
@@ -553,6 +565,8 @@ async def run_bot(settings: Settings) -> None:
         http_client=http_client,
         vault=vault,
         sunshine=sunshine,
+        daily_plan_store=daily_plan_store,
+        reroll_plan_cb=_reroll_today_plan,
     )
     await set_bot_commands(bot, lexicon)
 
@@ -567,10 +581,23 @@ async def run_bot(settings: Settings) -> None:
         )
         await health_server.start()
 
-    scheduler_manager: SchedulerManager | None = None
-    if settings.scheduler.enabled and not settings.scheduler.standalone_mode:
-        scheduler_manager = SchedulerManager(settings.tz)
-        _schedule_digest_slots(
+    if scheduler_manager is not None:
+        async def _daily_planner_job() -> None:
+            await _ensure_and_schedule_today_plan(
+                daily_plan_store=daily_plan_store,
+                scheduler_manager=scheduler_manager,
+                settings=settings,
+                digest_service=sunshine.digest_service,
+            )
+
+        scheduler_manager.add_cron_job(
+            _daily_planner_job,
+            job_id="digest_daily_planner",
+            hour="0",
+            minute="5",
+        )
+        await _ensure_and_schedule_today_plan(
+            daily_plan_store=daily_plan_store,
             scheduler_manager=scheduler_manager,
             settings=settings,
             digest_service=sunshine.digest_service,

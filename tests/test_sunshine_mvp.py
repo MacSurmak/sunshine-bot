@@ -40,6 +40,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Location, Message, TelegramObject
 from pydantic import BaseModel, SecretStr
 
+from bot_core.application.daily_planner import PlannedDigest
 from bot_core.application.digest_service import (
     DigestDeliveryResult,
     DigestGenerationError,
@@ -460,7 +461,7 @@ async def test_digest_service_fails_fast_on_llm_error(
         space=space,
     )
     with pytest.raises(DigestGenerationError):
-        await service.generate_test_digest(777, slot_id="morning")
+        await service.generate_test_digest(777, modifier_ids=("weather_today",))
     mock_screen.send_rich_notice.assert_not_awaited()
 
 
@@ -720,8 +721,7 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
     )
     res = await service.generate_test_digest(
         777,
-        slot_id="morning",
-        modifier_ids=("nickname", "saved_places", "weather_today", "this_day_in_history"),
+        modifier_ids=("nickname", "weather_today", "this_day_in_history"),
     )
     assert res.digest_id is None
     assert "search_web" not in seen_tool_names
@@ -1025,12 +1025,10 @@ async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in
         telegram_id: int,
         *,
         modifier_ids: Sequence[str] | None = None,
-        slot_id: str | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> DigestDeliveryResult:
         _ = modifier_ids
         assert telegram_id == 777
-        assert slot_id == "morning"
         if on_progress is not None:
             await on_progress("Собрал погоду")
             await on_progress("Модификаторы: фото Immich")
@@ -1064,7 +1062,7 @@ async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in
 
     await _run_admin_test_digest(
         user=admin_user,
-        slot_id="morning",
+        modifier_ids=("weather_today",),
         digest_service=digest_service,
         responder=responder,
     )
@@ -1174,7 +1172,12 @@ async def test_scheduled_morning_digest_broadcasts_identical_rich_message_with_i
         space=space,
         immich_client=mock_immich,
     )
-    await service.run_scheduled_digest("morning")
+    planned_morning = PlannedDigest(
+        index=0,
+        run_at=datetime(2026, 12, 23, 9, 0, tzinfo=test_settings.tz),
+        modifier_ids=("nickname", "weather_today", "notes"),
+    )
+    await service.run_planned_digest(planned_morning)
 
     assert mock_screen.send_rich_notice.await_count == 2
     sent_rich = [call.kwargs["rich_message"] for call in mock_screen.send_rich_notice.await_args_list]

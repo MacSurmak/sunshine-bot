@@ -28,7 +28,9 @@ Extension Point:
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
+from enum import StrEnum
 from pathlib import Path
 from typing import Final
 from urllib.parse import quote_plus
@@ -140,73 +142,120 @@ class LlmSettings(_StrictModel):
     searxng_url: str = ""
 
 
-class DigestSlotSettings(_StrictModel):
-    """Declarative scheduled digest slot (cron time + required/random modifier sets)."""
+_TIME_WINDOW_RE: Final[re.Pattern[str]] = re.compile(
+    r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$"
+)
+_INT_RANGE_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)(?:-(\d+))?$")
 
-    id: str = Field(min_length=1, max_length=16, pattern=r"^[a-z0-9_]+$")
-    label: str = Field(min_length=1, max_length=64)
-    hour: int = Field(ge=0, le=23)
-    minute: int = Field(ge=0, le=59)
-    window_end_hour: int | None = Field(default=None, ge=0, le=23)
-    window_end_minute: int | None = Field(default=None, ge=0, le=59)
-    required: tuple[str, ...] = ()
-    random_pool: tuple[str, ...] = ()
-    random_min: int = Field(default=0, ge=0, le=20)
-    random_max: int = Field(default=0, ge=0, le=20)
-    exclude_same_day_from: tuple[str, ...] = ()
 
-    @property
-    def has_random_window(self) -> bool:
-        """True when this slot schedules at a random minute inside `[start, window_end]`."""
-        return self.window_end_hour is not None and self.window_end_minute is not None
+def _parse_time_window(raw: str) -> tuple[int, int]:
+    match = _TIME_WINDOW_RE.match(raw.strip())
+    if match is None:
+        msg = f"Invalid time window '{raw}' (expected 'HH:MM-HH:MM')"
+        raise ValueError(msg)
+    start_min = int(match.group(1)) * 60 + int(match.group(2))
+    end_min = int(match.group(3)) * 60 + int(match.group(4))
+    if end_min <= start_min:
+        msg = f"Time window '{raw}' end must be strictly after start"
+        raise ValueError(msg)
+    return start_min, end_min
 
-    @model_validator(mode="after")
-    def _validate_random_bounds(self) -> DigestSlotSettings:
-        if self.random_min > self.random_max:
-            msg = f"Slot '{self.id}': random_min ({self.random_min}) > random_max ({self.random_max})"
-            raise ValueError(msg)
-        if (self.window_end_hour is None) != (self.window_end_minute is None):
-            msg = f"Slot '{self.id}': set both window_end_hour and window_end_minute, or omit both"
-            raise ValueError(msg)
-        if self.window_end_hour is not None and self.window_end_minute is not None:
-            start_min = self.hour * 60 + self.minute
-            end_min = self.window_end_hour * 60 + self.window_end_minute
-            if end_min <= start_min:
-                msg = f"Slot '{self.id}': window_end must be strictly after start time"
-                raise ValueError(msg)
-        return self
+
+def _parse_int_range(raw: str, *, field_name: str, min_val: int, max_val: int) -> tuple[int, int]:
+    match = _INT_RANGE_RE.match(raw.strip())
+    if match is None:
+        msg = f"Invalid {field_name} range '{raw}' (expected 'N' or 'LO-HI')"
+        raise ValueError(msg)
+    lo = int(match.group(1))
+    hi = int(match.group(2)) if match.group(2) is not None else lo
+    if lo < min_val or hi > max_val or lo > hi:
+        msg = f"{field_name} '{raw}' must satisfy {min_val} <= lo <= hi <= {max_val}"
+        raise ValueError(msg)
+    return lo, hi
+
+
+class ModifierPlacement(StrEnum):
+    """Declarative position rule for a modifier inside a daily plan."""
+
+    FIRST = "first"
+    AFTER_FIRST = "after_first"
+    LAST = "last"
+    ANY = "any"
+
+
+class DigestModifierPolicy(_StrictModel):
+    """Declarative placement, requirement, weight, and quota policy for one modifier."""
+
+    placement: ModifierPlacement = ModifierPlacement.ANY
+    required: bool = False
+    weight: float = Field(default=1.0, gt=0.0, le=100.0)
+    max_per_day: int = Field(default=1, ge=1, le=20)
+    slot_cost: int = Field(default=1, ge=0, le=5)
 
 
 class DigestSettings(_StrictModel):
-    """Declarative digest slots and blind nickname shortlist parameters."""
+    """Unified slotless daily digest planner and nickname space parameters."""
 
-    slots: tuple[DigestSlotSettings, ...] = Field(min_length=1)
+    window: str = Field(default="09:00-22:00", min_length=11, max_length=11)
+    daily_count: str = Field(default="3-5", min_length=1, max_length=10)
+    min_gap_minutes: int = Field(default=90, ge=15, le=480)
+    modifiers_per_message: str = Field(default="1-2", min_length=1, max_length=10)
+    modifiers: dict[str, DigestModifierPolicy] = Field(min_length=1)
     space_path: str = Field(min_length=1)
+    embedder_url: str = Field(default="")
     world_cities_path: str = Field(default="data/world_cities.tsv.gz", min_length=1)
     taste_count: int = Field(ge=1, le=50)
     explore_count: int = Field(ge=1, le=50)
     history_context_days: int = Field(ge=1, le=30)
 
-    @model_validator(mode="after")
-    def _validate_slots(self) -> DigestSettings:
-        ids = [slot.id for slot in self.slots]
-        if len(set(ids)) != len(ids):
-            msg = "digest.slots contains duplicate slot ids"
-            raise ValueError(msg)
-        known = frozenset(ids)
-        for slot in self.slots:
-            for ref in slot.exclude_same_day_from:
-                if ref not in known or ref == slot.id:
-                    msg = f"Slot '{slot.id}' references invalid exclude_same_day_from='{ref}'"
-                    raise ValueError(msg)
-        return self
+    @property
+    def window_start_minutes(self) -> int:
+        """Start of active daily digest window in minutes since local midnight."""
+        return _parse_time_window(self.window)[0]
 
-    def get_slot(self, slot_id: str) -> DigestSlotSettings | None:
-        """Returns the configured slot matching `slot_id`, or None if absent."""
-        for slot in self.slots:
-            if slot.id == slot_id:
-                return slot
-        return None
+    @property
+    def window_end_minutes(self) -> int:
+        """End of active daily digest window in minutes since local midnight."""
+        return _parse_time_window(self.window)[1]
+
+    @property
+    def daily_count_bounds(self) -> tuple[int, int]:
+        """Inclusive `(min, max)` message count per day."""
+        return _parse_int_range(self.daily_count, field_name="daily_count", min_val=1, max_val=12)
+
+    @property
+    def modifiers_per_message_bounds(self) -> tuple[int, int]:
+        """Inclusive `(min, max)` content modifier cost per message."""
+        return _parse_int_range(
+            self.modifiers_per_message,
+            field_name="modifiers_per_message",
+            min_val=1,
+            max_val=10,
+        )
+
+    @model_validator(mode="after")
+    def _validate_daily_schedule(self) -> DigestSettings:
+        start_min, end_min = _parse_time_window(self.window)
+        lo_count, _ = _parse_int_range(
+            self.daily_count, field_name="daily_count", min_val=1, max_val=12
+        )
+        _parse_int_range(
+            self.modifiers_per_message,
+            field_name="modifiers_per_message",
+            min_val=1,
+            max_val=10,
+        )
+        if self.min_gap_minutes * (lo_count - 1) > (end_min - start_min):
+            msg = (
+                f"digest.window '{self.window}' cannot fit minimum daily_count={lo_count} "
+                f"with min_gap_minutes={self.min_gap_minutes}"
+            )
+            raise ValueError(msg)
+        embedder = self.embedder_url.strip()
+        if embedder and not embedder.startswith(("http://", "https://")):
+            msg = "digest.embedder_url must start with 'http://' or 'https://' when set"
+            raise ValueError(msg)
+        return self
 
 
 class ImmichSettings(_StrictModel):

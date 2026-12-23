@@ -78,6 +78,15 @@ class SchedulerManager:
             max_instances=1,
         )
 
+    def remove_jobs_with_prefix(self, prefix: str) -> int:
+        """Removes all scheduled jobs whose ID starts with `prefix`."""
+        removed = 0
+        for job in self._scheduler.get_jobs():
+            if isinstance(job.id, str) and job.id.startswith(prefix):
+                self._scheduler.remove_job(job.id)
+                removed += 1
+        return removed
+
     def start(self) -> None:
         """Starts the scheduler if not already running."""
         if not self._started:

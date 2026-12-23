@@ -270,16 +270,7 @@ async def test_registry_selects_2_to_3_modifiers_with_antirepeat_and_runs_dag() 
     history = parse_digest_history([prev_blob])
     assert history.recent_modifier_sets == (frozenset({"world_city", "earth_news"}),)
 
-    picked = registry.select_for_slot(
-        required=(),
-        random_pool=("world_city", "earth_news", "this_day_in_history"),
-        random_min=2,
-        random_max=3,
-        recent_sets=history.recent_modifier_sets,
-    )
-    assert 2 <= len(picked) <= 3
-    assert frozenset(picked) != history.recent_modifier_sets[0]
-
+    picked = ("world_city", "earth_news", "this_day_in_history")
     ctx = _make_ctx(target_date=date(2026, 12, 18), recent_blobs=[prev_blob])
     report = await run_modifier_dag(registry.resolve(picked), ctx)
     assert len(report.succeeded_ids) == len(picked)

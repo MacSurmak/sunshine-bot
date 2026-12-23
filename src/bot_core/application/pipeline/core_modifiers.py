@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import Final
 
 from pydantic import BaseModel, Field
@@ -56,6 +56,7 @@ from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
     RATING_WEIGHTS,
     NicknameSpace,
+    NicknameSpaceStore,
     ReactionRecord,
     SamplerError,
     SamplerState,
@@ -83,6 +84,7 @@ def build_sampler_state(
     cooldown_words: set[str],
     space: NicknameSpace,
     now_utc: datetime,
+    pet_name_words: Sequence[str] = (),
 ) -> SamplerState:
     """Builds `SamplerState` from recent DB digests and shortlist cooldown words."""
     shown_indices: list[int] = []
@@ -114,6 +116,13 @@ def build_sampler_state(
                 else RATING_WEIGHTS[digest.reaction]
             )
             dislikes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
+
+    seen_like_indices = {rec.word_index for rec in likes}
+    for raw_pet in pet_name_words:
+        pet_idx = space.word_to_index.get(raw_pet.strip().lower())
+        if pet_idx is not None and pet_idx not in seen_like_indices:
+            seen_like_indices.add(pet_idx)
+            likes.append(ReactionRecord(word_index=pet_idx, weight=1.0, age_days=0.0))
 
     excluded = frozenset(
         space.word_to_index[word] for word in cooldown_words if word in space.word_to_index
@@ -165,15 +174,21 @@ class NicknameModifier:
     def __init__(
         self,
         *,
-        space: NicknameSpace,
+        space: NicknameSpace | NicknameSpaceStore,
         taste_count: int,
         explore_count: int,
         history_context_days: int,
     ) -> None:
-        self._space = space
+        self._space_source = space
         self._taste_count = taste_count
         self._explore_count = explore_count
         self._history_context_days = history_context_days
+
+    @property
+    def _space(self) -> NicknameSpace:
+        if isinstance(self._space_source, NicknameSpaceStore):
+            return self._space_source.space
+        return self._space_source
 
     @property
     def id(self) -> str:
@@ -202,12 +217,14 @@ class NicknameModifier:
                 ref_date=local_today,
                 cooldown_days=_SHORTLIST_COOLDOWN_DAYS,
             )
+            pet_names = await repo.list_active_pet_names()
 
         base_state = build_sampler_state(
             digests=recent_digests,
             cooldown_words=cooldown_words,
             space=self._space,
             now_utc=now_utc,
+            pet_name_words=[item.lemma for item in pet_names],
         )
         already_offered: set[str] = set()
         offered_sources: dict[str, str] = {}
@@ -335,6 +352,67 @@ class NicknameModifier:
                     "(не придумывай и не меняй прозвище)."
                 ),
                 summary_label=f"прозвище «{display_word}»",
+                priority=_PRIORITY_NICKNAME,
+            ),
+        )
+
+
+
+class PetNameModifier:
+    """Daytime/evening addressing modifier reusing a liked morning nickname or curated pet names."""
+
+    @property
+    def id(self) -> str:
+        return "pet_name"
+
+    @property
+    def title_ru(self) -> str:
+        return "Домашнее прозвище"
+
+    @property
+    def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
+        return (COMPOSER_BRIEFS,)
+
+    @property
+    def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
+        return ()
+
+    async def run(self, ctx: PipelineContext) -> None:
+        local_tz = ctx.reference_local_dt.tzinfo
+        day_start_local = datetime.combine(ctx.local_today, time(0, 0), tzinfo=local_tz)
+        day_end_local = day_start_local + timedelta(days=1)
+        start_utc = day_start_local.astimezone(UTC)
+        end_utc = day_end_local.astimezone(UTC)
+
+        async with ctx.session_factory() as session:
+            repo = SunshineRepository(session)
+            liked_today = await repo.get_today_rated_nickname(
+                start_utc=start_utc,
+                end_utc=end_utc,
+            )
+            pet_names = await repo.list_active_pet_names()
+
+        chosen_word: str | None = None
+        if liked_today is not None and liked_today.display_word.strip():
+            chosen_word = liked_today.display_word.strip()
+        elif pet_names:
+            chosen_word = pet_names[secrets.randbelow(len(pet_names))].word.strip()
+
+        if not chosen_word:
+            return
+
+        ctx.bus.publish(
+            COMPOSER_BRIEFS,
+            ComposerBrief(
+                modifier_id=self.id,
+                heading="Прозвище для обращения",
+                body=(
+                    f"Выбранное прозвище: «{chosen_word}».\n"
+                    f"Вплети обращение через `<b>{chosen_word}</b>` в первое приветственное "
+                    "предложение и при желании мягко перекликнись с ним в тексте "
+                    "(не придумывай и не меняй прозвище)."
+                ),
+                summary_label=f"домашнее прозвище «{chosen_word}»",
                 priority=_PRIORITY_NICKNAME,
             ),
         )

@@ -21,7 +21,9 @@ Extension Point:
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -564,3 +566,147 @@ def _build_candidate(
         prior_score=float(prior_term[idx]),
         taste_score=float(taste_term[idx]),
     )
+
+
+_NEW_WORD_NEIGHBORS_K: Final[int] = 10
+_NEW_WORD_DEFAULT_ZIPF: Final[float] = 2.65
+_MIN_VECTOR_NORM: Final[float] = 1e-12
+_EXPECTED_VECTOR_NDIM: Final[int] = 2
+
+
+def append_words_to_space_file(
+    *,
+    path: Path,
+    space: NicknameSpace,
+    new_words: Sequence[str],
+    new_vectors: npt.NDArray[np.float32],
+) -> NicknameSpace:
+    """Appends out-of-vocabulary words and their embeddings into `nicknames_space.npz` atomically."""
+    if new_vectors.ndim != _EXPECTED_VECTOR_NDIM or new_vectors.shape[0] != len(new_words):
+        msg = (
+            f"new_vectors shape {new_vectors.shape} does not match "
+            f"{len(new_words)} words"
+        )
+        raise SamplerError(msg)
+    if new_vectors.shape[1] != space.semantic.shape[1]:
+        msg = (
+            f"Embedding dim mismatch: space has {space.semantic.shape[1]}, "
+            f"got {new_vectors.shape[1]}"
+        )
+        raise SamplerError(msg)
+
+    filtered_words: list[str] = []
+    filtered_rows: list[npt.NDArray[np.float32]] = []
+    seen_new: set[str] = set()
+    for idx, raw_word in enumerate(new_words):
+        lemma = raw_word.strip().lower()
+        if not lemma or lemma in space.word_to_index or lemma in seen_new:
+            continue
+        vec = np.asarray(new_vectors[idx], dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm < _MIN_VECTOR_NORM:
+            msg = f"Zero-norm embedding vector for word '{lemma}'"
+            raise SamplerError(msg)
+        seen_new.add(lemma)
+        filtered_words.append(lemma)
+        filtered_rows.append(np.asarray(vec / norm, dtype=np.float32))
+
+    if not filtered_words:
+        return space
+
+    added_e = np.vstack(filtered_rows).astype(np.float32)
+    sims = added_e @ space.semantic.T
+    k = min(_NEW_WORD_NEIGHBORS_K, space.semantic.shape[0])
+    top_idx = np.argpartition(sims, -k, axis=1)[:, -k:]
+    row_arange = np.arange(len(filtered_words))[:, np.newaxis]
+    top_sims = sims[row_arange, top_idx]
+    added_rk = np.mean(top_sims, axis=1).astype(np.float32)
+    added_b_init = np.mean(space.b_init[top_idx], axis=1).astype(np.float32)
+
+    n_add = len(filtered_words)
+    added_words_arr = np.asarray(filtered_words, dtype=str)
+    words = np.concatenate([space.words, added_words_arr])
+    lemmas = np.concatenate([space.lemmas, added_words_arr])
+    gender = np.concatenate([space.gender, np.full(n_add, 3, dtype=np.int8)])
+    number = np.concatenate([space.number, np.zeros(n_add, dtype=np.int8)])
+    is_indeclinable = np.concatenate([space.is_indeclinable, np.zeros(n_add, dtype=np.bool_)])
+    zipf = np.concatenate(
+        [space.zipf, np.full(n_add, _NEW_WORD_DEFAULT_ZIPF, dtype=np.float32)]
+    )
+    semantic = np.vstack([space.semantic, added_e]).astype(np.float32)
+    r_k = np.concatenate([space.r_k, added_rk]).astype(np.float32)
+    b_init = np.concatenate([space.b_init, added_b_init]).astype(np.float32)
+
+    meta_dict: dict[str, str | int | float] = dict(space.meta)
+    meta_dict["vocab_size"] = int(words.shape[0])
+    meta_json_str = json.dumps(meta_dict, ensure_ascii=False)
+
+    tmp_path = path.with_suffix(".tmp.npz")
+    np.savez_compressed(
+        tmp_path,
+        words=words,
+        lemmas=lemmas,
+        gender=gender,
+        number=number,
+        is_indeclinable=is_indeclinable,
+        zipf=zipf,
+        E=semantic,
+        r_k=r_k,
+        b_init=b_init,
+        meta_json=np.asarray(meta_json_str),
+    )
+    tmp_path.replace(path)
+
+    word_to_index = MappingProxyType({str(w): idx for idx, w in enumerate(words)})
+    return NicknameSpace(
+        words=words,
+        lemmas=lemmas,
+        gender=gender,
+        number=number,
+        is_indeclinable=is_indeclinable,
+        zipf=zipf,
+        semantic=semantic,
+        r_k=r_k,
+        b_init=b_init,
+        form_penalty=_compute_form_penalty(words),
+        familiarity=_compute_familiarity(zipf),
+        meta=MappingProxyType(meta_dict),
+        word_to_index=word_to_index,
+    )
+
+
+class NicknameSpaceStore:
+    """Thread-safe holder around `NicknameSpace` supporting atomic live `.npz` appends."""
+
+    def __init__(self, *, path: Path, space: NicknameSpace) -> None:
+        self._path = path
+        self._space = space
+        self._lock = asyncio.Lock()
+
+    @property
+    def space(self) -> NicknameSpace:
+        """Returns the current immutable `NicknameSpace` snapshot."""
+        return self._space
+
+    @property
+    def path(self) -> Path:
+        """Returns the backing `.npz` file path."""
+        return self._path
+
+    async def append_words(
+        self,
+        words: Sequence[str],
+        vectors: npt.NDArray[np.float32],
+    ) -> int:
+        """Atomically appends new words to `.npz` and hot-swaps the in-memory space."""
+        async with self._lock:
+            before = int(self._space.words.shape[0])
+            updated = await asyncio.to_thread(
+                append_words_to_space_file,
+                path=self._path,
+                space=self._space,
+                new_words=words,
+                new_vectors=vectors,
+            )
+            self._space = updated
+            return int(updated.words.shape[0]) - before

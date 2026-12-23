@@ -9,8 +9,11 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
 
+import fakeredis.aioredis
 import httpx
+import numpy as np
 import pytest
 from aiogram.types import (
     InputRichBlockDetails,
@@ -27,6 +30,10 @@ from aiogram.types import (
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
+from bot_core.application.daily_planner import (
+    DailyPlanStore,
+    build_daily_plan,
+)
 from bot_core.application.digest_service import (
     DigestService,
     _build_composer_tools,
@@ -71,8 +78,13 @@ from bot_core.application.pipeline import (
     serialize_run_metadata,
     strip_section_markers,
 )
-from bot_core.application.pipeline.artifacts import HistoryTag
-from bot_core.application.pipeline.core_modifiers import WeatherModifier
+from bot_core.application.pipeline.artifacts import NICKNAME_SELECTIONS, HistoryTag
+from bot_core.application.pipeline.core_modifiers import (
+    PetNameModifier,
+    SavedPlacesModifier,
+    WeatherModifier,
+    build_sampler_state,
+)
 from bot_core.application.pipeline.photo_selection import (
     compute_dhash,
     deduplicate_by_dhash_async,
@@ -92,8 +104,15 @@ from bot_core.application.pipeline.thematic_modifiers import (
     WorldCityModifier,
     _format_place_from_levels,
 )
-from bot_core.config.settings import DigestSettings, DigestSlotSettings
+from bot_core.config.settings import (
+    DigestModifierPolicy,
+    DigestSettings,
+    ModifierPlacement,
+)
 from bot_core.domain.exceptions import BotCoreError
+from bot_core.domain.models import User
+from bot_core.domain.sunshine import DigestReaction
+from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.geo import WorldCity, WorldCityCatalog
 from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient
 from bot_core.infrastructure.clients.llm import (
@@ -113,9 +132,15 @@ from bot_core.infrastructure.clients.openalex import (
 )
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
 from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
+from bot_core.infrastructure.db.engine import DatabaseManager
+from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
+from bot_core.infrastructure.nicknames.sampler import (
+    NicknameSpace,
+    NicknameSpaceStore,
+    load_nickname_space,
+)
 from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import LexiconRegistry
-from bot_core.main import _pick_random_slot_time
 from bot_core.presentation.callbacks import TestBuilderCb as BuilderCb
 from bot_core.presentation.handlers.sunshine import (
     cb_test_builder_random,
@@ -394,16 +419,17 @@ def test_history_metadata_roundtrip_and_digest_slot_validation() -> None:
     assert hist.values_for("world_city_country") == frozenset({"IS"})
     assert hist.values_for("immich_asset_id") == frozenset({"img-42"})
 
-    with pytest.raises(ValidationError, match="duplicate"):
+    with pytest.raises(ValidationError, match="cannot fit"):
         DigestSettings(
+            window="09:00-10:00",
+            daily_count="3-5",
+            min_gap_minutes=60,
+            modifiers_per_message="1-2",
+            modifiers={"nickname": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True)},
             space_path="data/space.npz",
             taste_count=15,
             explore_count=15,
             history_context_days=14,
-            slots=(
-                DigestSlotSettings(id="dup", label="A", hour=9, minute=0),
-                DigestSlotSettings(id="dup", label="B", hour=20, minute=0),
-            ),
         )
 
 
@@ -1005,49 +1031,255 @@ def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
     assert err_ok == ""
 
 
-def test_random_window_slot_settings_and_picker() -> None:
-    """DigestSlotSettings validates random windows and composer exposes single unified submit_digest."""
+
+def _make_tiny_space(npz_path: Path | None = None) -> NicknameSpace:
+    words = np.asarray(["булочка", "пряник", "выдра", "суслик"], dtype=str)
+    lemmas = words.copy()
+    gender = np.asarray([1, 0, 1, 0], dtype=np.int8)
+    number = np.zeros(4, dtype=np.int8)
+    is_indeclinable = np.zeros(4, dtype=np.bool_)
+    zipf = np.asarray([3.1, 2.8, 2.5, 2.4], dtype=np.float32)
+    semantic = np.eye(4, dtype=np.float32)
+    r_k = np.full(4, 0.2, dtype=np.float32)
+    b_init = np.asarray([0.8, 0.7, 0.6, 0.5], dtype=np.float32)
+    meta_json = '{"model": "test", "vocab_size": 4}'
+    target = npz_path if npz_path is not None else Path("/tmp/test_tiny_space.npz")
+    np.savez_compressed(
+        target,
+        words=words,
+        lemmas=lemmas,
+        gender=gender,
+        number=number,
+        is_indeclinable=is_indeclinable,
+        zipf=zipf,
+        E=semantic,
+        r_k=r_k,
+        b_init=b_init,
+        meta_json=np.asarray(meta_json),
+    )
+    return load_nickname_space(target)
+
+
+def test_slotless_daily_planner_guarantees_and_spacing() -> None:
+    """Slotless daily planner guarantees first-message required modifiers, spacing, and slot_cost."""
     tools = _build_composer_tools()
     assert len(tools) == 1
     assert tools[0]["function"]["name"] == "submit_digest"
 
-    slot = DigestSlotSettings(
-        id="day_1",
-        label="Дневной выпуск",
-        hour=12,
-        minute=0,
-        window_end_hour=14,
-        window_end_minute=30,
-        required=(),
-        random_pool=("immich_memory",),
-        random_min=1,
-        random_max=1,
+    cfg = DigestSettings(
+        window="09:00-22:00",
+        daily_count="4-4",
+        min_gap_minutes=90,
+        modifiers_per_message="1-2",
+        modifiers={
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=0),
+            "pet_name": DigestModifierPolicy(placement=ModifierPlacement.AFTER_FIRST, required=True, slot_cost=0),
+            "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True),
+            "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, weight=2.0),
+            "notes": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=2.5, max_per_day=1),
+            "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=2.0, max_per_day=1),
+            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.5, max_per_day=1),
+            "earth_news": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.0, max_per_day=1),
+        },
+        space_path="data/nicknames_space.npz",
+        taste_count=15,
+        explore_count=15,
+        history_context_days=12,
     )
-    assert slot.has_random_window is True
+    registered = frozenset(cfg.modifiers.keys())
+    tz = ZoneInfo("Europe/Moscow")
+    plan = build_daily_plan(
+        plan_date=date(2026, 12, 23),
+        tz=tz,
+        settings=cfg,
+        registered_ids=registered,
+    )
+    assert len(plan.entries) == 4
+    # First entry MUST have nickname and weather_today, and NOT pet_name
+    assert "nickname" in plan.entries[0].modifier_ids
+    assert "weather_today" in plan.entries[0].modifier_ids
+    assert "pet_name" not in plan.entries[0].modifier_ids
+    # Every subsequent entry MUST have pet_name and NOT nickname/weather_today
+    for entry in plan.entries[1:]:
+        assert "pet_name" in entry.modifier_ids
+        assert "nickname" not in entry.modifier_ids
+        assert "weather_today" not in entry.modifier_ids
+    # Every timestamp inside [09:00, 22:00] and pairwise >= 90 min apart
+    for idx, entry in enumerate(plan.entries):
+        mins = entry.run_at.hour * 60 + entry.run_at.minute
+        assert 9 * 60 <= mins <= 22 * 60
+        if idx > 0:
+            delta_min = (entry.run_at - plan.entries[idx - 1].run_at).total_seconds() / 60.0
+            assert delta_min >= 90.0
 
-    early = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
-    picked = _pick_random_slot_time(slot, now_local=early)
-    assert picked is not None
-    assert datetime(2026, 12, 23, 12, 0, tzinfo=UTC) <= picked <= datetime(2026, 12, 23, 14, 30, tzinfo=UTC)
 
-    late = datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
-    assert _pick_random_slot_time(slot, now_local=late) is None
+@pytest.mark.asyncio
+async def test_daily_plan_store_persistence_and_reroll() -> None:
+    """DailyPlanStore persists plans in Redis and reroll keeps past entries intact."""
+    redis_client = fakeredis.aioredis.FakeRedis()
+    tz = ZoneInfo("Europe/Moscow")
+    store = DailyPlanStore(redis_client, tz=tz)
+    cfg = DigestSettings(
+        window="09:00-22:00",
+        daily_count="3-4",
+        min_gap_minutes=90,
+        modifiers_per_message="1-2",
+        modifiers={
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=0),
+            "pet_name": DigestModifierPolicy(placement=ModifierPlacement.AFTER_FIRST, required=True, slot_cost=0),
+            "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True),
+            "notes": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=2.0),
+            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.5),
+        },
+        space_path="data/nicknames_space.npz",
+        taste_count=15,
+        explore_count=15,
+        history_context_days=12,
+    )
+    registered = frozenset(cfg.modifiers.keys())
+    plan_a = await store.get_or_create_plan(
+        plan_date=date(2026, 12, 23),
+        settings=cfg,
+        registered_ids=registered,
+    )
+    plan_b = await store.get_or_create_plan(
+        plan_date=date(2026, 12, 23),
+        settings=cfg,
+        registered_ids=registered,
+    )
+    assert plan_a == plan_b
 
-    with pytest.raises(ValidationError):
-        DigestSlotSettings(
-            id="bad_partial",
-            label="Bad",
-            hour=12,
-            minute=0,
-            window_end_hour=14,
+    midday = datetime(2026, 12, 23, 14, 0, tzinfo=tz)
+    past_before = tuple(e for e in plan_a.entries if e.run_at <= midday)
+    rerolled = await store.reroll_remaining_plan(
+        now_local=midday,
+        settings=cfg,
+        registered_ids=registered,
+    )
+    assert rerolled.entries[: len(past_before)] == past_before
+    for future_entry in rerolled.entries[len(past_before) :]:
+        assert future_entry.run_at >= midday
+
+
+def test_registry_auto_pulls_saved_places_for_weather() -> None:
+    """ModifierRegistry.resolve automatically includes saved_places when weather_today is requested."""
+    weather_mock = AsyncMock()
+    reg = ModifierRegistry(
+        [
+            SavedPlacesModifier(),
+            WeatherModifier(forecast_tomorrow=False, weather_client=weather_mock),
+        ]
+    )
+    resolved = reg.resolve(["weather_today"])
+    assert [a.id for a in resolved] == ["saved_places", "weather_today"]
+
+
+@pytest.mark.asyncio
+async def test_pet_name_modifier_reuses_liked_morning_or_falls_back_to_curated(
+    db_manager: DatabaseManager,
+) -> None:
+    """PetNameModifier reuses today's 4/5-rated nickname, else picks from curated pet_names."""
+    tz = ZoneInfo("Europe/Moscow")
+    now_local = datetime(2026, 12, 23, 15, 0, tzinfo=tz)
+    async with db_manager.session_factory() as session:
+        user = User(telegram_id=777, full_name="Arina", username="arina", lang="ru", is_authorized=True)
+        session.add(user)
+        await session.flush()
+        repo = SunshineRepository(session)
+        await repo.add_pet_name(word="Солнышко", added_by=101)
+        await session.commit()
+
+    # Case 1: no morning digest rated 4/5 -> uses curated pet_name
+    bus1 = ArtifactBus()
+    ctx1 = PipelineContext(
+        slot_id="plan_2",
+        slot_label="Выпуск #2",
+        reference_local_dt=now_local,
+        bus=bus1,
+        subagent=AsyncMock(),
+        history=parse_digest_history([]),
+        session_factory=db_manager.session_factory,
+    )
+    await PetNameModifier().run(ctx1)
+    briefs1 = bus1.get(COMPOSER_BRIEFS)
+    assert len(briefs1) == 1
+    assert "Солнышко" in briefs1[0].body
+    assert bus1.get(NICKNAME_SELECTIONS) == ()
+
+    # Case 2: morning digest rated 5/5 -> reuses today's morning display_word
+    async with db_manager.session_factory() as session:
+        repo = SunshineRepository(session)
+        digest = await repo.create_digest(
+            user_id=user.id,
+            slot_id="plan_1",
+            base_word="мандаринка",
+            display_word="Мандаринка",
+            word_source="taste",
+            html_text="Привет!",
+            weather_json="{}",
+        )
+        digest.created_at = datetime(2026, 12, 23, 6, 30, tzinfo=UTC)
+        await repo.set_reaction(digest.id, DigestReaction.RATE_5, 1.0)
+        await session.commit()
+
+    bus2 = ArtifactBus()
+    ctx2 = PipelineContext(
+        slot_id="plan_2",
+        slot_label="Выпуск #2",
+        reference_local_dt=now_local,
+        bus=bus2,
+        subagent=AsyncMock(),
+        history=parse_digest_history([]),
+        session_factory=db_manager.session_factory,
+    )
+    await PetNameModifier().run(ctx2)
+    briefs2 = bus2.get(COMPOSER_BRIEFS)
+    assert len(briefs2) == 1
+    assert "Мандаринка" in briefs2[0].body
+    assert bus2.get(NICKNAME_SELECTIONS) == ()
+
+    # Case 3: pet_name_words inject positive taste anchors into SamplerState
+    space = _make_tiny_space()
+    state = build_sampler_state(
+        digests=(),
+        cooldown_words=set(),
+        space=space,
+        now_utc=datetime.now(UTC),
+        pet_name_words=[str(space.words[0])],
+    )
+    assert len(state.likes) == 1
+    assert state.likes[0].word_index == 0
+    assert state.likes[0].weight == 1.0
+
+
+@pytest.mark.asyncio
+async def test_append_words_to_space_and_embedder_client(tmp_path: Path) -> None:
+    """NicknameSpaceStore appends OOV words atomically and EmbedderClient normalizes vectors."""
+    npz_path = tmp_path / "space.npz"
+    space = _make_tiny_space(npz_path=npz_path)
+    store = NicknameSpaceStore(path=npz_path, space=space)
+    dim = int(space.semantic.shape[1])
+
+    vec_raw = [3.0] + [0.0] * (dim - 1)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/embeddings"
+        return httpx.Response(
+            200,
+            json={"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": vec_raw}]},
         )
 
-    with pytest.raises(ValidationError):
-        DigestSlotSettings(
-            id="bad_order",
-            label="Bad",
-            hour=14,
-            minute=30,
-            window_end_hour=12,
-            window_end_minute=0,
-        )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        embedder = EmbedderClient(http_client=client, endpoint_url="http://embedder:8090/v1/embeddings")
+        vectors = await embedder.embed_texts(["мурзилка"])
+
+    assert vectors.shape == (1, dim)
+    assert abs(float(np.linalg.norm(vectors[0])) - 1.0) < 1e-5
+
+    added = await store.append_words(["мурзилка"], vectors)
+    assert added == 1
+    assert "мурзилка" in store.space.word_to_index
+
+    reloaded = load_nickname_space(npz_path)
+    assert "мурзилка" in reloaded.word_to_index
+    assert reloaded.words.shape[0] == space.words.shape[0] + 1

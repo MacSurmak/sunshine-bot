@@ -55,6 +55,7 @@ from aiogram.types import InputRichMessage
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from bot_core.application.daily_planner import PlannedDigest, build_daily_plan
 from bot_core.application.digest_trace import (
     DigestTraceRecorder,
     TraceSnapshot,
@@ -75,10 +76,9 @@ from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.registry import ModifierDescriptor, ModifierRegistry
 from bot_core.application.pipeline.rich_builder import build_rich_digest, strip_section_markers
 from bot_core.application.pipeline.subagent import SubagentRunner
-from bot_core.config.settings import DigestSlotSettings, Settings
+from bot_core.config.settings import ModifierPlacement, Settings
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import JsonValue, format_russian_date
-from bot_core.domain.sunshine import DailyDigest
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     LlmClientError,
@@ -267,38 +267,6 @@ def sanitize_telegram_html(raw_text: str) -> str:
     return cleaned
 
 
-def _ensure_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-def _collect_same_day_excluded_modifiers(
-    digests: Sequence[DailyDigest],
-    *,
-    excluded_slots: frozenset[str],
-    local_today: date,
-    settings: Settings,
-) -> frozenset[str]:
-    """Extracts modifier IDs already used today in slots listed in `exclude_same_day_from`."""
-    if not excluded_slots:
-        return frozenset()
-    blobs: list[str] = []
-    for item in digests:
-        if item.digest_type not in excluded_slots:
-            continue
-        created_local = _ensure_utc(item.created_at).astimezone(settings.tz)
-        if created_local.date() == local_today:
-            blobs.append(item.weather_json)
-    if not blobs:
-        return frozenset()
-    parsed = parse_digest_history(blobs)
-    combined: set[str] = set()
-    for mod_set in parsed.recent_modifier_sets:
-        combined.update(mod_set)
-    return frozenset(combined)
-
-
-
-
 def _format_composer_user_prompt(
     *,
     reference_local_dt: datetime,
@@ -390,32 +358,44 @@ class DigestService:
 
     def default_test_modifier_ids(self) -> tuple[str, ...]:
         """Returns default checked modifiers for the admin test checklist UI."""
-        first_slot = self._settings.digest.slots[0]
         available = set(self._registry.all_ids())
-        defaults = [mod_id for mod_id in first_slot.required if mod_id in available]
-        for mod_id in first_slot.random_pool[:2]:
-            if mod_id in available and mod_id not in defaults:
-                defaults.append(mod_id)
+        defaults = [
+            mod_id
+            for mod_id, policy in self._settings.digest.modifiers.items()
+            if mod_id in available and policy.required and policy.placement == ModifierPlacement.FIRST
+        ]
+        if not defaults:
+            defaults = list(self._registry.all_ids()[:2])
         return tuple(defaults)
 
     def pick_random_test_modifier_ids(self) -> tuple[str, ...]:
-        """Picks a fresh random valid modifier set for the test checklist quick-random action."""
-        slots = self._settings.digest.slots
-        chosen_slot = slots[secrets.randbelow(len(slots))]
-        return self._registry.select_for_slot(
-            required=chosen_slot.required,
-            random_pool=chosen_slot.random_pool,
-            random_min=chosen_slot.random_min,
-            random_max=chosen_slot.random_max,
-            recent_sets=(),
-        )
-
-    def resolve_reference_time(self, slot: DigestSlotSettings | None) -> datetime:
-        """Returns today's local date stamped with the slot's configured HH:MM (or current time)."""
+        """Picks a fresh random valid modifier set from a freshly simulated daily plan."""
         now_local = datetime.now(self._settings.tz)
-        if slot is None:
-            return now_local
-        return now_local.replace(hour=slot.hour, minute=slot.minute, second=0, microsecond=0)
+        plan = build_daily_plan(
+            plan_date=now_local.date(),
+            tz=self._settings.tz,
+            settings=self._settings.digest,
+            registered_ids=frozenset(self._registry.all_ids()),
+        )
+        if not plan.entries:
+            return self.default_test_modifier_ids()
+        chosen = plan.entries[secrets.randbelow(len(plan.entries))]
+        return chosen.modifier_ids
+
+    def modifier_title(self, mod_id: str) -> str:
+        """Returns the human-readable Russian title for `mod_id`."""
+        return self._registry.title_for(mod_id)
+
+    async def recent_modifier_sets(self) -> tuple[frozenset[str], ...]:
+        """Returns recent delivered modifier sets for daily-planner anti-repeat weighting."""
+        async with self._session_factory() as session:
+            repo = SunshineRepository(session)
+            since_utc = datetime.now(UTC) - timedelta(
+                days=self._settings.digest.history_context_days
+            )
+            recent_digests = await repo.list_digests_since(since_utc)
+        history = parse_digest_history([item.weather_json for item in recent_digests])
+        return history.recent_modifier_sets
 
     async def _complete_with_retry(
         self,
@@ -683,32 +663,17 @@ class DigestService:
         admin_telegram_id: int,
         *,
         modifier_ids: Sequence[str] | None = None,
-        slot_id: str | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> DigestDeliveryResult:
         """Dry-run admin test digest delivered strictly via `SendRichMessage` (0 DB writes)."""
         started = time.monotonic()
-        slot = self._settings.digest.get_slot(slot_id) if slot_id is not None else None
-        reference_local_dt = self.resolve_reference_time(slot)
-        resolved_slot_id = slot.id if slot is not None else "custom_test"
-        resolved_label = slot.label if slot is not None else "Тестовый конструктор"
-
-        if modifier_ids is not None:
-            active_ids: tuple[str, ...] = tuple(modifier_ids)
-        elif slot is not None:
-            active_ids = self._registry.select_for_slot(
-                required=slot.required,
-                random_pool=slot.random_pool,
-                random_min=slot.random_min,
-                random_max=slot.random_max,
-                recent_sets=(),
-            )
-        else:
-            active_ids = self.default_test_modifier_ids()
-
+        reference_local_dt = datetime.now(self._settings.tz)
+        active_ids: tuple[str, ...] = (
+            tuple(modifier_ids) if modifier_ids is not None else self.default_test_modifier_ids()
+        )
         generated = await self._generate_digest_content(
-            slot_id=resolved_slot_id,
-            slot_label=resolved_label,
+            slot_id="custom_test",
+            slot_label="Тестовый конструктор",
             reference_local_dt=reference_local_dt,
             modifier_ids=active_ids,
             on_progress=on_progress,
@@ -752,49 +717,21 @@ class DigestService:
                 for user in active_users
             ]
 
-    async def run_scheduled_digest(self, slot_id: str) -> None:
-        """Executes a configured cron slot and delivers one shared Rich Message to all recipients."""
-        slot = self._settings.digest.get_slot(slot_id)
-        if slot is None:
-            logger.error("Scheduled digest slot '{}' not found in settings.digest.slots", slot_id)
-            return
-
+    async def run_planned_digest(self, planned: PlannedDigest) -> None:
+        """Executes a pre-planned digest entry and delivers one shared Rich Message to all recipients."""
         recipients = await self._resolve_scheduled_recipients()
         if not recipients:
-            logger.warning("Scheduled digest slot '{}' skipped: no active users", slot.id)
+            logger.warning("Planned digest '{}' skipped: no active users", planned.slot_id)
             return
 
-        reference_local_dt = self.resolve_reference_time(slot)
+        reference_local_dt = planned.run_at.astimezone(self._settings.tz)
         local_today = reference_local_dt.date()
 
-        async with self._session_factory() as session:
-            repo = SunshineRepository(session)
-            since_utc = datetime.now(UTC) - timedelta(
-                days=self._settings.digest.history_context_days
-            )
-            recent_digests = await repo.list_digests_since(since_utc)
-
-        history = parse_digest_history([item.weather_json for item in recent_digests])
-        same_day_excluded = _collect_same_day_excluded_modifiers(
-            recent_digests,
-            excluded_slots=frozenset(slot.exclude_same_day_from),
-            local_today=local_today,
-            settings=self._settings,
-        )
-        modifier_ids = self._registry.select_for_slot(
-            required=slot.required,
-            random_pool=slot.random_pool,
-            random_min=slot.random_min,
-            random_max=slot.random_max,
-            recent_sets=history.recent_modifier_sets,
-            exclude_ids=same_day_excluded,
-        )
-
         generated = await self._generate_digest_content(
-            slot_id=slot.id,
-            slot_label=slot.label,
+            slot_id=planned.slot_id,
+            slot_label=planned.label,
             reference_local_dt=reference_local_dt,
-            modifier_ids=modifier_ids,
+            modifier_ids=planned.modifier_ids,
             on_progress=None,
         )
         owner = next((r for r in recipients if not r.is_admin), recipients[0])
@@ -817,8 +754,8 @@ class DigestService:
                     is_test=False,
                 )
         logger.info(
-            "Scheduled digest slot='{}' id={} delivered to {} recipients (word='{}', modifiers={})",
-            slot.id,
+            "Planned digest '{}' id={} delivered to {} recipients (word='{}', modifiers={})",
+            planned.slot_id,
             digest_id,
             len(recipients),
             generated.display_word,

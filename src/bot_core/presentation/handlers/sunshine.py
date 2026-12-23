@@ -32,8 +32,10 @@ from __future__ import annotations
 
 import html
 import math
+import re
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime
 from typing import Final
 
 from aiogram import F, Router
@@ -45,14 +47,16 @@ from loguru import logger
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.digest_trace import build_progress_body, format_admin_trace_html
 from bot_core.application.note_service import NoteService
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
-from bot_core.domain.formatting import format_signed_int
+from bot_core.domain.formatting import format_russian_date, format_signed_int
 from bot_core.domain.models import User
-from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
+from bot_core.domain.sunshine import ContextNote, DigestReaction, PetName, SavedPlace
+from bot_core.infrastructure.clients.embedder import EmbedderClient, EmbedderError
 from bot_core.infrastructure.clients.llm import LlmClientError
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import (
@@ -63,7 +67,11 @@ from bot_core.infrastructure.clients.openweather import (
     resolve_city_candidates,
 )
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
-from bot_core.infrastructure.nicknames.sampler import RATING_WEIGHTS
+from bot_core.infrastructure.nicknames.sampler import (
+    RATING_WEIGHTS,
+    NicknameSpaceStore,
+    SamplerError,
+)
 from bot_core.lexicon.schema import LexiconSchema
 from bot_core.presentation.callbacks import (
     DigestReactCb,
@@ -77,8 +85,10 @@ from bot_core.presentation.keyboards.common_kb import back_to_main_kb
 from bot_core.presentation.keyboards.sunshine_kb import (
     COLLECTION_PAGE_SCOPE,
     collection_kb,
+    daily_plan_kb,
     note_saved_kb,
     notes_kb,
+    pet_names_kb,
     place_alias_kb,
     place_cancel_kb,
     place_levels_kb,
@@ -90,7 +100,7 @@ from bot_core.presentation.keyboards.sunshine_kb import (
     weather_pick_kb,
 )
 from bot_core.presentation.messaging.screen_manager import Responder
-from bot_core.presentation.states import NoteAddState, PlaceAddState
+from bot_core.presentation.states import NoteAddState, PetNameAddState, PlaceAddState
 
 router: Final[Router] = Router(name="sunshine")
 _COLLECTION_PAGE_SIZE: Final[int] = 4
@@ -308,7 +318,6 @@ async def _run_admin_test_digest(
     digest_service: DigestService,
     responder: Responder,
     modifier_ids: Sequence[str] | None = None,
-    slot_id: str | None = None,
 ) -> None:
     """Generates and sends a dry-run test digest to the admin with a full agent trace."""
     started_at = time.monotonic()
@@ -336,7 +345,6 @@ async def _run_admin_test_digest(
         result = await digest_service.generate_test_digest(
             user.telegram_id,
             modifier_ids=modifier_ids,
-            slot_id=slot_id,
             on_progress=_on_progress,
         )
     except (BotCoreError, SQLAlchemyError) as exc:
@@ -925,6 +933,12 @@ async def cb_digest_reaction(
         )
         return
 
+    if reaction_enum == DigestReaction.RATE_5 and digest.display_word.strip():
+        await repo.add_pet_name(
+            word=digest.display_word.strip(),
+            added_by=user.telegram_id,
+            source="favorite",
+        )
     deliveries = await repo.list_deliveries(digest.id)
     await session.commit()
     logger.info(
@@ -1206,15 +1220,13 @@ async def _render_test_builder(
 @router.message(Command("test_digest"))
 async def cmd_test_digest(
     message: Message,
-    command: CommandObject,
     state: FSMContext,
     *,
     user: User,
-    settings: Settings,
     digest_service: DigestService,
     responder: Responder,
 ) -> None:
-    """Admin command opening the interactive modifier checklist or running a named slot."""
+    """Admin command opening the interactive modifier checklist."""
     _ = message
     if not user.is_admin:
         await responder.show_screen(
@@ -1223,18 +1235,6 @@ async def cmd_test_digest(
             force_new=True,
         )
         return
-
-    raw_slot = (command.args if command.args is not None else "").strip()
-    if raw_slot:
-        matched_slot = settings.digest.get_slot(raw_slot)
-        if matched_slot is not None:
-            await _run_admin_test_digest(
-                user=user,
-                digest_service=digest_service,
-                responder=responder,
-                slot_id=matched_slot.id,
-            )
-            return
 
     await _render_test_builder(
         state=state,
@@ -1445,6 +1445,411 @@ async def msg_free_location_weather(
     await responder.send_card(
         _format_weather_card(responder.l10n, snap),
         reply_markup=weather_card_kb(responder.l10n),
+    )
+
+
+
+_PET_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[,;\n]+")
+_MAX_PET_WORD_LEN: Final[int] = 64
+
+
+def _parse_pet_words(raw_text: str) -> list[str]:
+    seen: set[str] = set()
+    words: list[str] = []
+    for chunk in _PET_SPLIT_RE.split(raw_text):
+        cleaned = chunk.strip().strip("«»\"\'")
+        lemma = cleaned.lower()
+        if not cleaned or len(cleaned) > _MAX_PET_WORD_LEN or lemma in seen:
+            continue
+        seen.add(lemma)
+        words.append(cleaned)
+    return words
+
+
+def _format_daily_plan_html(
+    *,
+    plan: DailyPlan,
+    now_local: datetime,
+    digest_service: DigestService,
+    l10n: LexiconSchema,
+    banner: str = "",
+) -> str:
+    date_label = format_russian_date(plan.plan_date)
+    lines: list[str] = []
+    if banner:
+        lines.append(banner)
+        lines.append("")
+    lines.append(l10n.sunshine.daily_plan_title.format(date_label=html.escape(date_label)))
+    if not plan.entries:
+        lines.append("")
+        lines.append(l10n.sunshine.daily_plan_empty)
+        return "\n".join(lines)
+    lines.append("")
+    for entry in plan.entries:
+        marker = "✅" if entry.run_at <= now_local else "⏳"
+        mod_titles = ", ".join(digest_service.modifier_title(m) for m in entry.modifier_ids)
+        lines.append(
+            f"{marker} <b>{entry.run_at.strftime('%H:%M')}</b> — {html.escape(mod_titles)}"
+        )
+    return "\n".join(lines)
+
+
+async def _render_daily_plan(
+    *,
+    settings: Settings,
+    daily_plan_store: DailyPlanStore,
+    digest_service: DigestService,
+    responder: Responder,
+    banner: str = "",
+    force_new: bool = False,
+) -> None:
+    now_local = datetime.now(settings.tz)
+    recent_sets = await digest_service.recent_modifier_sets()
+    registered_ids = frozenset(desc.id for desc in digest_service.registered_modifiers())
+    plan = await daily_plan_store.get_or_create_plan(
+        plan_date=now_local.date(),
+        settings=settings.digest,
+        registered_ids=registered_ids,
+        recent_sets=recent_sets,
+    )
+    body = _format_daily_plan_html(
+        plan=plan,
+        now_local=now_local,
+        digest_service=digest_service,
+        l10n=responder.l10n,
+        banner=banner,
+    )
+    await responder.show_screen(
+        body,
+        reply_markup=daily_plan_kb(responder.l10n),
+        force_new=force_new,
+    )
+
+
+@router.message(Command("plan"))
+async def cmd_daily_plan(
+    message: Message,
+    *,
+    user: User,
+    settings: Settings,
+    daily_plan_store: DailyPlanStore,
+    digest_service: DigestService,
+    responder: Responder,
+) -> None:
+    """Admin command showing today's pre-planned digest schedule."""
+    _ = message
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+            force_new=True,
+        )
+        return
+    await _render_daily_plan(
+        settings=settings,
+        daily_plan_store=daily_plan_store,
+        digest_service=digest_service,
+        responder=responder,
+        force_new=True,
+    )
+
+
+@router.callback_query(SunshineCb.filter(F.action == "plan"))
+async def cb_daily_plan(
+    callback: CallbackQuery,
+    *,
+    user: User,
+    settings: Settings,
+    daily_plan_store: DailyPlanStore,
+    digest_service: DigestService,
+    responder: Responder,
+) -> None:
+    """Admin callback opening today's pre-planned digest schedule."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+    await _render_daily_plan(
+        settings=settings,
+        daily_plan_store=daily_plan_store,
+        digest_service=digest_service,
+        responder=responder,
+    )
+
+
+@router.callback_query(SunshineCb.filter(F.action == "plan_reroll"))
+async def cb_daily_plan_reroll(
+    callback: CallbackQuery,
+    *,
+    user: User,
+    settings: Settings,
+    reroll_plan_cb: Callable[[], Awaitable[DailyPlan]],
+    digest_service: DigestService,
+    responder: Responder,
+) -> None:
+    """Admin callback re-rolling remaining future digests for today."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+    plan = await reroll_plan_cb()
+    now_local = datetime.now(settings.tz)
+    body = _format_daily_plan_html(
+        plan=plan,
+        now_local=now_local,
+        digest_service=digest_service,
+        l10n=responder.l10n,
+        banner=responder.l10n.sunshine.daily_plan_rerolled,
+    )
+    await responder.show_screen(
+        body,
+        reply_markup=daily_plan_kb(responder.l10n),
+    )
+
+
+def _format_pet_names_html(
+    *,
+    items: Sequence[PetName],
+    space_store: NicknameSpaceStore | None,
+    l10n: LexiconSchema,
+    banner: str = "",
+) -> str:
+    lines: list[str] = []
+    if banner:
+        lines.append(banner)
+        lines.append("")
+    lines.append(l10n.sunshine.pet_names_title.format(count=len(items)))
+    if not items:
+        lines.append("")
+        lines.append(l10n.sunshine.pet_names_empty)
+        return "\n".join(lines)
+    lines.append("")
+    vocab = space_store.space.word_to_index if space_store is not None else {}
+    for item in items:
+        vec_badge = "✓" if item.lemma in vocab else "○"
+        src_badge = " ⭐" if item.source == "favorite" else ""
+        lines.append(f"• {vec_badge} <b>{html.escape(item.word)}</b>{src_badge}")
+    return "\n".join(lines)
+
+
+async def _render_pet_names(
+    *,
+    session: AsyncSession,
+    nickname_space_store: NicknameSpaceStore | None,
+    responder: Responder,
+    banner: str = "",
+    force_new: bool = False,
+) -> None:
+    repo = SunshineRepository(session)
+    items = await repo.list_active_pet_names()
+    body = _format_pet_names_html(
+        items=items,
+        space_store=nickname_space_store,
+        l10n=responder.l10n,
+        banner=banner,
+    )
+    await responder.show_screen(
+        body,
+        reply_markup=pet_names_kb(responder.l10n, items),
+        force_new=force_new,
+    )
+
+
+async def _save_and_embed_pet_names(
+    *,
+    raw_text: str,
+    user: User,
+    session: AsyncSession,
+    nickname_space_store: NicknameSpaceStore | None,
+    embedder_client: EmbedderClient | None,
+    l10n: LexiconSchema,
+) -> str:
+    words = _parse_pet_words(raw_text)
+    if not words:
+        return l10n.sunshine.pet_names_add_prompt
+
+    repo = SunshineRepository(session)
+    saved_words: list[str] = []
+    for word in words:
+        await repo.add_pet_name(word=word, added_by=user.telegram_id, source="manual")
+        saved_words.append(word)
+    await session.commit()
+
+    embed_note = ""
+    if nickname_space_store is not None and embedder_client is not None:
+        vocab = nickname_space_store.space.word_to_index
+        missing = [w for w in saved_words if w.lower() not in vocab]
+        if missing:
+            try:
+                vectors = await embedder_client.embed_texts(missing)
+                added_count = await nickname_space_store.append_words(missing, vectors)
+                embed_note = f" (векторов добавлено в .npz: {added_count})"
+            except (EmbedderError, SamplerError) as exc:
+                logger.warning("On-demand pet name embedding skipped: {}", exc)
+                embed_note = " (векторы будут добавлены позже: embedder недоступен)"
+
+    return l10n.sunshine.pet_names_added.format(
+        added=html.escape(", ".join(saved_words)),
+        embed_note=embed_note,
+    )
+
+
+@router.message(Command("pet"))
+async def cmd_pet_names(
+    message: Message,
+    command: CommandObject,
+    *,
+    session: AsyncSession,
+    user: User,
+    nickname_space_store: NicknameSpaceStore | None,
+    embedder_client: EmbedderClient | None,
+    responder: Responder,
+) -> None:
+    """Admin command listing or adding curated pet names (`/pet word1, word2`)."""
+    _ = message
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+            force_new=True,
+        )
+        return
+    raw_args = (command.args if command.args is not None else "").strip()
+    banner = ""
+    if raw_args:
+        banner = await _save_and_embed_pet_names(
+            raw_text=raw_args,
+            user=user,
+            session=session,
+            nickname_space_store=nickname_space_store,
+            embedder_client=embedder_client,
+            l10n=responder.l10n,
+        )
+    await _render_pet_names(
+        session=session,
+        nickname_space_store=nickname_space_store,
+        responder=responder,
+        banner=banner,
+        force_new=True,
+    )
+
+
+@router.callback_query(SunshineCb.filter(F.action == "pet_names"))
+async def cb_pet_names(
+    callback: CallbackQuery,
+    *,
+    session: AsyncSession,
+    user: User,
+    nickname_space_store: NicknameSpaceStore | None,
+    responder: Responder,
+) -> None:
+    """Admin callback opening the curated pet names screen."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+    await _render_pet_names(
+        session=session,
+        nickname_space_store=nickname_space_store,
+        responder=responder,
+    )
+
+
+@router.callback_query(SunshineCb.filter(F.action == "pet_add"))
+async def cb_pet_name_add(
+    callback: CallbackQuery,
+    state: FSMContext,
+    *,
+    user: User,
+    responder: Responder,
+) -> None:
+    """Enters FSM to accept one or more new pet names via chat message."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+    await state.set_state(PetNameAddState.waiting_words)
+    await responder.show_screen(
+        responder.l10n.sunshine.pet_names_add_prompt,
+        reply_markup=place_cancel_kb(responder.l10n),
+    )
+
+
+@router.message(PetNameAddState.waiting_words, F.text)
+async def msg_pet_name_add(
+    message: Message,
+    state: FSMContext,
+    *,
+    session: AsyncSession,
+    user: User,
+    nickname_space_store: NicknameSpaceStore | None,
+    embedder_client: EmbedderClient | None,
+    responder: Responder,
+) -> None:
+    """Saves submitted pet names, computes on-demand embeddings for OOV words, and renders list."""
+    await state.clear()
+    banner = await _save_and_embed_pet_names(
+        raw_text=message.text or "",
+        user=user,
+        session=session,
+        nickname_space_store=nickname_space_store,
+        embedder_client=embedder_client,
+        l10n=responder.l10n,
+    )
+    await _render_pet_names(
+        session=session,
+        nickname_space_store=nickname_space_store,
+        responder=responder,
+        banner=banner,
+        force_new=True,
+    )
+
+
+@router.callback_query(SunshineCb.filter(F.action == "pet_del"))
+async def cb_pet_name_delete(
+    callback: CallbackQuery,
+    callback_data: SunshineCb,
+    *,
+    session: AsyncSession,
+    user: User,
+    nickname_space_store: NicknameSpaceStore | None,
+    responder: Responder,
+) -> None:
+    """Deletes a curated pet name by ID and refreshes the screen in place."""
+    _ = callback
+    if not user.is_admin:
+        await responder.show_screen(
+            responder.l10n.errors.admin_only,
+            reply_markup=back_to_main_kb(responder.l10n),
+        )
+        return
+    repo = SunshineRepository(session)
+    items = await repo.list_active_pet_names()
+    target = next((item for item in items if item.id == callback_data.item_id), None)
+    banner = ""
+    if target is not None:
+        await repo.delete_pet_name(target.word)
+        await session.commit()
+        banner = responder.l10n.sunshine.pet_names_deleted.format(
+            word=html.escape(target.word)
+        )
+    await _render_pet_names(
+        session=session,
+        nickname_space_store=nickname_space_store,
+        responder=responder,
+        banner=banner,
     )
 
 

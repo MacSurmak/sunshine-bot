@@ -30,6 +30,7 @@ from bot_core.domain.sunshine import (
     DailyDigest,
     DigestDelivery,
     DigestReaction,
+    PetName,
     SavedPlace,
     ShortlistLog,
 )
@@ -327,4 +328,75 @@ class SunshineRepository:
             if remaining:
                 remaining[0].is_current = True
                 await self._session.flush()
+        return True
+
+
+    async def get_today_rated_nickname(
+        self,
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> DailyDigest | None:
+        """Returns today's morning nickname digest if rated 4 or 5, else None."""
+        stmt = (
+            select(DailyDigest)
+            .where(
+                DailyDigest.created_at >= start_utc,
+                DailyDigest.created_at < end_utc,
+                DailyDigest.base_word != "",
+                DailyDigest.reaction.in_(_FAVORITE_REACTIONS),
+            )
+            .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
+            .limit(1)
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def list_active_pet_names(self) -> list[PetName]:
+        """Returns all active user-curated pet names ordered alphabetically."""
+        stmt = (
+            select(PetName)
+            .where(PetName.is_active.is_(True))
+            .order_by(PetName.lemma.asc(), PetName.id.asc())
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def add_pet_name(
+        self,
+        *,
+        word: str,
+        added_by: int,
+        source: str = "manual",
+    ) -> tuple[PetName, bool]:
+        """Adds or reactivates a pet name idempotently, returning `(record, created)`."""
+        cleaned = word.strip()
+        lemma = cleaned.lower()
+        stmt = select(PetName).where(PetName.lemma == lemma).limit(1)
+        existing = (await self._session.execute(stmt)).scalar_one_or_none()
+        if existing is not None:
+            existing.word = cleaned
+            existing.is_active = True
+            await self._session.flush()
+            return existing, False
+        record = PetName(
+            word=cleaned,
+            lemma=lemma,
+            added_by=added_by,
+            source=source,
+            is_active=True,
+        )
+        self._session.add(record)
+        await self._session.flush()
+        return record, True
+
+    async def delete_pet_name(self, word: str) -> bool:
+        """Deletes a pet name by case-insensitive lemma; returns False if not found."""
+        lemma = word.strip().lower()
+        stmt = select(PetName).where(PetName.lemma == lemma).limit(1)
+        existing = (await self._session.execute(stmt)).scalar_one_or_none()
+        if existing is None:
+            return False
+        await self._session.delete(existing)
+        await self._session.flush()
         return True

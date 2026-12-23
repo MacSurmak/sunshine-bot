@@ -14,6 +14,7 @@ import pytest
 from pydantic import SecretStr
 
 from bot_core.application.city_telemetry import collect_unified_weather_context
+from bot_core.application.daily_planner import PlannedDigest, build_daily_plan
 from bot_core.application.digest_service import DigestService
 from bot_core.application.digest_trace import (
     ShortlistBatchRecord,
@@ -33,9 +34,7 @@ from bot_core.application.pipeline.core_modifiers import (
 from bot_core.application.pipeline.subagent import SubagentError
 from bot_core.application.pipeline.thematic_modifiers import (
     EarthNewsModifier,
-    ImmichMemoryModifier,
     ThisDayInHistoryModifier,
-    WorldCityModifier,
 )
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
@@ -45,8 +44,6 @@ from bot_core.domain.formatting import (
     format_signed_int,
     format_temp_c,
 )
-from bot_core.infrastructure.clients.geo import WorldCity, WorldCityCatalog
-from bot_core.infrastructure.clients.immich import ImmichClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     LlmResponse,
@@ -255,36 +252,21 @@ async def test_unified_city_telemetry_fetches_climate_anomaly_for_every_city() -
     assert "Сочи" in prompt_text
 
 
-def test_evening_modifier_selection_excludes_morning_ids() -> None:
-    """Evening slot selection avoids all modifiers already used in today's morning digest."""
-    city = WorldCity(
-        geoname_id=1,
-        name="Ushuaia",
-        country_code="AR",
-        lat=-54.80,
-        lon=-68.30,
-        population=80000,
-        elevation_m=23,
+def test_evening_modifier_selection_excludes_morning_ids(test_settings: Settings) -> None:
+    """Daily planner honors max_per_day=1 so optional modifiers never repeat within the same day."""
+    plan = build_daily_plan(
+        plan_date=date(2026, 12, 23),
+        tz=test_settings.tz,
+        settings=test_settings.digest,
+        registered_ids=frozenset(test_settings.digest.modifiers.keys()),
     )
-    registry = ModifierRegistry(
-        [
-            WorldCityModifier(world_cities=WorldCityCatalog({"AR": (city,)})),
-            ImmichMemoryModifier(immich_client=MagicMock(spec=ImmichClient), album_id="album-1"),
-            EarthNewsModifier(openalex_client=MagicMock(spec=OpenAlexClient)),
-            ThisDayInHistoryModifier(),
-        ]
-    )
-    morning_used = frozenset({"world_city", "earth_news"})
-    picked = registry.select_for_slot(
-        required=(),
-        random_pool=("world_city", "immich_memory", "earth_news", "this_day_in_history"),
-        random_min=2,
-        random_max=2,
-        recent_sets=(morning_used,),
-        exclude_ids=morning_used,
-    )
-    assert len(picked) == 2
-    assert frozenset(picked).isdisjoint(morning_used)
+    seen_optional: set[str] = set()
+    for entry in plan.entries:
+        for mid in entry.modifier_ids:
+            policy = test_settings.digest.modifiers[mid]
+            if not policy.required and policy.max_per_day == 1:
+                assert mid not in seen_optional, f"Optional modifier {mid} repeated in daily plan"
+                seen_optional.add(mid)
 
 
 @pytest.mark.asyncio
@@ -406,11 +388,9 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
         ),
     )
 
-    # 1. Dry-run evening test uses configured 20:30 slot time and writes 0 DB rows
-    test_res = await service.generate_test_digest(1001, slot_id="evening")
+    # 1. Dry-run test writes 0 DB rows and passes selected modifier briefs
+    test_res = await service.generate_test_digest(1001, modifier_ids=("weather_tomorrow", "notes"))
     assert test_res.digest_id is None
-    assert test_res.slot_time_label == "20:30"
-    assert "20:30" in seen_prompts[0]
     assert "прогноз на завтра" in seen_prompts[0]
     assert mock_screen.send_rich_notice.await_count == 1
     async with db_manager.session_factory() as session:
@@ -439,7 +419,12 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
 
     # 3. Scheduled evening broadcast sends Rich Message to both users (plain nav kb, no nickname ratings),
     # and sends trace ONLY to admin (1001) cleanly omitting the nickname line and shortlist blockquote
-    await service.run_scheduled_digest("evening")
+    planned_evening = PlannedDigest(
+        index=3,
+        run_at=datetime(2026, 12, 23, 20, 30, tzinfo=test_settings.tz),
+        modifier_ids=("weather_tomorrow", "notes"),
+    )
+    await service.run_planned_digest(planned_evening)
     assert mock_screen.send_rich_notice.await_count == 3  # 1 dry-run + 2 prod recipients
     prod_kb = mock_screen.send_rich_notice.await_args.kwargs["reply_markup"]
     prod_cbs = [btn.callback_data for row in prod_kb.inline_keyboard for btn in row]

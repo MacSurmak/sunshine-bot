@@ -29,7 +29,7 @@ from typing import Final
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot_core.application.pipeline.registry import ModifierDescriptor
-from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace
+from bot_core.domain.sunshine import ContextNote, DigestReaction, PetName, SavedPlace
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openweather import GeoCandidate
 from bot_core.lexicon.schema import LexiconSchema
@@ -512,6 +512,80 @@ def weather_pick_kb(
                 text=l10n.common.btn_back_main,
                 callback_data=MenuCb(action="main").pack(),
             ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_sunshine_rows(l10n: LexiconSchema) -> list[list[InlineKeyboardButton]]:
+    """Admin dashboard rows for daily plan, pet names, and test digest builder."""
+    return [
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_daily_plan,
+                callback_data=SunshineCb(action="plan").pack(),
+            ),
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_pet_names,
+                callback_data=SunshineCb(action="pet_names").pack(),
+            ),
+        ],
+        test_digest_entry_row(l10n),
+    ]
+
+
+def daily_plan_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
+    """Admin keyboard for viewing and rerolling today's pre-planned digest schedule."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=l10n.sunshine.btn_daily_plan_reroll,
+                    callback_data=SunshineCb(action="plan_reroll").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=l10n.common.btn_back_main,
+                    callback_data=MenuCb(action="main").pack(),
+                )
+            ],
+        ]
+    )
+
+
+def pet_names_kb(
+    l10n: LexiconSchema,
+    items: Sequence[PetName],
+) -> InlineKeyboardMarkup:
+    """Admin keyboard listing curated pet names with quick add and per-item delete."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=l10n.sunshine.btn_pet_name_add,
+                callback_data=SunshineCb(action="pet_add").pack(),
+            )
+        ]
+    ]
+    del_row: list[InlineKeyboardButton] = []
+    for item in items[:18]:
+        del_row.append(
+            InlineKeyboardButton(
+                text=f"🗑 {item.word}",
+                callback_data=SunshineCb(action="pet_del", item_id=item.id).pack(),
+            )
+        )
+        if len(del_row) == _CITY_BUTTONS_PER_ROW:
+            rows.append(del_row)
+            del_row = []
+    if del_row:
+        rows.append(del_row)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=l10n.common.btn_back_main,
+                callback_data=MenuCb(action="main").pack(),
+            )
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)

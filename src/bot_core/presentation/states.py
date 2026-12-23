@@ -47,3 +47,9 @@ class NoteAddState(StatesGroup):
     """Single-step FSM for adding an admin context note via inline button."""
 
     waiting_text = State()
+
+
+class PetNameAddState(StatesGroup):
+    """Single-step FSM for adding user-curated affectionate pet names via chat."""
+
+    waiting_words = State()

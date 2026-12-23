@@ -8,7 +8,7 @@
 app:
   # Human-readable bot/project name shown in startup logs
   name: "sunshine-bot"
-  # Default IANA timezone for scheduler cron jobs and display formatting
+  # Default IANA timezone for daily planner and display formatting
   timezone: "Europe/Moscow"
   # Loguru level: TRACE | DEBUG | INFO | SUCCESS | WARNING | ERROR | CRITICAL
   log_level: "INFO"
@@ -44,65 +44,28 @@ llm:
   max_tool_steps: 10
   # Optional local SearXNG base URL (e.g. "http://192.168.40.187:8080") for native search_web tool calling
   searxng_url: ""
-  # Optional reasoning_effort override on Step 2 (Writer): empty keeps Gemma 4 thinking ON; set "none" to disable
-  # Optional temperature override on Step 2 (Writer); null keeps OpenWebUI preset defaults (e.g. Gemma 4 temp=1.0, top_p=0.95, top_k=64)
 
 digest:
-  # Declarative scheduled digest slots in app.timezone (Europe/Moscow)
-  slots:
-    - id: "morning"
-      label: "Утренний дайджест"
-      hour: 9
-      minute: 0
-      required: ["nickname", "saved_places", "weather_today", "notes"]
-      random_pool: []
-      random_min: 0
-      random_max: 0
-      exclude_same_day_from: []
-    - id: "day_1"
-      label: "Дневной выпуск"
-      hour: 12
-      minute: 0
-      window_end_hour: 14
-      window_end_minute: 30
-      required: []
-      random_pool: ["world_city", "immich_memory", "earth_news", "this_day_in_history"]
-      random_min: 1
-      random_max: 1
-      exclude_same_day_from: ["morning"]
-    - id: "day_2"
-      label: "Дневной выпуск"
-      hour: 15
-      minute: 0
-      window_end_hour: 17
-      window_end_minute: 30
-      required: []
-      random_pool: ["world_city", "immich_memory", "earth_news", "this_day_in_history"]
-      random_min: 1
-      random_max: 1
-      exclude_same_day_from: ["morning", "day_1"]
-    - id: "day_3"
-      label: "Дневной выпуск"
-      hour: 18
-      minute: 0
-      window_end_hour: 19
-      window_end_minute: 45
-      required: []
-      random_pool: ["world_city", "immich_memory", "earth_news", "this_day_in_history"]
-      random_min: 1
-      random_max: 1
-      exclude_same_day_from: ["morning", "day_1", "day_2"]
-    - id: "evening"
-      label: "Вечерний дайджест"
-      hour: 20
-      minute: 30
-      required: ["saved_places", "weather_tomorrow", "notes"]
-      random_pool: []
-      random_min: 0
-      random_max: 0
-      exclude_same_day_from: []
+  # Unified slotless daily planner window in app.timezone (Europe/Moscow)
+  window: "09:00-22:00"
+  daily_count: "3-5"
+  min_gap_minutes: 90
+  modifiers_per_message: "1-2"
+  # Declarative placement & priority policies (saved_places is auto-pulled by DAG dependencies)
+  modifiers:
+    nickname:            { placement: first,       required: true,  slot_cost: 0 }
+    pet_name:            { placement: after_first, required: true,  slot_cost: 0 }
+    weather_today:       { placement: first,       required: true }
+    weather_tomorrow:    { placement: last,        weight: 2.0 }
+    notes:               { placement: any,         weight: 2.5, max_per_day: 1 }
+    immich_memory:       { placement: any,         weight: 2.0, max_per_day: 1 }
+    world_city:          { placement: any,         weight: 1.5, max_per_day: 1 }
+    earth_news:          { placement: any,         weight: 1.0, max_per_day: 1 }
+    this_day_in_history: { placement: any,         weight: 1.0, max_per_day: 1 }
   # Precomputed OpenCorpora + Qwen3-Embedding-4B space (.npz, mounted via ./data:/app/data)
   space_path: "data/nicknames_space.npz"
+  # Optional on-demand local embedding sidecar URL (e.g. "http://embedder:8090/v1/embeddings")
+  embedder_url: "http://embedder:8090/v1/embeddings"
   # Full GeoNames cities500 settlement catalog (.tsv.gz, built via `make fetch-cities`)
   world_cities_path: "data/world_cities.tsv.gz"
   # Blind shuffled shortlist split (15 taste + 15 explore = 30 candidates)
