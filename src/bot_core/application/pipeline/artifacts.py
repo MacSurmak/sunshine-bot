@@ -107,6 +107,17 @@ class HistoryTag(ArtifactPayload):
     value: str
 
 
+@dataclass(frozen=True)
+class NicknameSelection(ArtifactPayload):
+    """Selected nickname and shortlist telemetry published by the nickname modifier."""
+
+    base_word: str
+    display_word: str
+    word_source: str
+    offered_words: tuple[str, ...]
+    batches: tuple[tuple[tuple[str, str], ...], ...]
+
+
 GEO_TARGETS: Final[ArtifactKey[GeoTarget]] = ArtifactKey(
     name="geo_targets",
     payload_type=GeoTarget,
@@ -130,6 +141,10 @@ RICH_SECTIONS: Final[ArtifactKey[RichSection]] = ArtifactKey(
 HISTORY_TAGS: Final[ArtifactKey[HistoryTag]] = ArtifactKey(
     name="history_tags",
     payload_type=HistoryTag,
+)
+NICKNAME_SELECTIONS: Final[ArtifactKey[NicknameSelection]] = ArtifactKey(
+    name="nickname_selections",
+    payload_type=NicknameSelection,
 )
 
 

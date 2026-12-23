@@ -219,6 +219,7 @@ def _build_modifier_registry(
     geo_client: GeoTelemetryClient,
     climate_client: ClimateAnomalyClient,
     reverse_geocoder: ReverseGeocoderClient,
+    nickname_space: NicknameSpace | None,
     world_cities: WorldCityCatalog | None,
     immich_client: ImmichClient | None,
     searxng_client: SearxngClient | None,
@@ -227,7 +228,6 @@ def _build_modifier_registry(
     """Registers all active v3.0 DAG modifier adapters based on live configuration."""
     registry = ModifierRegistry(
         [
-            NicknameModifier(),
             SavedPlacesModifier(),
             NotesModifier(),
             WeatherModifier(
@@ -244,6 +244,15 @@ def _build_modifier_registry(
             ),
         ]
     )
+    if nickname_space is not None:
+        registry.register(
+            NicknameModifier(
+                space=nickname_space,
+                taste_count=settings.digest.taste_count,
+                explore_count=settings.digest.explore_count,
+                history_context_days=settings.digest.history_context_days,
+            )
+        )
     if world_cities is not None:
         registry.register(WorldCityModifier(world_cities=world_cities, searxng_client=searxng_client))
     if immich_client is not None and settings.immich.album_id.strip():
@@ -310,6 +319,7 @@ def _build_sunshine_bundle(
         geo_client=geo_client,
         climate_client=climate_client,
         reverse_geocoder=reverse_geocoder,
+        nickname_space=nickname_space,
         world_cities=world_cities,
         immich_client=immich_client,
         searxng_client=searxng_client,
@@ -324,7 +334,6 @@ def _build_sunshine_bundle(
         settings=settings,
         registry=registry,
         subagent_runner=subagent_runner,
-        nickname_space=nickname_space,
     )
     return _SunshineBundle(
         openweather_client=openweather_client,

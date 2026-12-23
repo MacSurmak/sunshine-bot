@@ -988,50 +988,28 @@ def test_format_place_from_levels_keeps_area_for_small_village() -> None:
 
 def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
     """submit_digest rejects unambiguous first-person feminine verbs while allowing normal prose."""
-    offered = {"микрочип": "taste"}
     bad_text = (
-        "Привет, <b>микрочипчик</b>! Сегодня у нас мягкая погода. "
+        "Привет! Сегодня у нас мягкая погода. "
         "Кстати, нашла кое-что невероятно интересное для тебя в свежем журнале."
     )
-    submitted, err = _validate_submitted_digest(
-        arguments={"base_word": "микрочип", "display_word": "микрочипчик", "html_text": bad_text},
-        offered_sources=offered,
-        include_nickname=True,
-    )
+    submitted, err = _validate_submitted_digest(arguments={"html_text": bad_text})
     assert submitted is None
     assert "gender slip" in err.lower()
 
     good_text = (
-        "Привет, <b>микрочипчик</b>! Ты видела свежее исследование? "
+        "Привет! Ты видела свежее исследование? "
         "Наша прогулка была такой уютной, и я нашёл кое-что классное для тебя."
     )
-    submitted_ok, err_ok = _validate_submitted_digest(
-        arguments={"base_word": "микрочип", "display_word": "микрочипчик", "html_text": good_text},
-        offered_sources=offered,
-        include_nickname=True,
-    )
+    submitted_ok, err_ok = _validate_submitted_digest(arguments={"html_text": good_text})
     assert submitted_ok is not None
     assert err_ok == ""
 
-    plain_ok, plain_err = _validate_submitted_digest(
-        arguments={"html_text": good_text},
-        offered_sources={},
-        include_nickname=False,
-    )
-    assert plain_ok is not None
-    assert plain_ok.base_word == ""
-    assert plain_ok.word_source == "none"
-    assert plain_err == ""
-
 
 def test_random_window_slot_settings_and_picker() -> None:
-    """DigestSlotSettings validates random windows and _pick_random_slot_time stays in bounds."""
-    plain_tools = _build_composer_tools(include_nickname=False)
-    assert len(plain_tools) == 1
-    assert plain_tools[0]["function"]["name"] == "submit_digest"
-
-    nick_tools = _build_composer_tools(include_nickname=True)
-    assert len(nick_tools) == 2
+    """DigestSlotSettings validates random windows and composer exposes single unified submit_digest."""
+    tools = _build_composer_tools()
+    assert len(tools) == 1
+    assert tools[0]["function"]["name"] == "submit_digest"
 
     slot = DigestSlotSettings(
         id="day_1",

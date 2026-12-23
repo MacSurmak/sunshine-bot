@@ -63,6 +63,7 @@ from bot_core.application.digest_trace import (
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
     HISTORY_TAGS,
+    NICKNAME_SELECTIONS,
     RICH_SECTIONS,
     ComposerBrief,
     RichSection,
@@ -76,8 +77,8 @@ from bot_core.application.pipeline.rich_builder import build_rich_digest, strip_
 from bot_core.application.pipeline.subagent import SubagentRunner
 from bot_core.config.settings import DigestSlotSettings, Settings
 from bot_core.domain.exceptions import BotCoreError
-from bot_core.domain.formatting import WEEKDAYS_RU, JsonValue, format_russian_date
-from bot_core.domain.sunshine import DailyDigest, DigestReaction
+from bot_core.domain.formatting import JsonValue, format_russian_date
+from bot_core.domain.sunshine import DailyDigest
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     LlmClientError,
@@ -89,15 +90,6 @@ from bot_core.infrastructure.clients.llm import (
 )
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
-from bot_core.infrastructure.nicknames.sampler import (
-    RATING_WEIGHTS,
-    NicknameSpace,
-    ReactionRecord,
-    SamplerError,
-    SamplerState,
-    make_sampler_config,
-    sample_blind_shortlist,
-)
 from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 from bot_core.presentation.keyboards.sunshine_kb import (
     digest_reaction_kb,
@@ -107,8 +99,6 @@ from bot_core.presentation.keyboards.sunshine_kb import (
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 _COMPOSER_PROMPT_NAME: Final[str] = "composer"
-_SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
-_MAX_SHORTLIST_CALLS: Final[int] = 4
 _TRANSIENT_LLM_RETRIES: Final[int] = 1
 _MIN_DIGEST_TEXT_CHARS: Final[int] = 60
 
@@ -119,70 +109,33 @@ _TAG_ALIASES: Final[MappingProxyType[str, str]] = MappingProxyType(
 _SELF_CLOSING_BREAKS: Final[frozenset[str]] = frozenset({"br", "hr"})
 _BLOCK_BREAK_TAGS: Final[frozenset[str]] = frozenset({"p", "div"})
 
-_GET_NICKNAME_TOOL_NAME: Final[str] = "get_nickname_candidates"
 _SUBMIT_DIGEST_TOOL_NAME: Final[str] = "submit_digest"
 
-def _build_composer_tools(*, include_nickname: bool) -> tuple[ToolSchema, ...]:
-    """Builds the OpenAI function-calling tool schemas for the composer LLM loop."""
-    html_prop: dict[str, JsonValue] = {
-        "type": "string",
-        "description": (
-            "Final Russian Telegram digest text with basic inline HTML "
-            "(<b>, <i>, <u>, <s>, <code>) and standalone [[section:<id>]] "
-            "markers placed after corresponding paragraphs."
-        ),
-    }
-    if not include_nickname:
-        submit_plain: ToolSchema = {
-            "type": "function",
-            "function": {
-                "name": _SUBMIT_DIGEST_TOOL_NAME,
-                "description": "Submit the final composed Russian digest.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"html_text": html_prop},
-                    "required": ["html_text"],
-                },
-            },
-        }
-        return (submit_plain,)
 
-    nickname_schema: ToolSchema = {
-        "type": "function",
-        "function": {
-            "name": _GET_NICKNAME_TOOL_NAME,
-            "description": (
-                "Return a fresh blind shuffled batch of candidate Russian nouns for the "
-                "digest nickname. Call this first; call again only if no candidate fits."
-            ),
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    }
-    submit_with_nickname: ToolSchema = {
+def _build_composer_tools() -> tuple[ToolSchema, ...]:
+    """Builds the single unified `submit_digest` tool schema for the composer LLM loop."""
+    submit_schema: ToolSchema = {
         "type": "function",
         "function": {
             "name": _SUBMIT_DIGEST_TOOL_NAME,
-            "description": (
-                "Submit the final composed Russian digest once nickname selection is complete."
-            ),
+            "description": "Submit the final composed Russian digest.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "base_word": {
+                    "html_text": {
                         "type": "string",
-                        "description": "Exact unmodified dictionary word from get_nickname_candidates.",
+                        "description": (
+                            "Final Russian Telegram digest text with basic inline HTML "
+                            "(<b>, <i>, <u>, <s>, <code>) and standalone [[section:<id>]] "
+                            "markers placed after corresponding paragraphs."
+                        ),
                     },
-                    "display_word": {
-                        "type": "string",
-                        "description": "Noun-only vocative form of base_word.",
-                    },
-                    "html_text": html_prop,
                 },
-                "required": ["base_word", "display_word", "html_text"],
+                "required": ["html_text"],
             },
         },
     }
-    return (nickname_schema, submit_with_nickname)
+    return (submit_schema,)
 
 
 class DigestGenerationError(BotCoreError):
@@ -203,14 +156,6 @@ class DigestDeliveryResult:
     trace: TraceSnapshot
     slot_time_label: str
     modifier_ids: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class _SubmittedDigest:
-    base_word: str
-    display_word: str
-    word_source: str
-    html_text: str
 
 
 @dataclass(frozen=True)
@@ -326,56 +271,6 @@ def _ensure_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def build_sampler_state(
-    *,
-    digests: Sequence[DailyDigest],
-    cooldown_words: set[str],
-    space: NicknameSpace,
-    now_utc: datetime,
-) -> SamplerState:
-    """Builds `SamplerState` from recent DB digests and shortlist cooldown words."""
-    shown_indices: list[int] = []
-    shown_ages: list[float] = []
-    likes: list[ReactionRecord] = []
-    dislikes: list[ReactionRecord] = []
-
-    for digest in digests:
-        idx = space.word_to_index.get(digest.base_word)
-        if idx is None:
-            continue
-        created = digest.created_at
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=UTC)
-        age_days = max(0.0, (now_utc - created).total_seconds() / 86400.0)
-        shown_indices.append(idx)
-        shown_ages.append(age_days)
-        if digest.reaction in (DigestReaction.RATE_5.value, DigestReaction.RATE_4.value):
-            weight = (
-                digest.reaction_weight
-                if digest.reaction_weight > 0.0
-                else RATING_WEIGHTS[digest.reaction]
-            )
-            likes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
-        elif digest.reaction in (DigestReaction.RATE_1.value, DigestReaction.RATE_2.value):
-            weight = (
-                digest.reaction_weight
-                if digest.reaction_weight > 0.0
-                else RATING_WEIGHTS[digest.reaction]
-            )
-            dislikes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
-
-    excluded = frozenset(
-        space.word_to_index[word] for word in cooldown_words if word in space.word_to_index
-    )
-    return SamplerState(
-        shown_indices=tuple(shown_indices),
-        shown_age_days=tuple(shown_ages),
-        likes=tuple(likes),
-        dislikes=tuple(dislikes),
-        session_excluded=excluded,
-    )
-
-
 def _collect_same_day_excluded_modifiers(
     digests: Sequence[DailyDigest],
     *,
@@ -406,18 +301,15 @@ def _collect_same_day_excluded_modifiers(
 
 def _format_composer_user_prompt(
     *,
-    slot_label: str,
     reference_local_dt: datetime,
     briefs: Sequence[ComposerBrief],
     sections: Sequence[RichSection],
-    include_nickname: bool,
 ) -> str:
     """Assembles the clean, past-text-free factual user prompt for `DigestComposer`."""
-    date_ru = f"{format_russian_date(reference_local_dt.date())} ({WEEKDAYS_RU[reference_local_dt.weekday()]})"
+    date_ru = format_russian_date(reference_local_dt.date())
     time_str = reference_local_dt.strftime("%H:%M")
     lines: list[str] = [
-        f"Выпуск: {slot_label}",
-        f"Дата и время выпуска: {date_ru}, {time_str}",
+        f"Дата и время: {date_ru}, {time_str}",
         "",
     ]
     ordered_briefs = sorted(briefs, key=lambda item: item.priority)
@@ -432,16 +324,10 @@ def _format_composer_user_prompt(
             lines.append(f"- [[section:{sec.section_id}]] — {sec.title}")
         lines.append("")
 
-    if include_nickname:
-        lines.append(
-            "Сначала запроси `get_nickname_candidates`, затем сплети все факты в цельное живое письмо "
-            "без упоминания служебных названий рубрик и отправь его через `submit_digest`."
-        )
-    else:
-        lines.append(
-            "Сплети все факты в цельное живое письмо "
-            "без упоминания служебных названий рубрик и отправь его через `submit_digest`."
-        )
+    lines.append(
+        "Сплети все факты в цельное живое письмо "
+        "без упоминания служебных названий рубрик и отправь его через `submit_digest`."
+    )
     return "\n".join(lines)
 
 
@@ -461,34 +347,10 @@ def _check_digest_body(sanitized: str) -> str | None:
     return None
 
 
-def _validate_nickname_fields(
-    arguments: dict[str, JsonValue],
-    offered_sources: dict[str, str],
-) -> tuple[tuple[str, str, str] | None, str]:
-    base_raw = arguments.get("base_word")
-    display_raw = arguments.get("display_word")
-    if not isinstance(base_raw, str) or not isinstance(display_raw, str):
-        return None, "base_word, display_word, and html_text must all be non-empty strings."
-    base_word = base_raw.strip()
-    display_word = display_raw.strip()
-    if not base_word or not display_word:
-        return None, "base_word and display_word must not be empty."
-    if not offered_sources:
-        return None, "Call get_nickname_candidates before calling submit_digest."
-    if base_word not in offered_sources:
-        return (
-            None,
-            f"base_word '{base_word}' was not in any offered batch. Pick an exact word from get_nickname_candidates.",
-        )
-    return (base_word, display_word, offered_sources[base_word]), ""
-
-
 def _validate_submitted_digest(
     *,
     arguments: dict[str, JsonValue],
-    offered_sources: dict[str, str],
-    include_nickname: bool,
-) -> tuple[_SubmittedDigest | None, str]:
+) -> tuple[str | None, str]:
     html_raw = arguments.get("html_text")
     if not isinstance(html_raw, str):
         return None, "html_text must be a non-empty string."
@@ -497,31 +359,7 @@ def _validate_submitted_digest(
     body_err = _check_digest_body(sanitized)
     if body_err is not None:
         return None, body_err
-
-    if not include_nickname:
-        return (
-            _SubmittedDigest(
-                base_word="",
-                display_word="",
-                word_source="none",
-                html_text=sanitized,
-            ),
-            "",
-        )
-
-    nick_tuple, nick_err = _validate_nickname_fields(arguments, offered_sources)
-    if nick_tuple is None:
-        return None, nick_err
-    base_word, display_word, word_source = nick_tuple
-    return (
-        _SubmittedDigest(
-            base_word=base_word,
-            display_word=display_word,
-            word_source=word_source,
-            html_text=sanitized,
-        ),
-        "",
-    )
+    return sanitized, ""
 
 
 class DigestService:
@@ -537,7 +375,6 @@ class DigestService:
         settings: Settings,
         registry: ModifierRegistry,
         subagent_runner: SubagentRunner,
-        nickname_space: NicknameSpace | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._llm = llm_client
@@ -546,7 +383,6 @@ class DigestService:
         self._settings = settings
         self._registry = registry
         self._subagent = subagent_runner
-        self._space = nickname_space
 
     def registered_modifiers(self) -> tuple[ModifierDescriptor, ...]:
         """Returns UI metadata for all registered DAG modifiers."""
@@ -610,92 +446,19 @@ class DigestService:
             msg = f"Failed to load composer prompt '{_COMPOSER_PROMPT_NAME}': {exc}"
             raise DigestGenerationError(msg) from exc
 
-    def _execute_nickname_candidates(
-        self,
-        *,
-        state: SamplerState,
-        already_offered: set[str],
-        offered_sources: dict[str, str],
-        shortlist_calls: int,
-        trace: DigestTraceRecorder,
-    ) -> tuple[dict[str, JsonValue], int]:
-        if shortlist_calls >= _MAX_SHORTLIST_CALLS:
-            return (
-                {
-                    "error": (
-                        f"Batch limit ({_MAX_SHORTLIST_CALLS}) reached. "
-                        "Choose the best word from previously offered batches."
-                    )
-                },
-                shortlist_calls,
-            )
-        if self._space is None:
-            msg = "NicknameSpace is not loaded; cannot sample nickname candidates"
-            raise DigestGenerationError(msg)
-
-        extra_excluded = frozenset(
-            self._space.word_to_index[w]
-            for w in already_offered
-            if w in self._space.word_to_index
-        )
-        effective_state = SamplerState(
-            shown_indices=state.shown_indices,
-            shown_age_days=state.shown_age_days,
-            likes=state.likes,
-            dislikes=state.dislikes,
-            session_excluded=state.session_excluded | extra_excluded,
-        )
-        sampler_cfg = make_sampler_config(
-            taste_count=self._settings.digest.taste_count,
-            explore_count=self._settings.digest.explore_count,
-        )
-        try:
-            shortlist = sample_blind_shortlist(
-                self._space,
-                effective_state,
-                sampler_cfg,
-                seed=secrets.randbits(63),
-            )
-        except SamplerError as exc:
-            msg = f"Nickname sampler failed: {exc}"
-            raise DigestGenerationError(msg) from exc
-
-        new_calls = shortlist_calls + 1
-        words: list[JsonValue] = list(shortlist.blind_words)
-        batch_pairs: list[tuple[str, str]] = []
-        for word in shortlist.blind_words:
-            source = shortlist.source_by_word.get(word, "explore")
-            already_offered.add(word)
-            offered_sources[word] = source
-            batch_pairs.append((word, source))
-
-        trace.record_shortlist_batch(batch_index=new_calls, items=tuple(batch_pairs))
-        return (
-            {
-                "candidates": words,
-                "remaining_batches": _MAX_SHORTLIST_CALLS - new_calls,
-            },
-            new_calls,
-        )
-
     async def _run_composer_loop(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
-        sampler_state: SamplerState,
-        include_nickname: bool,
         trace: DigestTraceRecorder,
         on_progress: Callable[[str], Awaitable[None]] | None,
-    ) -> tuple[_SubmittedDigest, tuple[str, ...]]:
-        tools = _build_composer_tools(include_nickname=include_nickname)
+    ) -> str:
+        tools = _build_composer_tools()
         messages: list[ChatMessage] = [
             {"role": "system", "content": system_prompt},
             make_user_message(user_prompt),
         ]
-        already_offered: set[str] = set()
-        offered_sources: dict[str, str] = {}
-        shortlist_calls = 0
         max_steps = self._settings.llm.max_tool_steps
 
         async def _notify(text: str) -> None:
@@ -713,39 +476,17 @@ class DigestService:
             messages.append(response.to_assistant_message())
 
             if not response.tool_calls:
-                nudge = (
-                    "Используй инструменты: сначала `get_nickname_candidates`, затем `submit_digest`."
-                    if include_nickname
-                    else "Отправь готовый текст через инструмент `submit_digest`."
+                messages.append(
+                    make_user_message("Отправь готовый текст через инструмент `submit_digest`.")
                 )
-                messages.append(make_user_message(nudge))
                 continue
 
             for tool_call in response.tool_calls:
-                if tool_call.name == _GET_NICKNAME_TOOL_NAME and include_nickname:
-                    payload, shortlist_calls = self._execute_nickname_candidates(
-                        state=sampler_state,
-                        already_offered=already_offered,
-                        offered_sources=offered_sources,
-                        shortlist_calls=shortlist_calls,
-                        trace=trace,
-                    )
-                    await _notify(f"Композитор: подборка прозвищ #{shortlist_calls}")
-                    messages.append(make_tool_result_message(tool_call.call_id, payload))
-                elif tool_call.name == _SUBMIT_DIGEST_TOOL_NAME:
-                    submitted, err = _validate_submitted_digest(
-                        arguments=tool_call.arguments,
-                        offered_sources=offered_sources,
-                        include_nickname=include_nickname,
-                    )
-                    if submitted is not None:
-                        ready_msg = (
-                            f"Дайджест готов · прозвище «{submitted.display_word}»"
-                            if submitted.display_word
-                            else "Дайджест готов"
-                        )
-                        await _notify(ready_msg)
-                        return submitted, tuple(sorted(already_offered))
+                if tool_call.name == _SUBMIT_DIGEST_TOOL_NAME:
+                    html_text, err = _validate_submitted_digest(arguments=tool_call.arguments)
+                    if html_text is not None:
+                        await _notify("Дайджест готов")
+                        return html_text
                     logger.warning("Composer submit_digest rejected on step {}: {}", step, err)
                     messages.append(
                         make_tool_result_message(tool_call.call_id, {"error": err})
@@ -772,7 +513,6 @@ class DigestService:
     ) -> _GeneratedDigest:
         trace = DigestTraceRecorder()
         now_utc = datetime.now(UTC)
-        local_today = reference_local_dt.date()
 
         async def _notify(text: str) -> None:
             trace.record_step(text)
@@ -783,27 +523,7 @@ class DigestService:
             repo = SunshineRepository(session)
             since_utc = now_utc - timedelta(days=self._settings.digest.history_context_days)
             recent_digests = await repo.list_digests_since(since_utc)
-            cooldown_words = await repo.get_recent_shortlist_words(
-                ref_date=local_today,
-                cooldown_days=_SHORTLIST_COOLDOWN_DAYS,
-            )
 
-        sampler_state = (
-            build_sampler_state(
-                digests=recent_digests,
-                cooldown_words=cooldown_words,
-                space=self._space,
-                now_utc=now_utc,
-            )
-            if self._space is not None
-            else SamplerState(
-                shown_indices=(),
-                shown_age_days=(),
-                likes=(),
-                dislikes=(),
-                session_excluded=frozenset(),
-            )
-        )
         history = parse_digest_history([item.weather_json for item in recent_digests])
 
         adapters = self._registry.resolve(modifier_ids)
@@ -830,44 +550,45 @@ class DigestService:
         briefs = bus.get(COMPOSER_BRIEFS)
         sections = bus.get(RICH_SECTIONS)
         history_tags = bus.get(HISTORY_TAGS)
+        nicknames = bus.get(NICKNAME_SELECTIONS)
+
+        for nick in nicknames:
+            for batch_idx, batch_items in enumerate(nick.batches, start=1):
+                trace.record_shortlist_batch(batch_index=batch_idx, items=batch_items)
 
         summary_labels = [brief.summary_label for brief in briefs if brief.summary_label]
         if summary_labels:
             await _notify("Модификаторы: " + ", ".join(summary_labels))
 
-        include_nickname = "nickname" in dag_report.succeeded_ids
         system_prompt = await self._load_composer_prompt()
         user_prompt = _format_composer_user_prompt(
-            slot_label=slot_label,
             reference_local_dt=reference_local_dt,
             briefs=briefs,
             sections=sections,
-            include_nickname=include_nickname,
         )
-        submitted, offered_words = await self._run_composer_loop(
+        html_text = await self._run_composer_loop(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
-            sampler_state=sampler_state,
-            include_nickname=include_nickname,
             trace=trace,
             on_progress=on_progress,
         )
-        rich_message = build_rich_digest(submitted.html_text, sections)
-        preview_html = strip_section_markers(submitted.html_text)
+        rich_message = build_rich_digest(html_text, sections)
+        preview_html = strip_section_markers(html_text)
         weather_json = serialize_run_metadata(
             modifier_ids=dag_report.succeeded_ids,
             history_tags=history_tags,
         )
+        selected_nick = nicknames[0] if nicknames else None
         return _GeneratedDigest(
             slot_id=slot_id,
             slot_label=slot_label,
-            base_word=submitted.base_word,
-            display_word=submitted.display_word,
-            word_source=submitted.word_source,
+            base_word=selected_nick.base_word if selected_nick is not None else "",
+            display_word=selected_nick.display_word if selected_nick is not None else "",
+            word_source=selected_nick.word_source if selected_nick is not None else "none",
             preview_html=preview_html,
             rich_message=rich_message,
             weather_json=weather_json,
-            offered_words=offered_words,
+            offered_words=selected_nick.offered_words if selected_nick is not None else (),
             modifier_ids=dag_report.succeeded_ids,
             trace=trace.snapshot(),
             slot_time_label=reference_local_dt.strftime("%H:%M"),
