@@ -44,12 +44,14 @@ from bot_core.domain.base import Base, TimestampMixin
 
 
 class DigestReaction(StrEnum):
-    """User reaction attached to a delivered digest."""
+    """Five-point user rating attached to a delivered digest."""
 
     NONE = "none"
-    HEART = "heart"
-    LAUGH = "laugh"
-    DISLIKE = "dislike"
+    RATE_1 = "1"
+    RATE_2 = "2"
+    RATE_3 = "3"
+    RATE_4 = "4"
+    RATE_5 = "5"
 
 
 class DailyDigest(TimestampMixin, Base):

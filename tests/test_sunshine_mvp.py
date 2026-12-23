@@ -591,7 +591,7 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
             html_text="hi",
             weather_json="{}",
         )
-        await repo.set_reaction(d1.id, DigestReaction.HEART, 1.0)
+        await repo.set_reaction(d1.id, DigestReaction.RATE_5, 1.0)
         d2 = await repo.create_digest(
             user_id=user.id,
             slot_id="morning",
@@ -601,7 +601,17 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
             html_text="hi2",
             weather_json="{}",
         )
-        await repo.set_reaction(d2.id, DigestReaction.DISLIKE, 1.0)
+        await repo.set_reaction(d2.id, DigestReaction.RATE_2, 0.45)
+        d3 = await repo.create_digest(
+            user_id=user.id,
+            slot_id="morning",
+            base_word="word004",
+            display_word="word004",
+            word_source="explore",
+            html_text="hi3",
+            weather_json="{}",
+        )
+        await repo.set_reaction(d3.id, DigestReaction.RATE_3, 0.0)
         await session.commit()
 
         digests = await repo.list_recent_digests(limit=10)
@@ -1249,7 +1259,7 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
 
         await cb_digest_reaction(
             MagicMock(),
-            DigestReactCb(digest_id=digest.id, reaction=DigestReaction.HEART.value),
+            DigestReactCb(digest_id=digest.id, reaction=DigestReaction.RATE_5.value),
             session=session,
             user=partner_user,
             responder=mock_responder,
@@ -1270,10 +1280,10 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
             for row in admin_kwargs["reply_markup"].inline_keyboard
             for btn in row
         ]
-        assert any("Арина" in btn.text and "❤️" in btn.text for btn in admin_buttons)
+        assert any("Арина" in btn.text and "5/5" in btn.text for btn in admin_buttons)
         admin_cbs = [btn.callback_data or "" for btn in admin_buttons]
         assert any("test_digest" in cb for cb in admin_cbs)
-        assert not any(":heart" in cb for cb in admin_cbs)
+        assert not any(":5" in cb for cb in admin_cbs)
         assert by_chat[8002]["message_id"] == 502
 
 

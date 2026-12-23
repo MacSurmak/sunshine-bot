@@ -78,9 +78,15 @@ ABSTRACT_SUFFIXES: Final[tuple[str, ...]] = (
 SOURCE_TASTE: Final[str] = "taste"
 SOURCE_EXPLORE: Final[str] = "explore"
 
-HEART_WEIGHT: Final[float] = 1.0
-LAUGH_WEIGHT: Final[float] = 0.8
-DISLIKE_WEIGHT: Final[float] = 1.0
+RATING_WEIGHTS: Final[MappingProxyType[str, float]] = MappingProxyType(
+    {
+        "1": 1.0,
+        "2": 0.45,
+        "3": 0.0,
+        "4": 0.45,
+        "5": 1.0,
+    }
+)
 
 _EPS_STD: Final[float] = 1e-12
 _MIN_EXP_WEIGHT: Final[float] = 1e-6
@@ -286,7 +292,7 @@ def load_nickname_space(path: Path) -> NicknameSpace:
     )
 
 
-def _bounded_zscore(values: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+def bounded_zscore(values: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     mean_v = float(np.mean(values))
     std_v = float(np.std(values))
     if std_v <= _EPS_STD:
@@ -295,7 +301,7 @@ def _bounded_zscore(values: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     return np.asarray(np.tanh(z / _TANH_SCALE), dtype=np.float32)
 
 
-def _csls_against_index(space: NicknameSpace, anchor_idx: int) -> npt.NDArray[np.float32]:
+def csls_against_index(space: NicknameSpace, anchor_idx: int) -> npt.NDArray[np.float32]:
     sims = space.semantic @ space.semantic[anchor_idx]
     return np.asarray(2.0 * sims - space.r_k - float(space.r_k[anchor_idx]), dtype=np.float32)
 
@@ -309,10 +315,14 @@ def _multimodal_attraction(
     if not records:
         return np.zeros(n_words, dtype=np.float32)
 
+    peak_weight = min(1.0, max(rec.weight for rec in records))
+    if peak_weight <= 0.0:
+        return np.zeros(n_words, dtype=np.float32)
+
     terms = np.empty((len(records), n_words), dtype=np.float64)
     for row, rec in enumerate(records):
         w = max(rec.weight * float(np.exp(-rec.age_days / tau_days)), _MIN_EXP_WEIGHT)
-        csls = _csls_against_index(space, rec.word_index).astype(np.float64)
+        csls = csls_against_index(space, rec.word_index).astype(np.float64)
         csls_std = float(np.std(csls))
         if csls_std > _EPS_STD:
             csls_z = (csls - float(np.mean(csls))) / csls_std
@@ -322,7 +332,10 @@ def _multimodal_attraction(
 
     max_term = np.max(terms, axis=0)
     lse = max_term + np.log(np.sum(np.exp(terms - max_term[np.newaxis, :]), axis=0))
-    return _bounded_zscore(np.asarray(lse / _LSE_SHARPNESS, dtype=np.float32))
+    return np.asarray(
+        peak_weight * bounded_zscore(np.asarray(lse / _LSE_SHARPNESS, dtype=np.float32)),
+        dtype=np.float32,
+    )
 
 
 def _compute_repulsion(
@@ -396,7 +409,7 @@ def _mmr_select_with_existing(
         return [int(pool_indices[int(i)]) for i in order]
 
     pool_sem = space.semantic[pool_indices]
-    rel_norm = _bounded_zscore(pool_logits)
+    rel_norm = bounded_zscore(pool_logits)
     available = np.ones(pool_indices.shape[0], dtype=np.bool_)
     selected_global: list[int] = []
 
@@ -435,7 +448,7 @@ def sample_blind_shortlist(
     eff_prior_w = cfg.prior_weight * (
         cfg.prior_floor_ratio + (1.0 - cfg.prior_floor_ratio) * decay
     )
-    prior_term = np.asarray(eff_prior_w * _bounded_zscore(space.b_init), dtype=np.float32)
+    prior_term = np.asarray(eff_prior_w * bounded_zscore(space.b_init), dtype=np.float32)
 
     like_term = np.asarray(
         cfg.like_weight * _multimodal_attraction(space, state.likes, cfg.tau_like_days),
