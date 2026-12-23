@@ -49,9 +49,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot_core import __version__
 from bot_core.application.broadcast import BroadcastService
+from bot_core.application.chat_agent import ChatAgentService
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
+from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.core_modifiers import (
     NicknameModifier,
     NotesModifier,
@@ -120,6 +122,9 @@ class _SunshineBundle:
     note_service: NoteService
     nickname_space_store: NicknameSpaceStore | None
     embedder_client: EmbedderClient | None
+    llm_client: OpenWebUiClient
+    prompt_loader: PromptLoader
+    pinned_store: PinnedNicknameStore
 
 
 def _install_signal_handlers(stop_event: asyncio.Event) -> None:
@@ -230,13 +235,14 @@ def _build_modifier_registry(
     immich_client: ImmichClient | None,
     searxng_client: SearxngClient | None,
     openalex_client: OpenAlexClient,
+    pinned_store: PinnedNicknameStore,
 ) -> ModifierRegistry:
     """Registers all active v3.0 DAG modifier adapters based on live configuration."""
     registry = ModifierRegistry(
         [
             SavedPlacesModifier(),
             NotesModifier(),
-            PetNameModifier(),
+            PetNameModifier(pinned_store=pinned_store),
             WeatherModifier(
                 forecast_tomorrow=False,
                 weather_client=openweather_client,
@@ -258,6 +264,7 @@ def _build_modifier_registry(
                 taste_count=settings.digest.taste_count,
                 explore_count=settings.digest.explore_count,
                 history_context_days=settings.digest.history_context_days,
+                pinned_store=pinned_store,
             )
         )
     if world_cities is not None:
@@ -283,6 +290,7 @@ def _build_sunshine_bundle(
     http_client: httpx.AsyncClient,
     session_factory: async_sessionmaker[AsyncSession],
     screen_manager: ScreenManager,
+    pinned_store: PinnedNicknameStore,
 ) -> _SunshineBundle:
     """Instantiates OpenWeather, OpenWebUI, ModifierRegistry, and sunshine application services."""
     openweather_client = OpenWeatherClient(
@@ -342,6 +350,7 @@ def _build_sunshine_bundle(
         immich_client=immich_client,
         searxng_client=searxng_client,
         openalex_client=openalex_client,
+        pinned_store=pinned_store,
     )
     subagent_runner = SubagentRunner(llm_client=llm_client, prompt_loader=prompt_loader, max_concurrency=1)
     digest_service = DigestService(
@@ -364,6 +373,9 @@ def _build_sunshine_bundle(
         ),
         nickname_space_store=nickname_space_store,
         embedder_client=embedder_client,
+        llm_client=llm_client,
+        prompt_loader=prompt_loader,
+        pinned_store=pinned_store,
     )
 
 
@@ -380,6 +392,7 @@ def _build_dispatcher(
     sunshine: _SunshineBundle,
     daily_plan_store: DailyPlanStore,
     reroll_plan_cb: Callable[[], Awaitable[DailyPlan]],
+    chat_agent: ChatAgentService,
 ) -> Dispatcher:
     """Wires DI keys, outer middleware pipeline, and core + sunshine routers."""
     dp = Dispatcher(storage=redis_manager.fsm_storage)
@@ -398,6 +411,7 @@ def _build_dispatcher(
     dp["embedder_client"] = sunshine.embedder_client
     dp["daily_plan_store"] = daily_plan_store
     dp["reroll_plan_cb"] = reroll_plan_cb
+    dp["chat_agent"] = chat_agent
 
     dp.update.outer_middleware(DbSessionMiddleware(db_manager.session_factory))
     dp.update.outer_middleware(
@@ -521,11 +535,13 @@ async def run_bot(settings: Settings) -> None:
         bot=bot,
         session_factory=db_manager.session_factory,
     )
+    pinned_store = PinnedNicknameStore(redis_manager.client)
     sunshine = _build_sunshine_bundle(
         settings=settings,
         http_client=http_client,
         session_factory=db_manager.session_factory,
         screen_manager=screen_manager,
+        pinned_store=pinned_store,
     )
     daily_plan_store = DailyPlanStore(redis_manager.client, tz=settings.tz)
     scheduler_manager: SchedulerManager | None = (
@@ -555,6 +571,17 @@ async def run_bot(settings: Settings) -> None:
             )
         return updated
 
+    chat_agent = ChatAgentService(
+        llm_client=sunshine.llm_client,
+        prompt_loader=sunshine.prompt_loader,
+        openweather_client=sunshine.openweather_client,
+        settings=settings,
+        nickname_space_store=sunshine.nickname_space_store,
+        embedder_client=sunshine.embedder_client,
+        pinned_store=sunshine.pinned_store,
+        daily_plan_store=daily_plan_store,
+        reroll_plan_cb=_reroll_today_plan,
+    )
     dp = _build_dispatcher(
         settings=settings,
         db_manager=db_manager,
@@ -567,6 +594,7 @@ async def run_bot(settings: Settings) -> None:
         sunshine=sunshine,
         daily_plan_store=daily_plan_store,
         reroll_plan_cb=_reroll_today_plan,
+        chat_agent=chat_agent,
     )
     await set_bot_commands(bot, lexicon)
 

@@ -91,9 +91,9 @@ async def test_sync_user_commands_sets_chat_scope_and_admin_cmd(
     call_kwargs = mock_bot.set_my_commands.await_args.kwargs
     assert call_kwargs["scope"] == BotCommandScopeChat(chat_id=42)
     names = [c.command for c in call_kwargs["commands"]]
-    assert "admin" in names
+    assert names == ["start"]
     assert call_kwargs["commands"][0].description == test_lexicon.get("en").common.cmd_start_desc
 
     await sync_user_commands(mock_bot, test_lexicon, chat_id=43, lang="ru", is_admin=False)
     user_kwargs = mock_bot.set_my_commands.await_args.kwargs
-    assert "admin" not in [c.command for c in user_kwargs["commands"]]
+    assert [c.command for c in user_kwargs["commands"]] == ["start"]

@@ -30,7 +30,6 @@ import math
 from typing import Final
 
 from aiogram import Bot, F, Router
-from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from loguru import logger
@@ -187,89 +186,6 @@ async def _render_invites_screen(
     await responder.show_screen(
         body,
         reply_markup=admin_invites_kb(responder.l10n, invites=invites),
-    )
-
-
-@router.message(Command("admin"))
-async def cmd_admin(
-    message: Message,
-    *,
-    session: AsyncSession,
-    settings: Settings,
-    user: User,
-    responder: Responder,
-    state: FSMContext,
-) -> None:
-    """Opens the admin dashboard if the caller is an administrator."""
-    _ = message
-    if not user.is_admin:
-        await responder.send_to(
-            chat_id=user.telegram_id,
-            text=responder.l10n.errors.admin_only,
-        )
-        return
-    await state.clear()
-    await _render_admin_panel(
-        session=session,
-        settings=settings,
-        responder=responder,
-        force_new=True,
-    )
-
-
-@router.message(Command("user"))
-async def cmd_find_user(
-    message: Message,
-    *,
-    command: CommandObject,
-    session: AsyncSession,
-    settings: Settings,
-    user: User,
-    responder: Responder,
-    state: FSMContext,
-) -> None:
-    """Quick admin lookup `/user <telegram_id|@username|name>`."""
-    _ = message
-    if not user.is_admin:
-        await responder.send_to(
-            chat_id=user.telegram_id,
-            text=responder.l10n.errors.admin_only,
-        )
-        return
-    await state.clear()
-    query = command.args.strip() if command.args else ""
-    if not query:
-        await state.set_state(AdminUserSearchState.waiting_query)
-        await responder.show_screen(
-            responder.l10n.admin.user_search_prompt,
-            reply_markup=admin_cancel_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-
-    repo = UserRepository(session)
-    matches = await repo.search_users(query)
-    if not matches:
-        await responder.show_screen(
-            responder.l10n.admin.user_search_empty.format(query=html.escape(query)),
-            reply_markup=admin_user_search_results_kb(responder.l10n, users=[]),
-            force_new=True,
-        )
-        return
-    if len(matches) == 1:
-        await _render_user_card(
-            target=matches[0],
-            admin_user=user,
-            settings=settings,
-            responder=responder,
-            page=1,
-            force_new=True,
-        )
-        return
-    await responder.show_screen(
-        responder.l10n.admin.user_search_results.format(query=html.escape(query)),
-        reply_markup=admin_user_search_results_kb(responder.l10n, users=matches),
-        force_new=True,
     )
 
 

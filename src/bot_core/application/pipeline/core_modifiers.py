@@ -34,6 +34,7 @@ from typing import Final
 from pydantic import BaseModel, Field
 
 from bot_core.application.city_telemetry import collect_unified_weather_context
+from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
@@ -178,11 +179,13 @@ class NicknameModifier:
         taste_count: int,
         explore_count: int,
         history_context_days: int,
+        pinned_store: PinnedNicknameStore | None = None,
     ) -> None:
         self._space_source = space
         self._taste_count = taste_count
         self._explore_count = explore_count
         self._history_context_days = history_context_days
+        self._pinned_store = pinned_store
 
     @property
     def _space(self) -> NicknameSpace:
@@ -207,6 +210,26 @@ class NicknameModifier:
         return ()
 
     async def run(self, ctx: PipelineContext) -> None:
+        if self._pinned_store is not None:
+            pinned_word = await self._pinned_store.resolve_for_digest(ctx.local_today)
+            if pinned_word is not None:
+                ctx.bus.publish(
+                    COMPOSER_BRIEFS,
+                    ComposerBrief(
+                        modifier_id=self.id,
+                        heading="Прозвище для обращения",
+                        body=(
+                            f"Выбранное прозвище: «{pinned_word}».\n"
+                            f"Вплети обращение через `<b>{pinned_word}</b>` в первое приветственное "
+                            "предложение и один раз естественно перекликнись с ним в тексте "
+                            "(не придумывай и не меняй прозвище)."
+                        ),
+                        summary_label=f"закреплённое прозвище «{pinned_word}»",
+                        priority=_PRIORITY_NICKNAME,
+                    ),
+                )
+                return
+
         now_utc = datetime.now(UTC)
         local_today = ctx.reference_local_dt.date()
         async with ctx.session_factory() as session:
@@ -359,7 +382,10 @@ class NicknameModifier:
 
 
 class PetNameModifier:
-    """Daytime/evening addressing modifier reusing a liked morning nickname or curated pet names."""
+    """Daytime/evening addressing modifier reusing a pinned/liked nickname or curated pet names."""
+
+    def __init__(self, *, pinned_store: PinnedNicknameStore | None = None) -> None:
+        self._pinned_store = pinned_store
 
     @property
     def id(self) -> str:
@@ -378,6 +404,29 @@ class PetNameModifier:
         return ()
 
     async def run(self, ctx: PipelineContext) -> None:
+        pinned_word = (
+            await self._pinned_store.resolve_for_digest(ctx.local_today)
+            if self._pinned_store is not None
+            else None
+        )
+        if pinned_word is not None:
+            ctx.bus.publish(
+                COMPOSER_BRIEFS,
+                ComposerBrief(
+                    modifier_id=self.id,
+                    heading="Прозвище для обращения",
+                    body=(
+                        f"Выбранное прозвище: «{pinned_word}».\n"
+                        f"Вплети обращение через `<b>{pinned_word}</b>` в первое приветственное "
+                        "предложение и при желании мягко перекликнись с ним в тексте "
+                        "(не придумывай и не меняй прозвище)."
+                    ),
+                    summary_label=f"закреплённое прозвище «{pinned_word}»",
+                    priority=_PRIORITY_NICKNAME,
+                ),
+            )
+            return
+
         local_tz = ctx.reference_local_dt.tzinfo
         day_start_local = datetime.combine(ctx.local_today, time(0, 0), tzinfo=local_tz)
         day_end_local = day_start_local + timedelta(days=1)

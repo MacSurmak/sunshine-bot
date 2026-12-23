@@ -40,13 +40,14 @@ from typing import Final
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command, CommandObject, StateFilter
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from loguru import logger
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot_core.application.chat_agent import ChatAgentService
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.digest_trace import build_progress_body, format_admin_trace_html
@@ -62,9 +63,7 @@ from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocode
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
     WeatherClientError,
-    WeatherNotFoundError,
     WeatherSnapshot,
-    resolve_city_candidates,
 )
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
@@ -396,24 +395,6 @@ async def _run_admin_test_digest(
     )
 
 
-@router.message(Command("weather"))
-async def cmd_weather(
-    message: Message,
-    *,
-    session: AsyncSession,
-    user: User,
-    responder: Responder,
-) -> None:
-    """Opens the quick weather menu screen backed by DB `saved_places`."""
-    _ = message
-    places = await _load_saved_places(session)
-    await responder.show_screen(
-        responder.l10n.sunshine.weather_menu_title,
-        reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
-        force_new=True,
-    )
-
-
 @router.callback_query(SunshineCb.filter(F.action == "weather"))
 async def cb_weather_menu(
     callback: CallbackQuery,
@@ -479,30 +460,6 @@ async def cb_weather_place(
     await responder.send_card(
         _format_weather_card(responder.l10n, snap),
         reply_markup=weather_card_kb(responder.l10n),
-    )
-
-
-@router.message(Command("places"))
-async def cmd_places(
-    message: Message,
-    *,
-    session: AsyncSession,
-    user: User,
-    responder: Responder,
-) -> None:
-    """Admin command opening the saved-places management screen."""
-    _ = message
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-    await _render_places_manage(
-        session=session,
-        responder=responder,
-        force_new=True,
     )
 
 
@@ -832,25 +789,6 @@ async def msg_place_custom_alias(
     )
 
 
-@router.message(Command("collection"))
-async def cmd_collection(
-    message: Message,
-    *,
-    session: AsyncSession,
-    settings: Settings,
-    responder: Responder,
-) -> None:
-    """Opens page 1 of the shared favorite digests collection."""
-    _ = message
-    await _render_collection_page(
-        session=session,
-        settings=settings,
-        responder=responder,
-        page=1,
-        force_new=True,
-    )
-
-
 @router.callback_query(SunshineCb.filter(F.action == "collection"))
 async def cb_collection_open(
     callback: CallbackQuery,
@@ -976,81 +914,6 @@ async def cb_digest_reaction(
                 reaction_badge=badge,
             ),
         )
-
-
-@router.message(Command("note"))
-async def cmd_note(
-    message: Message,
-    command: CommandObject,
-    *,
-    session: AsyncSession,
-    user: User,
-    note_service: NoteService,
-    responder: Responder,
-) -> None:
-    """Admin command parsing and storing a natural-language context note."""
-    _ = message
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-
-    raw_text = command.args.strip() if command.args else ""
-    if not raw_text:
-        await responder.show_screen(
-            responder.l10n.sunshine.note_usage,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-
-    try:
-        note = await note_service.create_note_from_text(
-            session=session,
-            author_telegram_id=user.telegram_id,
-            raw_text=raw_text,
-        )
-    except LlmClientError as exc:
-        logger.warning("Note parsing failed in /note: {}", exc)
-        await responder.show_screen(
-            responder.l10n.sunshine.note_parse_error,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-
-    await session.commit()
-    await responder.send_card(
-        responder.l10n.sunshine.note_saved.format(
-            summary=html.escape(note.summary),
-            when=html.escape(_format_note_when(responder.l10n, note)),
-        ),
-        reply_markup=note_saved_kb(responder.l10n),
-    )
-
-
-@router.message(Command("notes"))
-async def cmd_notes(
-    message: Message,
-    *,
-    session: AsyncSession,
-    user: User,
-    responder: Responder,
-) -> None:
-    """Admin command listing active context notes with completion buttons."""
-    _ = message
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-
-    await _render_notes_list(session=session, responder=responder, force_new=True)
 
 
 @router.callback_query(SunshineCb.filter(F.action == "notes"))
@@ -1214,33 +1077,6 @@ async def _render_test_builder(
             selected_ids=selected,
         ),
         force_new=force_new,
-    )
-
-
-@router.message(Command("test_digest"))
-async def cmd_test_digest(
-    message: Message,
-    state: FSMContext,
-    *,
-    user: User,
-    digest_service: DigestService,
-    responder: Responder,
-) -> None:
-    """Admin command opening the interactive modifier checklist."""
-    _ = message
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-
-    await _render_test_builder(
-        state=state,
-        digest_service=digest_service,
-        responder=responder,
-        force_new=True,
     )
 
 
@@ -1526,34 +1362,6 @@ async def _render_daily_plan(
     )
 
 
-@router.message(Command("plan"))
-async def cmd_daily_plan(
-    message: Message,
-    *,
-    user: User,
-    settings: Settings,
-    daily_plan_store: DailyPlanStore,
-    digest_service: DigestService,
-    responder: Responder,
-) -> None:
-    """Admin command showing today's pre-planned digest schedule."""
-    _ = message
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-    await _render_daily_plan(
-        settings=settings,
-        daily_plan_store=daily_plan_store,
-        digest_service=digest_service,
-        responder=responder,
-        force_new=True,
-    )
-
-
 @router.callback_query(SunshineCb.filter(F.action == "plan"))
 async def cb_daily_plan(
     callback: CallbackQuery,
@@ -1700,46 +1508,6 @@ async def _save_and_embed_pet_names(
     )
 
 
-@router.message(Command("pet"))
-async def cmd_pet_names(
-    message: Message,
-    command: CommandObject,
-    *,
-    session: AsyncSession,
-    user: User,
-    nickname_space_store: NicknameSpaceStore | None,
-    embedder_client: EmbedderClient | None,
-    responder: Responder,
-) -> None:
-    """Admin command listing or adding curated pet names (`/pet word1, word2`)."""
-    _ = message
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-        )
-        return
-    raw_args = (command.args if command.args is not None else "").strip()
-    banner = ""
-    if raw_args:
-        banner = await _save_and_embed_pet_names(
-            raw_text=raw_args,
-            user=user,
-            session=session,
-            nickname_space_store=nickname_space_store,
-            embedder_client=embedder_client,
-            l10n=responder.l10n,
-        )
-    await _render_pet_names(
-        session=session,
-        nickname_space_store=nickname_space_store,
-        responder=responder,
-        banner=banner,
-        force_new=True,
-    )
-
-
 @router.callback_query(SunshineCb.filter(F.action == "pet_names"))
 async def cb_pet_names(
     callback: CallbackQuery,
@@ -1854,58 +1622,60 @@ async def cb_pet_name_delete(
 
 
 @router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
-async def msg_free_text_city_weather(
+async def msg_chat_agent(
     message: Message,
     *,
     session: AsyncSession,
+    settings: Settings,
     user: User,
-    openweather_client: OpenWeatherClient,
+    chat_agent: ChatAgentService,
     responder: Responder,
 ) -> None:
-    """Resolves plain-text city weather with smart homonym disambiguation."""
-    city_query = (message.text if message.text is not None else "").strip()
-    if not city_query:
-        return
-
-    candidates = await openweather_client.geocode_city(city_query, lang=responder.lang)
-    winner, options = resolve_city_candidates(city_query, candidates)
-    if options:
-        await responder.show_screen(
-            responder.l10n.sunshine.weather_pick_city.format(city=html.escape(city_query)),
-            reply_markup=weather_pick_kb(responder.l10n, options),
-            force_new=True,
-        )
+    """Routes free-text chat messages through the role-scoped LLM assistant."""
+    text = (message.text if message.text is not None else "").strip()
+    if not text:
         return
 
     try:
-        if winner is not None:
-            snap = await openweather_client.get_by_coords(
-                lat=winner.lat,
-                lon=winner.lon,
-                label=winner.name,
-                lang=responder.lang,
-            )
-        else:
-            snap = await openweather_client.get_by_city(city_query, lang=responder.lang)
-    except WeatherNotFoundError:
-        places = await _load_saved_places(session)
-        await responder.show_screen(
-            responder.l10n.sunshine.weather_not_found.format(city=html.escape(city_query)),
-            reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
-            force_new=True,
+        reply = await chat_agent.handle_message(
+            text=text,
+            user=user,
+            session=session,
+            lang=responder.lang,
         )
-        return
-    except WeatherClientError as exc:
-        logger.warning("Free-text weather lookup failed for '{}': {}", city_query, exc)
-        places = await _load_saved_places(session)
+    except LlmClientError as exc:
+        logger.warning("Chat agent LLM call failed: {}", exc)
         await responder.show_screen(
             responder.l10n.sunshine.weather_error,
-            reply_markup=weather_menu_kb(responder.l10n, places, is_admin=user.is_admin),
+            reply_markup=back_to_main_kb(responder.l10n),
             force_new=True,
         )
         return
 
-    await responder.send_card(
-        _format_weather_card(responder.l10n, snap),
-        reply_markup=weather_card_kb(responder.l10n),
-    )
+    if reply.city_options:
+        await responder.show_screen(
+            responder.l10n.sunshine.weather_pick_city.format(city=html.escape(text)),
+            reply_markup=weather_pick_kb(responder.l10n, list(reply.city_options)),
+            force_new=True,
+        )
+        return
+
+    if reply.weather_snapshot is not None:
+        await responder.send_card(
+            _format_weather_card(responder.l10n, reply.weather_snapshot),
+            reply_markup=weather_card_kb(responder.l10n),
+        )
+        return
+
+    if reply.open_favorites:
+        await _render_collection_page(
+            session=session,
+            settings=settings,
+            responder=responder,
+            page=1,
+            force_new=True,
+        )
+        return
+
+    if reply.text:
+        await responder.send_card(html.escape(reply.text))

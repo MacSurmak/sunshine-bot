@@ -26,7 +26,7 @@ import html
 from typing import Final
 
 from aiogram import Bot, F, Router
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from loguru import logger
@@ -115,51 +115,6 @@ async def cmd_start(
     safe_name = html.escape(user.full_name)
     await responder.show_screen(
         responder.l10n.common.main_menu_title.format(name=safe_name),
-        reply_markup=main_menu_kb(responder.l10n, is_admin=user.is_admin),
-        force_new=True,
-    )
-
-
-@router.message(Command("help"))
-async def cmd_help(message: Message, responder: Responder) -> None:
-    """Renders the localized help screen at the bottom."""
-    _ = message
-    await responder.show_screen(
-        responder.l10n.common.help_text,
-        reply_markup=back_to_main_kb(responder.l10n),
-        force_new=True,
-    )
-
-
-@router.message(Command("lang"))
-async def cmd_lang(message: Message, responder: Responder) -> None:
-    """Renders the language selection screen at the bottom."""
-    _ = message
-    await responder.show_screen(
-        responder.l10n.common.lang_choose,
-        reply_markup=language_kb(responder.l10n),
-        force_new=True,
-    )
-
-
-@router.message(Command("cancel"))
-async def cmd_cancel(
-    message: Message,
-    user: User,
-    responder: Responder,
-    state: FSMContext,
-) -> None:
-    """Cancels any ongoing FSM flow and returns to the main menu."""
-    _ = message
-    current_state = await state.get_state()
-    await state.clear()
-    header = (
-        responder.l10n.common.cancel_done
-        if current_state is not None
-        else responder.l10n.common.cancel_nothing
-    )
-    await responder.show_screen(
-        header,
         reply_markup=main_menu_kb(responder.l10n, is_admin=user.is_admin),
         force_new=True,
     )

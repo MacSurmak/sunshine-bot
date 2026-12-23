@@ -1,19 +1,12 @@
 """Multilingual Telegram BotCommand menu registration (global and per-chat).
 
 Responsibility:
-    Registers localized core and sunshine-bot commands globally for each supported
-    language at startup, and synchronizes per-chat command menus via
-    `BotCommandScopeChat` (exposing `/admin`, `/note`, `/notes`, `/test_digest`
-    exclusively to administrators).
+    Registers only `/start` in the native Telegram menu; all user and admin
+    interactions happen via inline buttons or natural-language chat with the LLM.
 
 Invariants:
+    - Strictly `/start` only — zero other slash commands.
     - Command descriptions come strictly from `LexiconSchema`.
-
-Dependencies:
-    aiogram, bot_core.lexicon.loader.
-
-Extension Point:
-    Add new top-level commands inside `_build_commands` when introducing major features.
 """
 
 from __future__ import annotations
@@ -30,32 +23,16 @@ def _build_commands(
     lang: str,
     is_admin: bool,
 ) -> list[BotCommand]:
-    """Builds the localized BotCommand list for a user or global scope."""
-    bundle = lexicon.get(lang)
-    common = bundle.common
-    sunshine = bundle.sunshine
-    commands = [
+    """Builds the minimal BotCommand list containing only `/start`."""
+    _ = is_admin
+    common = lexicon.get(lang).common
+    return [
         BotCommand(command="start", description=common.cmd_start_desc),
-        BotCommand(command="weather", description=sunshine.cmd_weather_desc),
-        BotCommand(command="collection", description=sunshine.cmd_collection_desc),
-        BotCommand(command="help", description=common.cmd_help_desc),
-        BotCommand(command="lang", description=common.cmd_lang_desc),
-        BotCommand(command="cancel", description=common.cmd_cancel_desc),
     ]
-    if is_admin:
-        commands.extend(
-            [
-                BotCommand(command="note", description=sunshine.cmd_note_desc),
-                BotCommand(command="notes", description=sunshine.cmd_notes_desc),
-                BotCommand(command="test_digest", description=sunshine.cmd_test_digest_desc),
-                BotCommand(command="admin", description=common.cmd_admin_desc),
-            ]
-        )
-    return commands
 
 
 async def set_bot_commands(bot: Bot, lexicon: LexiconRegistry) -> None:
-    """Registers global localized command menus for every supported language."""
+    """Registers global localized `/start` command for every supported language."""
     for lang in lexicon.supported_languages:
         await bot.set_my_commands(
             commands=_build_commands(lexicon, lang=lang, is_admin=False),
@@ -79,7 +56,7 @@ async def sync_user_commands(
     lang: str,
     is_admin: bool,
 ) -> None:
-    """Synchronizes the native Telegram `≡` command menu for a specific user chat."""
+    """Synchronizes the native Telegram `≡` menu for a specific user chat (`/start` only)."""
     await bot.set_my_commands(
         commands=_build_commands(lexicon, lang=lang, is_admin=is_admin),
         scope=BotCommandScopeChat(chat_id=chat_id),
