@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -9,9 +10,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from aiogram import Bot
 from fakeredis.aioredis import FakeRedis
 
-from bot_core.application.chat_agent import ChatAgentService
+from bot_core.application.chat_agent import ChatAgentReply, ChatAgentService
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import COMPOSER_BRIEFS, NICKNAME_SELECTIONS
 from bot_core.application.pipeline.bus import ArtifactBus
@@ -31,6 +33,7 @@ from bot_core.infrastructure.nicknames.sampler import (
     load_nickname_space,
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader
+from bot_core.presentation.handlers.sunshine import msg_chat_agent
 
 
 def _write_minimal_space(path: Path, words: list[str], vectors: list[list[float]]) -> None:
@@ -336,3 +339,43 @@ async def test_chat_agent_non_admin_isolated_and_weather_works(
     assert "pin_nickname" not in seen_tool_names
     assert "get_weather" in seen_tool_names
     assert reply.weather_snapshot is snap
+
+
+@pytest.mark.asyncio
+async def test_msg_chat_agent_sends_native_typing_status(test_settings: Settings) -> None:
+    """`msg_chat_agent` emits native Telegram `typing` chat action without junk status messages."""
+    mock_bot = MagicMock(spec=Bot)
+    mock_bot.send_chat_action = AsyncMock(return_value=True)
+
+    mock_msg = MagicMock()
+    mock_msg.text = "Привет, добавь прозвище пусяндрий"
+    mock_msg.bot = mock_bot
+    mock_msg.chat.id = 4242
+
+    mock_agent = MagicMock(spec=ChatAgentService)
+    async def _slow_reply(**_kwargs: object) -> ChatAgentReply:
+        await asyncio.sleep(0.02)
+        return ChatAgentReply(text="Готово!")
+
+    mock_agent.handle_message = AsyncMock(side_effect=_slow_reply)
+
+    mock_responder = MagicMock()
+    mock_responder.lang = "ru"
+    mock_responder.send_card = AsyncMock()
+
+    mock_user = MagicMock()
+    mock_session = MagicMock()
+
+    await msg_chat_agent(
+        mock_msg,
+        session=mock_session,
+        settings=test_settings,
+        user=mock_user,
+        chat_agent=mock_agent,
+        responder=mock_responder,
+    )
+
+    mock_bot.send_chat_action.assert_awaited()
+    assert mock_bot.send_chat_action.await_args.kwargs["action"] == "typing"
+    assert mock_bot.send_chat_action.await_args.kwargs["chat_id"] == 4242
+    mock_responder.send_card.assert_awaited_once_with("Готово!")

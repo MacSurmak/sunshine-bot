@@ -34,7 +34,8 @@ import html
 import math
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Final
 
@@ -43,6 +44,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
+from aiogram.utils.chat_action import ChatActionSender
 from loguru import logger
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -102,6 +104,18 @@ from bot_core.presentation.messaging.screen_manager import Responder
 from bot_core.presentation.states import NoteAddState, PetNameAddState, PlaceAddState
 
 router: Final[Router] = Router(name="sunshine")
+
+
+@asynccontextmanager
+async def _typing_while_busy(message: Message) -> AsyncIterator[None]:
+    """Keeps native Telegram `typing` status alive while LLM or embedder work runs."""
+    bot = message.bot
+    chat = getattr(message, "chat", None)
+    if bot is None or chat is None:
+        yield
+        return
+    async with ChatActionSender.typing(bot=bot, chat_id=chat.id):
+        yield
 _COLLECTION_PAGE_SIZE: Final[int] = 4
 _PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
@@ -985,11 +999,12 @@ async def msg_note_add_input(
         return
 
     try:
-        note = await note_service.create_note_from_text(
-            session=session,
-            author_telegram_id=user.telegram_id,
-            raw_text=raw_text,
-        )
+        async with _typing_while_busy(message):
+            note = await note_service.create_note_from_text(
+                session=session,
+                author_telegram_id=user.telegram_id,
+                raw_text=raw_text,
+            )
     except LlmClientError as exc:
         logger.warning("Note parsing failed in NoteAddState: {}", exc)
         await responder.show_screen(
@@ -1568,14 +1583,15 @@ async def msg_pet_name_add(
 ) -> None:
     """Saves submitted pet names, computes on-demand embeddings for OOV words, and renders list."""
     await state.clear()
-    banner = await _save_and_embed_pet_names(
-        raw_text=message.text or "",
-        user=user,
-        session=session,
-        nickname_space_store=nickname_space_store,
-        embedder_client=embedder_client,
-        l10n=responder.l10n,
-    )
+    async with _typing_while_busy(message):
+        banner = await _save_and_embed_pet_names(
+            raw_text=message.text or "",
+            user=user,
+            session=session,
+            nickname_space_store=nickname_space_store,
+            embedder_client=embedder_client,
+            l10n=responder.l10n,
+        )
     await _render_pet_names(
         session=session,
         nickname_space_store=nickname_space_store,
@@ -1637,12 +1653,13 @@ async def msg_chat_agent(
         return
 
     try:
-        reply = await chat_agent.handle_message(
-            text=text,
-            user=user,
-            session=session,
-            lang=responder.lang,
-        )
+        async with _typing_while_busy(message):
+            reply = await chat_agent.handle_message(
+                text=text,
+                user=user,
+                session=session,
+                lang=responder.lang,
+            )
     except LlmClientError as exc:
         logger.warning("Chat agent LLM call failed: {}", exc)
         await responder.show_screen(
