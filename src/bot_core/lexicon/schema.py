@@ -122,9 +122,6 @@ class SunshineLexicon(_LexiconSection):
     btn_weather: str = Field(min_length=1)
     btn_collection: str = Field(min_length=1)
     btn_back_weather: str = Field(min_length=1)
-    btn_react_heart: str = Field(min_length=1)
-    btn_react_laugh: str = Field(min_length=1)
-    btn_react_dislike: str = Field(min_length=1)
     btn_note_done: str = Field(min_length=1)
     btn_test_digest: str = Field(min_length=1)
     btn_test_digest_next: str = Field(min_length=1)
@@ -158,9 +155,6 @@ class SunshineLexicon(_LexiconSection):
     places_alias_prompt: str = Field(min_length=1)
     btn_place_confirm: str = Field(min_length=1)
 
-    reaction_saved_heart: str = Field(min_length=1)
-    reaction_saved_laugh: str = Field(min_length=1)
-    reaction_saved_dislike: str = Field(min_length=1)
     reaction_missing: str = Field(min_length=1)
 
     collection_title: str = Field(min_length=1)

@@ -6,7 +6,7 @@ Responsibility:
       lookup when FSM state is idle).
     - Admin saved places management (`/places`, 1-click active `is_current` switching,
       live-validated place addition via `PlaceAddState`, and deletion).
-    - Digest reaction buttons (`heart`, `laugh`, `dislike`) updating DB
+    - Five-point digest rating buttons (`1`..`5`) updating DB
       weights for the blind nickname sampler while keeping the digest readable.
     - Favorite digests collection (`/collection` + paginated `PageCb`).
     - Admin `/note <text>`, `/notes`, one-tap note completion, and `/test_digest`
@@ -63,11 +63,7 @@ from bot_core.infrastructure.clients.openweather import (
     resolve_city_candidates,
 )
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
-from bot_core.infrastructure.nicknames.sampler import (
-    DISLIKE_WEIGHT,
-    HEART_WEIGHT,
-    LAUGH_WEIGHT,
-)
+from bot_core.infrastructure.nicknames.sampler import RATING_WEIGHTS
 from bot_core.lexicon.schema import LexiconSchema
 from bot_core.presentation.callbacks import (
     DigestReactCb,
@@ -144,10 +140,8 @@ def _format_note_when(l10n: LexiconSchema, note: ContextNote) -> str:
 
 
 def _reaction_emoji(reaction: str) -> str:
-    if reaction == DigestReaction.HEART.value:
-        return "❤️"
-    if reaction == DigestReaction.LAUGH.value:
-        return "😂"
+    if reaction in RATING_WEIGHTS:
+        return f"⭐ {reaction}/5"
     return "⭐"
 
 
@@ -893,17 +887,11 @@ async def cb_noop(callback: CallbackQuery) -> None:
 
 
 def _reaction_badge_text(
-    l10n: LexiconSchema,
     reaction: DigestReaction,
     actor_raw: str,
 ) -> str:
-    """Builds a localized read-only inline button label confirming the recorded reaction."""
-    label_map: dict[DigestReaction, str] = {
-        DigestReaction.HEART: l10n.sunshine.btn_react_heart,
-        DigestReaction.LAUGH: l10n.sunshine.btn_react_laugh,
-        DigestReaction.DISLIKE: l10n.sunshine.btn_react_dislike,
-    }
-    return f"{label_map[reaction]} · {actor_raw}"
+    """Builds a read-only inline button label confirming the recorded 5-point rating."""
+    return f"⭐ {reaction.value}/5 · {actor_raw}"
 
 
 @router.callback_query(DigestReactCb.filter())
@@ -915,11 +903,13 @@ async def cb_digest_reaction(
     user: User,
     responder: Responder,
 ) -> None:
-    """Persists a digest reaction and updates only reply_markup to preserve Rich Message blocks."""
+    """Persists a 5-point digest rating and updates only reply_markup to preserve Rich Message blocks."""
     reaction_map: dict[str, tuple[DigestReaction, float]] = {
-        DigestReaction.HEART.value: (DigestReaction.HEART, HEART_WEIGHT),
-        DigestReaction.LAUGH.value: (DigestReaction.LAUGH, LAUGH_WEIGHT),
-        DigestReaction.DISLIKE.value: (DigestReaction.DISLIKE, DISLIKE_WEIGHT),
+        DigestReaction.RATE_1.value: (DigestReaction.RATE_1, RATING_WEIGHTS["1"]),
+        DigestReaction.RATE_2.value: (DigestReaction.RATE_2, RATING_WEIGHTS["2"]),
+        DigestReaction.RATE_3.value: (DigestReaction.RATE_3, RATING_WEIGHTS["3"]),
+        DigestReaction.RATE_4.value: (DigestReaction.RATE_4, RATING_WEIGHTS["4"]),
+        DigestReaction.RATE_5.value: (DigestReaction.RATE_5, RATING_WEIGHTS["5"]),
     }
     matched = reaction_map.get(callback_data.reaction)
     if matched is None:
@@ -938,19 +928,20 @@ async def cb_digest_reaction(
     deliveries = await repo.list_deliveries(digest.id)
     await session.commit()
     logger.info(
-        "Digest reaction saved: digest_id={}, word={}, reaction={}, actor={}",
+        "Digest rating saved: digest_id={}, word={}, rating={}, weight={}, actor={}",
         digest.id,
         digest.base_word,
         reaction_enum.value,
+        weight,
         user.telegram_id,
     )
     actor_raw = user.full_name.strip() if user.full_name.strip() else (
         f"@{user.username}" if user.username else str(user.telegram_id)
     )
+    badge = _reaction_badge_text(reaction_enum, actor_raw)
     if deliveries:
         for delivery in deliveries:
             delivery_l10n = responder.l10n_for(delivery.lang)
-            badge = _reaction_badge_text(delivery_l10n, reaction_enum, actor_raw)
             await responder.edit_reply_markup(
                 chat_id=delivery.chat_id,
                 message_id=delivery.message_id,
@@ -961,7 +952,6 @@ async def cb_digest_reaction(
                 ),
             )
     elif isinstance(callback.message, Message):
-        badge = _reaction_badge_text(responder.l10n, reaction_enum, actor_raw)
         await responder.edit_reply_markup(
             chat_id=callback.message.chat.id,
             message_id=callback.message.message_id,

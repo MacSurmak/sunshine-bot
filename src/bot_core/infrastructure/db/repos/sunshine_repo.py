@@ -35,8 +35,8 @@ from bot_core.domain.sunshine import (
 )
 
 _FAVORITE_REACTIONS: Final[tuple[str, ...]] = (
-    DigestReaction.HEART.value,
-    DigestReaction.LAUGH.value,
+    DigestReaction.RATE_5.value,
+    DigestReaction.RATE_4.value,
 )
 
 
@@ -148,7 +148,7 @@ class SunshineRepository:
         offset: int,
         limit: int,
     ) -> tuple[list[DailyDigest], int]:
-        """Returns paginated shared favorite digests (`heart` or `laugh`) and total count."""
+        """Returns paginated shared favorite digests (rated 4 or 5) and total count."""
         reaction_filter = DailyDigest.reaction.in_(_FAVORITE_REACTIONS)
         count_stmt = select(func.count()).select_from(DailyDigest).where(reaction_filter)
         total = int((await self._session.execute(count_stmt)).scalar_one())

@@ -7,9 +7,6 @@ cmd_test_digest_desc: "Сгенерировать и прислать тесто
 btn_weather: "🌤 Погода"
 btn_collection: "⭐ Коллекция"
 btn_back_weather: "🌤 К городам"
-btn_react_heart: "❤️ Топ"
-btn_react_laugh: "😂 Огонь"
-btn_react_dislike: "🤨 Мимо"
 btn_note_done: "✅ #{id}"
 btn_test_digest: "🧪 Тест дайджеста"
 btn_test_digest_next: "🧪 Ещё дайджест"
@@ -43,13 +40,10 @@ places_choose_level: "🗺 <b>Выбери масштаб для этой точ
 places_alias_prompt: "✏️ Выбран уровень: <b>{name}</b>.\n\nНажми кнопку ниже, чтобы оставить это название, или просто напиши свой псевдоним:"
 btn_place_confirm: "✅ Сохранить как «{name}»"
 
-reaction_saved_heart: "❤️ Сохранено в коллекцию и учтено для новых прозвищ!"
-reaction_saved_laugh: "😂 Записано в коллекцию! Будем держать такой вайб."
-reaction_saved_dislike: "🤨 Понял, учту — в эту сторону больше не пойдём."
 reaction_missing: "ℹ️ Это сообщение уже не найдено в архиве."
 
 collection_title: "⭐ <b>Коллекция любимых сообщений</b> ({total_count}) — стр. {page}/{total_pages}"
-collection_empty: "⭐ <b>Коллекция пока пуста</b>\n\nКогда оценишь дайджест реакцией ❤️ или 😂, он сразу появится здесь."
+collection_empty: "⭐ <b>Коллекция пока пуста</b>\n\nКогда оценишь дайджест на 4 или 5, он сразу появится здесь."
 collection_item: "{reaction} <b>{date}</b> · <i>{word}</i>\n{preview}"
 
 note_usage: "📝 Использование: <code>/note завтра в 14:30 предзащита курсовой</code>"

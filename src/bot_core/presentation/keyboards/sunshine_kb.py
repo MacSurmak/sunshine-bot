@@ -167,36 +167,32 @@ def test_digest_entry_row(l10n: LexiconSchema) -> list[InlineKeyboardButton]:
     ]
 
 
+_RATING_CHOICES: Final[tuple[DigestReaction, ...]] = (
+    DigestReaction.RATE_1,
+    DigestReaction.RATE_2,
+    DigestReaction.RATE_3,
+    DigestReaction.RATE_4,
+    DigestReaction.RATE_5,
+)
+
+
 def digest_reaction_kb(
     l10n: LexiconSchema,
     *,
     digest_id: int,
     is_admin: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Reaction buttons (`heart`, `laugh`, `dislike`) plus quick nav and admin test builder entry."""
+    """Five-point rating buttons (`1`..`5`) plus quick nav and admin test builder entry."""
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                text=l10n.sunshine.btn_react_heart,
+                text=choice.value,
                 callback_data=DigestReactCb(
                     digest_id=digest_id,
-                    reaction=DigestReaction.HEART.value,
+                    reaction=choice.value,
                 ).pack(),
-            ),
-            InlineKeyboardButton(
-                text=l10n.sunshine.btn_react_laugh,
-                callback_data=DigestReactCb(
-                    digest_id=digest_id,
-                    reaction=DigestReaction.LAUGH.value,
-                ).pack(),
-            ),
-            InlineKeyboardButton(
-                text=l10n.sunshine.btn_react_dislike,
-                callback_data=DigestReactCb(
-                    digest_id=digest_id,
-                    reaction=DigestReaction.DISLIKE.value,
-                ).pack(),
-            ),
+            )
+            for choice in _RATING_CHOICES
         ],
         [
             InlineKeyboardButton(

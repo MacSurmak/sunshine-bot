@@ -90,9 +90,7 @@ from bot_core.infrastructure.clients.llm import (
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
 from bot_core.infrastructure.nicknames.sampler import (
-    DISLIKE_WEIGHT,
-    HEART_WEIGHT,
-    LAUGH_WEIGHT,
+    RATING_WEIGHTS,
     NicknameSpace,
     ReactionRecord,
     SamplerError,
@@ -334,14 +332,19 @@ def build_sampler_state(
         age_days = max(0.0, (now_utc - created).total_seconds() / 86400.0)
         shown_indices.append(idx)
         shown_ages.append(age_days)
-        if digest.reaction == DigestReaction.HEART.value:
-            weight = digest.reaction_weight if digest.reaction_weight is not None else HEART_WEIGHT
+        if digest.reaction in (DigestReaction.RATE_5.value, DigestReaction.RATE_4.value):
+            weight = (
+                digest.reaction_weight
+                if digest.reaction_weight > 0.0
+                else RATING_WEIGHTS[digest.reaction]
+            )
             likes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
-        elif digest.reaction == DigestReaction.LAUGH.value:
-            weight = digest.reaction_weight if digest.reaction_weight is not None else LAUGH_WEIGHT
-            likes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
-        elif digest.reaction == DigestReaction.DISLIKE.value:
-            weight = digest.reaction_weight if digest.reaction_weight is not None else DISLIKE_WEIGHT
+        elif digest.reaction in (DigestReaction.RATE_1.value, DigestReaction.RATE_2.value):
+            weight = (
+                digest.reaction_weight
+                if digest.reaction_weight > 0.0
+                else RATING_WEIGHTS[digest.reaction]
+            )
             dislikes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
 
     excluded = frozenset(

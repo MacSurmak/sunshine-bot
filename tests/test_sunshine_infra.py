@@ -39,8 +39,9 @@ from bot_core.infrastructure.clients.openweather import (
 from bot_core.infrastructure.clients.searxng import SearxngClient, SearxngClientError
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
+from bot_core.infrastructure.nicknames.recalibrate import recalibrate_space_file
 from bot_core.infrastructure.nicknames.sampler import (
-    HEART_WEIGHT,
+    RATING_WEIGHTS,
     SOURCE_EXPLORE,
     SOURCE_TASTE,
     ReactionRecord,
@@ -80,8 +81,8 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
             html_text="<b>Доброе утро, мамонт!</b>",
             weather_json="{}",
         )
-        await repo.set_reaction(d1.id, DigestReaction.HEART, HEART_WEIGHT)
-        await repo.set_reaction(d2.id, DigestReaction.DISLIKE, -1.0)
+        await repo.set_reaction(d1.id, DigestReaction.RATE_5, RATING_WEIGHTS["5"])
+        await repo.set_reaction(d2.id, DigestReaction.RATE_1, RATING_WEIGHTS["1"])
 
         recent = await repo.list_recent_digests(limit=5)
         assert len(recent) == 2
@@ -246,7 +247,7 @@ def test_nickname_sampler_blind_shortlist(tmp_path: Path) -> None:
     state = SamplerState(
         shown_indices=(0, 1),
         shown_age_days=(2.0, 1.0),
-        likes=(ReactionRecord(0, HEART_WEIGHT, 2.0),),
+        likes=(ReactionRecord(0, RATING_WEIGHTS["5"], 2.0),),
         dislikes=(ReactionRecord(1, 1.0, 1.0),),
         session_excluded=frozenset({2, 3}),
     )
@@ -339,3 +340,100 @@ def test_world_city_catalog_stratifies_climate_zones_and_excludes_recent() -> No
 
     fallback_pick = catalog.pick_random_city(exclude_zones=frozenset(ClimateZone))
     assert fallback_pick.country_code in {"BO", "NO", "JP", "EG", "LR", "AR"}
+
+
+def test_nickname_sampler_scales_amplitude_for_rating_4_vs_5(tmp_path: Path) -> None:
+    """A lone rating-4 reaction pulls strictly weaker than a lone rating-5 reaction."""
+    rng = np.random.default_rng(7)
+    n_words = 60
+    dim = 16
+    raw_e = rng.standard_normal((n_words, dim)).astype(np.float32)
+    raw_e /= np.linalg.norm(raw_e, axis=1, keepdims=True)
+    words = np.asarray([f"noun_{i}" for i in range(n_words)], dtype="<U32")
+    space_path = tmp_path / "amp_space.npz"
+    np.savez(
+        space_path,
+        words=words,
+        lemmas=words,
+        gender=np.zeros(n_words, dtype=np.int8),
+        number=np.zeros(n_words, dtype=np.int8),
+        is_indeclinable=np.zeros(n_words, dtype=np.bool_),
+        zipf=np.full(n_words, 3.0, dtype=np.float32),
+        E=raw_e,
+        r_k=np.full(n_words, 0.1, dtype=np.float32),
+        b_init=np.zeros(n_words, dtype=np.float32),
+        meta_json=np.asarray(json.dumps({"schema_version": "3.1"}), dtype="<U256"),
+    )
+    space = load_nickname_space(space_path)
+    cfg = make_sampler_config(taste_count=10, explore_count=10)
+    state_4 = SamplerState(
+        shown_indices=(0,),
+        shown_age_days=(1.0,),
+        likes=(ReactionRecord(0, RATING_WEIGHTS["4"], 1.0),),
+        dislikes=(),
+        session_excluded=frozenset(),
+    )
+    state_5 = SamplerState(
+        shown_indices=(0,),
+        shown_age_days=(1.0,),
+        likes=(ReactionRecord(0, RATING_WEIGHTS["5"], 1.0),),
+        dislikes=(),
+        session_excluded=frozenset(),
+    )
+    batch_4 = sample_blind_shortlist(space, state_4, cfg, seed=11)
+    batch_5 = sample_blind_shortlist(space, state_5, cfg, seed=11)
+    max_abs_4 = max(abs(c.taste_score) for c in batch_4.candidates)
+    max_abs_5 = max(abs(c.taste_score) for c in batch_5.candidates)
+    assert max_abs_4 < max_abs_5
+
+
+def test_recalibrate_space_file_updates_b_init_atomically(tmp_path: Path) -> None:
+    """Recalibration elevates positive cluster, suppresses negative cluster, and keeps backup."""
+    rng = np.random.default_rng(19)
+    n_words = 40
+    dim = 8
+    e = rng.standard_normal((n_words, dim)).astype(np.float32) * 0.05
+    # Cluster 0..9 near +axis0 (cozy), cluster 10..19 near +axis1 (scientific)
+    e[:10, 0] += 2.0
+    e[10:20, 1] += 2.0
+    e /= np.linalg.norm(e, axis=1, keepdims=True)
+    words = np.asarray(
+        [f"cozy_{i}" for i in range(10)]
+        + [f"sci_{i}" for i in range(10)]
+        + [f"other_{i}" for i in range(20)],
+        dtype="<U32",
+    )
+    space_path = tmp_path / "nicknames_space.npz"
+    np.savez(
+        space_path,
+        words=words,
+        lemmas=words,
+        gender=np.zeros(n_words, dtype=np.int8),
+        number=np.zeros(n_words, dtype=np.int8),
+        is_indeclinable=np.zeros(n_words, dtype=np.bool_),
+        zipf=np.full(n_words, 3.0, dtype=np.float32),
+        E=e,
+        r_k=np.full(n_words, 0.1, dtype=np.float32),
+        b_init=np.zeros(n_words, dtype=np.float32),
+        meta_json=np.asarray(json.dumps({"schema_version": "3.1"}), dtype="<U256"),
+    )
+
+    report = recalibrate_space_file(
+        space_path,
+        positive_anchors=("cozy_0", "cozy_1", "cozy_2", "missing_pos"),
+        negative_anchors=("sci_0", "sci_1", "missing_neg"),
+        neg_alpha=0.75,
+        dry_run=False,
+        create_backup=True,
+        min_pos=2,
+        min_neg=2,
+    )
+    assert report.backup_path is not None
+    assert report.backup_path.is_file()
+    assert report.pos_match.missing_words == ("missing_pos",)
+    assert report.neg_match.missing_words == ("missing_neg",)
+
+    reloaded = load_nickname_space(space_path)
+    assert reloaded.words.shape[0] == n_words
+    assert float(np.mean(reloaded.b_init[:10])) > float(np.mean(reloaded.b_init[10:20]))
+    assert "b_init_recalibrated_at" in reloaded.meta
