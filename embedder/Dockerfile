@@ -14,6 +14,7 @@ ENV EMBEDDER_HOST="0.0.0.0" \
     EMBEDDER_MODEL_PATH="/models/Qwen3-Embedding-4B-Q4_K_M.gguf" \
     EMBEDDER_THREADS="4" \
     EMBEDDER_BIN="/app/llama-embedding" \
+    LD_LIBRARY_PATH="/app" \
     PYTHONUNBUFFERED="1"
 
 EXPOSE 8090
