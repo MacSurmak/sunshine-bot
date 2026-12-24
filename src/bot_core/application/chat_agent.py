@@ -30,7 +30,8 @@ from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.config.settings import Settings
 from bot_core.domain.formatting import JsonValue, format_russian_date
 from bot_core.domain.models import User
-from bot_core.infrastructure.clients.embedder import EmbedderClient, EmbedderError
+from bot_core.application.pet_names import save_and_embed_pet_names
+from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     LlmClientError,
@@ -46,7 +47,7 @@ from bot_core.infrastructure.clients.openweather import (
     resolve_city_candidates,
 )
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
-from bot_core.infrastructure.nicknames.sampler import NicknameSpaceStore, SamplerError
+from bot_core.infrastructure.nicknames.sampler import NicknameSpaceStore
 from bot_core.infrastructure.prompts.loader import PromptLoader
 
 _PROMPT_NAME: Final[str] = "chat_agent"
@@ -474,37 +475,21 @@ class ChatAgentService:
         if not words:
             return {"error": "words list is empty"}
 
-        repo = SunshineRepository(session)
-        for word in words:
-            await repo.add_pet_name(word=word, added_by=user.telegram_id, source="manual")
-        await session.commit()
-
-        embedded_count = 0
-        embed_status = "embedder_or_space_not_configured"
-        embed_error: str | None = None
-        if self._space_store is not None and self._embedder is not None:
-            vocab = self._space_store.space.word_to_index
-            missing = [w for w in words if w.lower() not in vocab]
-            if not missing:
-                embed_status = "already_in_space"
-            else:
-                try:
-                    vectors = await self._embedder.embed_texts(missing)
-                    embedded_count = await self._space_store.append_words(missing, vectors)
-                    embed_status = "embedded"
-                except (EmbedderError, SamplerError) as exc:
-                    logger.error("Chat agent on-demand embedding failed: {}", exc)
-                    embed_status = "embedder_error"
-                    embed_error = str(exc)
-
+        result = await save_and_embed_pet_names(
+            words=words,
+            added_by=user.telegram_id,
+            session=session,
+            space_store=self._space_store,
+            embedder=self._embedder,
+        )
         payload: dict[str, JsonValue] = {
             "status": "ok",
-            "added": list(words),
-            "embedded_count": embedded_count,
-            "embed_status": embed_status,
+            "added": list(result.added),
+            "embedded_count": result.embedded_count,
+            "embed_status": result.embed_status,
         }
-        if embed_error is not None:
-            payload["embed_error"] = embed_error
+        if result.embed_error is not None:
+            payload["embed_error"] = result.embed_error
         return payload
 
     async def _tool_delete_pet_name(

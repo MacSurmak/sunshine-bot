@@ -3,12 +3,15 @@
 Responsibility:
     Listens on HTTP with ~18 MB idle RAM (no model loaded in memory). On each
     `POST /v1/embeddings` request, invokes `llama-embedding` as a short-lived
-    subprocess under a mutex, parses L2-normalized embeddings, and returns a
-    standard OpenAI `/v1/embeddings` JSON payload. When the subprocess exits,
-    the Linux kernel immediately reclaims 100% of model RAM.
+    subprocess under a mutex with `--pooling last --embd-normalize 2`, parses
+    L2-normalized embeddings, and returns a standard OpenAI `/v1/embeddings`
+    JSON payload. When the subprocess exits, the Linux kernel immediately
+    reclaims 100% of model RAM.
 
 Invariants:
     - Pure Python stdlib; zero external dependencies.
+    - All required environment variables are validated strictly at startup
+      (zero silent defaults or fallbacks).
     - Serialized execution via a threading lock to prevent concurrent model loads.
     - Explicit `env` and `timeout` passed to `subprocess.run`.
 """
@@ -19,6 +22,7 @@ import json
 import os
 import subprocess
 import threading
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,20 +31,75 @@ from typing import Final
 _LOCK: Final[threading.Lock] = threading.Lock()
 _SUBPROCESS_TIMEOUT_SEC: Final[int] = 180
 _MAX_BODY_BYTES: Final[int] = 1024 * 1024
+_POOLING_MODE: Final[str] = "last"
 
 
-def _env_str(name: str, default: str) -> str:
+@dataclass(frozen=True)
+class EmbedderConfig:
+    """Validated startup configuration for the on-demand embedder server."""
+
+    host: str
+    port: int
+    model_path: Path
+    binary: str
+    threads: int
+
+
+def _require_env_str(name: str) -> str:
     if name not in os.environ:
-        return default
+        msg = f"Required environment variable '{name}' is not set"
+        raise RuntimeError(msg)
     value = os.environ[name].strip()
-    return value if value else default
+    if not value:
+        msg = f"Required environment variable '{name}' must not be empty"
+        raise RuntimeError(msg)
+    return value
 
 
-def _env_int(name: str, default: int) -> int:
-    if name not in os.environ:
-        return default
-    raw = os.environ[name].strip()
-    return int(raw) if raw else default
+def _require_env_int(name: str) -> int:
+    raw = _require_env_str(name)
+    value = int(raw)
+    if value <= 0:
+        msg = f"Environment variable '{name}' must be a positive integer, got {value}"
+        raise RuntimeError(msg)
+    return value
+
+
+def load_embedder_config() -> EmbedderConfig:
+    """Validates all required embedder environment variables at startup."""
+    return EmbedderConfig(
+        host=_require_env_str("EMBEDDER_HOST"),
+        port=_require_env_int("EMBEDDER_PORT"),
+        model_path=Path(_require_env_str("EMBEDDER_MODEL_PATH")),
+        binary=_require_env_str("EMBEDDER_BIN"),
+        threads=_require_env_int("EMBEDDER_THREADS"),
+    )
+
+
+def build_llama_embedding_cmd(
+    *,
+    binary: str,
+    model_path: Path,
+    threads: int,
+    text: str,
+) -> list[str]:
+    """Builds the canonical `llama-embedding` command matching offline Q4_K_M space generation."""
+    return [
+        binary,
+        "-m",
+        str(model_path),
+        "-t",
+        str(threads),
+        "--pooling",
+        _POOLING_MODE,
+        "--embd-normalize",
+        "2",
+        "--embd-output-format",
+        "json",
+        "--no-display-prompt",
+        "-p",
+        text,
+    ]
 
 
 def _extract_vectors(raw_stdout: str) -> list[list[float]]:
@@ -66,28 +125,14 @@ def _extract_vectors(raw_stdout: str) -> list[list[float]]:
     return vectors
 
 
-def _embed_single(
-    *,
-    binary: str,
-    model_path: Path,
-    threads: int,
-    text: str,
-) -> list[float]:
+def _embed_single(*, cfg: EmbedderConfig, text: str) -> list[float]:
     """Runs `llama-embedding` for one input string and immediately exits to free RAM."""
-    cmd = [
-        binary,
-        "-m",
-        str(model_path),
-        "-t",
-        str(threads),
-        "--embd-normalize",
-        "2",
-        "--embd-output-format",
-        "json",
-        "--no-display-prompt",
-        "-p",
-        text,
-    ]
+    cmd = build_llama_embedding_cmd(
+        binary=cfg.binary,
+        model_path=cfg.model_path,
+        threads=cfg.threads,
+        text=text,
+    )
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -104,25 +149,37 @@ def _embed_single(
     return vectors[0]
 
 
-def _embed_batch(texts: list[str]) -> tuple[str, list[list[float]]]:
-    model_path = Path(_env_str("EMBEDDER_MODEL_PATH", "/models/Qwen3-Embedding-4B-Q4_K_M.gguf"))
-    binary = _env_str("EMBEDDER_BIN", "/app/llama-embedding")
-    threads = _env_int("EMBEDDER_THREADS", 4)
-    if not model_path.is_file():
-        msg = f"Embedding GGUF model not found at {model_path}"
+def _embed_batch(*, cfg: EmbedderConfig, texts: list[str]) -> tuple[str, list[list[float]]]:
+    if not cfg.model_path.is_file():
+        msg = f"Embedding GGUF model not found at {cfg.model_path}"
         raise FileNotFoundError(msg)
     with _LOCK:
-        vectors = [
-            _embed_single(binary=binary, model_path=model_path, threads=threads, text=item)
-            for item in texts
-        ]
-    return model_path.name, vectors
+        vectors = [_embed_single(cfg=cfg, text=item) for item in texts]
+    return cfg.model_path.name, vectors
+
+
+class _EmbedderHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer carrying immutable validated `EmbedderConfig`."""
+
+    def __init__(self, server_address: tuple[str, int], cfg: EmbedderConfig) -> None:
+        self.cfg = cfg
+        super().__init__(server_address, _EmbedderHandler)
 
 
 class _EmbedderHandler(BaseHTTPRequestHandler):
     """Minimal HTTP handler exposing `/health` and `/v1/embeddings`."""
 
-    def _send_json(self, status: HTTPStatus, payload: dict[str, str | bool | list[dict[str, str | int | list[float]]]]) -> None:
+    def _cfg(self) -> EmbedderConfig:
+        if not isinstance(self.server, _EmbedderHTTPServer):
+            msg = "Handler must run inside _EmbedderHTTPServer"
+            raise TypeError(msg)
+        return self.server.cfg
+
+    def _send_json(
+        self,
+        status: HTTPStatus,
+        payload: dict[str, str | bool | list[dict[str, str | int | list[float]]]],
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -132,15 +189,14 @@ class _EmbedderHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            model_path = Path(
-                _env_str("EMBEDDER_MODEL_PATH", "/models/Qwen3-Embedding-4B-Q4_K_M.gguf")
-            )
+            model_path = self._cfg().model_path
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "status": "ok",
                     "model_path": str(model_path),
                     "model_present": model_path.is_file(),
+                    "pooling": _POOLING_MODE,
                 },
             )
             return
@@ -175,7 +231,7 @@ class _EmbedderHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": err})
             return
         try:
-            model_name, vectors = _embed_batch(texts)
+            model_name, vectors = _embed_batch(cfg=self._cfg(), texts=texts)
         except FileNotFoundError as exc:
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
             return
@@ -191,11 +247,11 @@ class _EmbedderHandler(BaseHTTPRequestHandler):
             {"object": "list", "data": data, "model": model_name},
         )
 
+
 def main() -> None:
-    """Starts the zero-idle-RAM HTTP server."""
-    host = _env_str("EMBEDDER_HOST", "0.0.0.0")
-    port = _env_int("EMBEDDER_PORT", 8090)
-    server = ThreadingHTTPServer((host, port), _EmbedderHandler)
+    """Starts the zero-idle-RAM HTTP server after validating environment configuration."""
+    cfg = load_embedder_config()
+    server = _EmbedderHTTPServer((cfg.host, cfg.port), cfg)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

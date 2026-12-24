@@ -1,9 +1,10 @@
 """Async HTTP client for the on-demand OpenAI-compatible `/v1/embeddings` endpoint.
 
 Responsibility:
-    Requests L2-normalized embeddings for out-of-vocabulary pet names from the
-    on-demand local `embedder` sidecar (or any OpenAI-compatible `/v1/embeddings`
-    gateway), validating dimensions and failing fast on transport/protocol errors.
+    Requests L2-normalized raw embeddings for out-of-vocabulary pet names from
+    the on-demand local `embedder` sidecar (or any OpenAI-compatible
+    `/v1/embeddings` gateway), validating dimensions and failing fast on
+    transport/protocol errors.
 
 Invariants:
     - Reuses the application-scoped `httpx.AsyncClient` without spawning new pools.
@@ -49,7 +50,12 @@ class EmbedderClient:
         self._endpoint_url = endpoint_url.strip()
         self._timeout_sec = timeout_sec
 
-    async def embed_texts(self, texts: Sequence[str]) -> npt.NDArray[np.float32]:
+    async def embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        expected_dim: int | None = None,
+    ) -> npt.NDArray[np.float32]:
         """Returns an L2-normalized `(len(texts), dim)` float32 embedding matrix."""
         cleaned = [item.strip() for item in texts if item.strip()]
         if not cleaned:
@@ -101,9 +107,12 @@ class EmbedderClient:
         if matrix.ndim != _EXPECTED_NDIM:
             msg = f"Expected 2D embedding matrix, got shape {matrix.shape}"
             raise EmbedderError(msg)
+        if expected_dim is not None and matrix.shape[1] != expected_dim:
+            msg = f"Embedder returned dim {matrix.shape[1]}, expected {expected_dim}"
+            raise EmbedderError(msg)
 
         norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-        if np.any(norms < _MIN_NORM):
-            msg = "Embedder returned a zero-norm embedding vector"
+        if np.any(norms < _MIN_NORM) or not np.all(np.isfinite(matrix)):
+            msg = "Embedder returned a zero-norm or non-finite embedding vector"
             raise EmbedderError(msg)
         return np.asarray(matrix / norms, dtype=np.float32)

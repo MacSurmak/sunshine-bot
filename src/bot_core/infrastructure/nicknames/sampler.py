@@ -45,6 +45,8 @@ REQUIRED_SPACE_KEYS: Final[frozenset[str]] = frozenset(
         "E",
         "r_k",
         "b_init",
+        "mu",
+        "w_pca",
         "meta_json",
     }
 )
@@ -119,6 +121,8 @@ class NicknameSpace:
     semantic: npt.NDArray[np.float32]
     r_k: npt.NDArray[np.float32]
     b_init: npt.NDArray[np.float32]
+    mu: npt.NDArray[np.float32]
+    w_pca: npt.NDArray[np.float32]
     form_penalty: npt.NDArray[np.float32]
     familiarity: npt.NDArray[np.float32]
     meta: MappingProxyType[str, str | int | float]
@@ -248,6 +252,26 @@ def _compute_familiarity(zipf: npt.NDArray[np.float32]) -> npt.NDArray[np.float3
     return np.asarray(bell, dtype=np.float32)
 
 
+def _validate_projection_params(
+    *,
+    mu: npt.NDArray[np.float32],
+    w_pca: npt.NDArray[np.float32],
+    semantic_dim: int,
+) -> None:
+    if mu.ndim != 1 or w_pca.ndim != _EXPECTED_VECTOR_NDIM:
+        msg = f"Invalid projection shapes: mu={mu.shape}, w_pca={w_pca.shape}"
+        raise SamplerError(msg)
+    if w_pca.shape[0] != mu.shape[0] or w_pca.shape[1] != semantic_dim:
+        msg = (
+            f"Projection matrix w_pca shape {w_pca.shape} does not match "
+            f"mu ({mu.shape[0]}) -> semantic ({semantic_dim})"
+        )
+        raise SamplerError(msg)
+    if not np.all(np.isfinite(mu)) or not np.all(np.isfinite(w_pca)):
+        msg = "Non-finite values in mu or w_pca inside nicknames_space.npz"
+        raise SamplerError(msg)
+
+
 def load_nickname_space(path: Path) -> NicknameSpace:
     """Loads `nicknames_space.npz` strictly without pickle."""
     if not path.is_file():
@@ -267,6 +291,8 @@ def load_nickname_space(path: Path) -> NicknameSpace:
         semantic = np.asarray(data["E"], dtype=np.float32)
         r_k = np.asarray(data["r_k"], dtype=np.float32)
         b_init = np.asarray(data["b_init"], dtype=np.float32)
+        mu = np.asarray(data["mu"], dtype=np.float32)
+        w_pca = np.asarray(data["w_pca"], dtype=np.float32)
         meta_raw = str(data["meta_json"].item())
 
     parsed_meta = json.loads(meta_raw)
@@ -277,6 +303,7 @@ def load_nickname_space(path: Path) -> NicknameSpace:
     if semantic.shape[0] != n_words or r_k.shape[0] != n_words or b_init.shape[0] != n_words:
         msg = "Mismatched array lengths inside nicknames_space.npz"
         raise SamplerError(msg)
+    _validate_projection_params(mu=mu, w_pca=w_pca, semantic_dim=int(semantic.shape[1]))
 
     word_to_index = MappingProxyType({str(w): idx for idx, w in enumerate(words)})
     return NicknameSpace(
@@ -289,6 +316,8 @@ def load_nickname_space(path: Path) -> NicknameSpace:
         semantic=semantic,
         r_k=r_k,
         b_init=b_init,
+        mu=mu,
+        w_pca=w_pca,
         form_penalty=_compute_form_penalty(words),
         familiarity=_compute_familiarity(zipf),
         meta=MappingProxyType(parsed_meta),
@@ -568,10 +597,54 @@ def _build_candidate(
     )
 
 
-_NEW_WORD_NEIGHBORS_K: Final[int] = 10
-_NEW_WORD_DEFAULT_ZIPF: Final[float] = 2.65
+_OOV_ZIPF: Final[float] = 0.0
 _MIN_VECTOR_NORM: Final[float] = 1e-12
 _EXPECTED_VECTOR_NDIM: Final[int] = 2
+
+
+def format_embedding_prompts(space: NicknameSpace, words: Sequence[str]) -> list[str]:
+    """Formats OOV words using the exact `instruction_template` stored in `space.meta`."""
+    template = space.meta.get("instruction_template")
+    if not isinstance(template, str) or "{word}" not in template:
+        msg = "nicknames_space.npz meta_json is missing a valid 'instruction_template' with '{word}'"
+        raise SamplerError(msg)
+    return [template.format(word=word.strip().lower()) for word in words]
+
+
+def project_raw_embeddings(
+    *,
+    raw_vectors: npt.NDArray[np.float32],
+    mu: npt.NDArray[np.float32],
+    w_pca: npt.NDArray[np.float32],
+) -> npt.NDArray[np.float32]:
+    """Projects raw L2-normalized embeddings into the ABTT+PCA whitened semantic space."""
+    if raw_vectors.ndim != _EXPECTED_VECTOR_NDIM:
+        msg = f"Expected 2D raw_vectors matrix, got shape {raw_vectors.shape}"
+        raise SamplerError(msg)
+    if raw_vectors.shape[1] != mu.shape[0]:
+        msg = (
+            f"Raw embedding dim mismatch: space mu has {mu.shape[0]}, "
+            f"got {raw_vectors.shape[1]}"
+        )
+        raise SamplerError(msg)
+    if not np.all(np.isfinite(raw_vectors)):
+        msg = "Non-finite values in raw embedding vectors"
+        raise SamplerError(msg)
+    centered = raw_vectors.astype(np.float64) - mu.astype(np.float64)[np.newaxis, :]
+    projected = centered @ w_pca.astype(np.float64)
+    norms = np.linalg.norm(projected, axis=1, keepdims=True)
+    if np.any(norms < _MIN_VECTOR_NORM):
+        msg = "Zero-norm projected embedding vector"
+        raise SamplerError(msg)
+    return np.asarray(projected / norms, dtype=np.float32)
+
+
+def _resolve_csls_k(space: NicknameSpace) -> int:
+    raw_k = space.meta.get("csls_k")
+    if isinstance(raw_k, bool) or not isinstance(raw_k, int) or raw_k <= 0:
+        msg = f"nicknames_space.npz meta_json is missing a positive integer 'csls_k' (got {raw_k!r})"
+        raise SamplerError(msg)
+    return raw_k
 
 
 def append_words_to_space_file(
@@ -579,49 +652,52 @@ def append_words_to_space_file(
     path: Path,
     space: NicknameSpace,
     new_words: Sequence[str],
-    new_vectors: npt.NDArray[np.float32],
+    raw_vectors: npt.NDArray[np.float32],
 ) -> NicknameSpace:
-    """Appends out-of-vocabulary words and their embeddings into `nicknames_space.npz` atomically."""
-    if new_vectors.ndim != _EXPECTED_VECTOR_NDIM or new_vectors.shape[0] != len(new_words):
+    """Projects raw OOV embeddings via `(raw - mu) @ w_pca` and appends them atomically to `.npz`."""
+    if raw_vectors.ndim != _EXPECTED_VECTOR_NDIM or raw_vectors.shape[0] != len(new_words):
         msg = (
-            f"new_vectors shape {new_vectors.shape} does not match "
+            f"raw_vectors shape {raw_vectors.shape} does not match "
             f"{len(new_words)} words"
         )
         raise SamplerError(msg)
-    if new_vectors.shape[1] != space.semantic.shape[1]:
+    if raw_vectors.shape[1] != space.mu.shape[0]:
         msg = (
-            f"Embedding dim mismatch: space has {space.semantic.shape[1]}, "
-            f"got {new_vectors.shape[1]}"
+            f"Raw embedding dim mismatch: space expects {space.mu.shape[0]}, "
+            f"got {raw_vectors.shape[1]}"
         )
         raise SamplerError(msg)
 
     filtered_words: list[str] = []
-    filtered_rows: list[npt.NDArray[np.float32]] = []
+    filtered_indices: list[int] = []
     seen_new: set[str] = set()
     for idx, raw_word in enumerate(new_words):
         lemma = raw_word.strip().lower()
         if not lemma or lemma in space.word_to_index or lemma in seen_new:
             continue
-        vec = np.asarray(new_vectors[idx], dtype=np.float32)
-        norm = float(np.linalg.norm(vec))
-        if norm < _MIN_VECTOR_NORM:
-            msg = f"Zero-norm embedding vector for word '{lemma}'"
-            raise SamplerError(msg)
         seen_new.add(lemma)
         filtered_words.append(lemma)
-        filtered_rows.append(np.asarray(vec / norm, dtype=np.float32))
+        filtered_indices.append(idx)
 
     if not filtered_words:
         return space
 
-    added_e = np.vstack(filtered_rows).astype(np.float32)
+    selected_raw = np.asarray(raw_vectors[filtered_indices], dtype=np.float32)
+    projected_f32 = project_raw_embeddings(
+        raw_vectors=selected_raw,
+        mu=space.mu,
+        w_pca=space.w_pca,
+    )
+    added_e_f16 = projected_f32.astype(np.float16)
+    added_e = added_e_f16.astype(np.float32)
+
     sims = added_e @ space.semantic.T
-    k = min(_NEW_WORD_NEIGHBORS_K, space.semantic.shape[0])
+    k = min(_resolve_csls_k(space), int(space.semantic.shape[0]))
     top_idx = np.argpartition(sims, -k, axis=1)[:, -k:]
     row_arange = np.arange(len(filtered_words))[:, np.newaxis]
     top_sims = sims[row_arange, top_idx]
-    added_rk = np.mean(top_sims, axis=1).astype(np.float32)
-    added_b_init = np.mean(space.b_init[top_idx], axis=1).astype(np.float32)
+    added_rk = np.mean(top_sims, axis=1, dtype=np.float64).astype(np.float32)
+    added_b_init = np.mean(space.b_init[top_idx], axis=1, dtype=np.float64).astype(np.float32)
 
     n_add = len(filtered_words)
     added_words_arr = np.asarray(filtered_words, dtype=str)
@@ -630,9 +706,7 @@ def append_words_to_space_file(
     gender = np.concatenate([space.gender, np.full(n_add, 3, dtype=np.int8)])
     number = np.concatenate([space.number, np.zeros(n_add, dtype=np.int8)])
     is_indeclinable = np.concatenate([space.is_indeclinable, np.zeros(n_add, dtype=np.bool_)])
-    zipf = np.concatenate(
-        [space.zipf, np.full(n_add, _NEW_WORD_DEFAULT_ZIPF, dtype=np.float32)]
-    )
+    zipf = np.concatenate([space.zipf, np.full(n_add, _OOV_ZIPF, dtype=np.float32)])
     semantic = np.vstack([space.semantic, added_e]).astype(np.float32)
     r_k = np.concatenate([space.r_k, added_rk]).astype(np.float32)
     b_init = np.concatenate([space.b_init, added_b_init]).astype(np.float32)
@@ -642,17 +716,19 @@ def append_words_to_space_file(
     meta_json_str = json.dumps(meta_dict, ensure_ascii=False)
 
     tmp_path = path.with_suffix(".tmp.npz")
-    np.savez_compressed(
+    np.savez(
         tmp_path,
         words=words,
         lemmas=lemmas,
         gender=gender,
         number=number,
         is_indeclinable=is_indeclinable,
-        zipf=zipf,
-        E=semantic,
+        zipf=zipf.astype(np.float16),
+        E=semantic.astype(np.float16),
         r_k=r_k,
         b_init=b_init,
+        mu=space.mu.astype(np.float32),
+        w_pca=space.w_pca.astype(np.float32),
         meta_json=np.asarray(meta_json_str),
     )
     tmp_path.replace(path)
@@ -668,6 +744,8 @@ def append_words_to_space_file(
         semantic=semantic,
         r_k=r_k,
         b_init=b_init,
+        mu=space.mu,
+        w_pca=space.w_pca,
         form_penalty=_compute_form_penalty(words),
         familiarity=_compute_familiarity(zipf),
         meta=MappingProxyType(meta_dict),
@@ -696,9 +774,9 @@ class NicknameSpaceStore:
     async def append_words(
         self,
         words: Sequence[str],
-        vectors: npt.NDArray[np.float32],
+        raw_vectors: npt.NDArray[np.float32],
     ) -> int:
-        """Atomically appends new words to `.npz` and hot-swaps the in-memory space."""
+        """Atomically projects raw vectors, appends new words to `.npz`, and hot-swaps space."""
         async with self._lock:
             before = int(self._space.words.shape[0])
             updated = await asyncio.to_thread(
@@ -706,7 +784,7 @@ class NicknameSpaceStore:
                 path=self._path,
                 space=self._space,
                 new_words=words,
-                new_vectors=vectors,
+                raw_vectors=raw_vectors,
             )
             self._space = updated
             return int(updated.words.shape[0]) - before

@@ -5,8 +5,8 @@ Responsibility:
     1. Pass 1 (Author) + Pass 2 (Editor) digest loop with external `prompts/*.md`,
        `get_world_spot_weather`, step-1 `web_search` gating, invalid `base_word`
        self-correction, RAG citation stripping, and absence of empty-notes boilerplate.
-    2. Weather-only fallback when OpenWebUI is unreachable.
-    3. `NoteService` with external `prompts/note_parser.md` + raw-text fallback.
+    2. Fail-fast digest generation error handling when OpenWebUI is unreachable.
+    3. `NoteService` with external `prompts/note_parser.md` and fail-fast LLM errors.
     4. `SavedPlace` DB auto-seeding, atomic `is_current` switching, and last-place protection.
     5. `compute_daylight_delta_minutes` astronomical sign flip across winter solstice and
        `PromptLoader` path-traversal validation.
@@ -146,7 +146,6 @@ def _build_synthetic_space(tmp_path: Path, count: int = 120) -> NicknameSpace:
     semantic = (raw_e / np.maximum(norms, 1e-8)).astype(np.float32)
     r_k = np.full(count, 0.1, dtype=np.float32)
     b_init = rng.standard_normal(count).astype(np.float32)
-    meta_json = np.array(json.dumps({"version": "test"}))
 
     npz_path = tmp_path / "test_space.npz"
     np.savez(
@@ -157,10 +156,20 @@ def _build_synthetic_space(tmp_path: Path, count: int = 120) -> NicknameSpace:
         number=number,
         is_indeclinable=is_indecl,
         zipf=zipf,
-        E=semantic,
+        E=semantic.astype(np.float16),
         r_k=r_k,
         b_init=b_init,
-        meta_json=meta_json,
+        mu=np.zeros(16, dtype=np.float32),
+        w_pca=np.eye(16, dtype=np.float32),
+        meta_json=np.array(
+            json.dumps(
+                {
+                    "version": "test",
+                    "instruction_template": "Instruct: test\nQuery: {word}",
+                    "csls_k": 5,
+                }
+            )
+        ),
     )
     return load_nickname_space(npz_path)
 

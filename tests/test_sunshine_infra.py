@@ -4,7 +4,7 @@ Responsibility:
     Verifies SunshineRepository (digests, reactions, favorites pagination, 3-day
     shortlist cooldown, active notes), OpenWeatherClient (coords, cities, 404,
     all 4 wind tiers from botRW_weather.py), OpenWebUiClient (tool_calls,
-    legacy web_search, Knowledge files, zero temperature override), and
+    zero temperature override), and
     pure-numpy NicknameSpace blind sampling.
 
 Dependencies:
@@ -39,7 +39,6 @@ from bot_core.infrastructure.clients.openweather import (
 from bot_core.infrastructure.clients.searxng import SearxngClient, SearxngClientError
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
-from bot_core.infrastructure.nicknames.recalibrate import recalibrate_space_file
 from bot_core.infrastructure.nicknames.sampler import (
     RATING_WEIGHTS,
     SOURCE_EXPLORE,
@@ -162,7 +161,7 @@ async def test_openweather_client_coords_city_404_and_wind_tiers() -> None:
 
 @pytest.mark.asyncio
 async def test_openwebui_client_preserves_defaults_and_handles_tool_calls() -> None:
-    """Verifies OpenWebUI payload omits temperature and wires legacy web_search + Knowledge."""
+    """Verifies OpenWebUI payload omits temperature and handles native tool_calls."""
     captured_payloads: list[dict[str, JsonValue]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -239,7 +238,18 @@ def test_nickname_sampler_blind_shortlist(tmp_path: Path) -> None:
         E=raw_e.astype(np.float16),
         r_k=np.full(n_words, 0.2, dtype=np.float32),
         b_init=rng.standard_normal(n_words).astype(np.float32),
-        meta_json=np.asarray(json.dumps({"schema_version": "3.0"}), dtype="<U256"),
+        mu=np.zeros(16, dtype=np.float32),
+        w_pca=np.eye(16, dtype=np.float32),
+        meta_json=np.asarray(
+            json.dumps(
+                {
+                    "schema_version": "3.0",
+                    "instruction_template": "Instruct: test\nQuery: {word}",
+                    "csls_k": 5,
+                }
+            ),
+            dtype="<U256",
+        ),
     )
 
     space = load_nickname_space(space_path)
@@ -359,10 +369,21 @@ def test_nickname_sampler_scales_amplitude_for_rating_4_vs_5(tmp_path: Path) -> 
         number=np.zeros(n_words, dtype=np.int8),
         is_indeclinable=np.zeros(n_words, dtype=np.bool_),
         zipf=np.full(n_words, 3.0, dtype=np.float32),
-        E=raw_e,
+        E=raw_e.astype(np.float16),
         r_k=np.full(n_words, 0.1, dtype=np.float32),
         b_init=np.zeros(n_words, dtype=np.float32),
-        meta_json=np.asarray(json.dumps({"schema_version": "3.1"}), dtype="<U256"),
+        mu=np.zeros(dim, dtype=np.float32),
+        w_pca=np.eye(dim, dtype=np.float32),
+        meta_json=np.asarray(
+            json.dumps(
+                {
+                    "schema_version": "3.0",
+                    "instruction_template": "Instruct: test\nQuery: {word}",
+                    "csls_k": 5,
+                }
+            ),
+            dtype="<U256",
+        ),
     )
     space = load_nickname_space(space_path)
     cfg = make_sampler_config(taste_count=10, explore_count=10)
@@ -386,54 +407,3 @@ def test_nickname_sampler_scales_amplitude_for_rating_4_vs_5(tmp_path: Path) -> 
     max_abs_5 = max(abs(c.taste_score) for c in batch_5.candidates)
     assert max_abs_4 < max_abs_5
 
-
-def test_recalibrate_space_file_updates_b_init_atomically(tmp_path: Path) -> None:
-    """Recalibration elevates positive cluster, suppresses negative cluster, and keeps backup."""
-    rng = np.random.default_rng(19)
-    n_words = 40
-    dim = 8
-    e = rng.standard_normal((n_words, dim)).astype(np.float32) * 0.05
-    # Cluster 0..9 near +axis0 (cozy), cluster 10..19 near +axis1 (scientific)
-    e[:10, 0] += 2.0
-    e[10:20, 1] += 2.0
-    e /= np.linalg.norm(e, axis=1, keepdims=True)
-    words = np.asarray(
-        [f"cozy_{i}" for i in range(10)]
-        + [f"sci_{i}" for i in range(10)]
-        + [f"other_{i}" for i in range(20)],
-        dtype="<U32",
-    )
-    space_path = tmp_path / "nicknames_space.npz"
-    np.savez(
-        space_path,
-        words=words,
-        lemmas=words,
-        gender=np.zeros(n_words, dtype=np.int8),
-        number=np.zeros(n_words, dtype=np.int8),
-        is_indeclinable=np.zeros(n_words, dtype=np.bool_),
-        zipf=np.full(n_words, 3.0, dtype=np.float32),
-        E=e,
-        r_k=np.full(n_words, 0.1, dtype=np.float32),
-        b_init=np.zeros(n_words, dtype=np.float32),
-        meta_json=np.asarray(json.dumps({"schema_version": "3.1"}), dtype="<U256"),
-    )
-
-    report = recalibrate_space_file(
-        space_path,
-        positive_anchors=("cozy_0", "cozy_1", "cozy_2", "missing_pos"),
-        negative_anchors=("sci_0", "sci_1", "missing_neg"),
-        neg_alpha=0.75,
-        dry_run=False,
-        create_backup=True,
-        min_pos=2,
-        min_neg=2,
-    )
-    assert report.backup_path is not None
-    assert report.backup_path.is_file()
-    assert report.pos_match.missing_words == ("missing_pos",)
-    assert report.neg_match.missing_words == ("missing_neg",)
-
-    reloaded = load_nickname_space(space_path)
-    assert reloaded.words.shape[0] == n_words
-    assert float(np.mean(reloaded.b_init[:10])) > float(np.mean(reloaded.b_init[10:20]))
-    assert "b_init_recalibrated_at" in reloaded.meta

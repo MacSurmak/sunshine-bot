@@ -6,6 +6,7 @@ import asyncio
 import json
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
@@ -36,20 +37,29 @@ from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.presentation.handlers.sunshine import msg_chat_agent
 
 
+_TEST_TEMPLATE: Final[str] = "Instruct: Represent noun\nQuery: {word}"
+
+
 def _write_minimal_space(path: Path, words: list[str], vectors: list[list[float]]) -> None:
     n = len(words)
+    dim = len(vectors[0])
     np.savez(
         path,
         words=np.array(words, dtype=str),
         lemmas=np.array(words, dtype=str),
-        E=np.array(vectors, dtype=np.float32),
-        zipf=np.full(n, 4.5, dtype=np.float32),
+        E=np.array(vectors, dtype=np.float16),
+        zipf=np.full(n, 4.5, dtype=np.float16),
         r_k=np.full(n, 0.5, dtype=np.float32),
         b_init=np.zeros(n, dtype=np.float32),
         gender=np.zeros(n, dtype=np.int8),
         number=np.zeros(n, dtype=np.int8),
         is_indeclinable=np.zeros(n, dtype=np.bool_),
-        meta_json=np.array("{}", dtype=str),
+        mu=np.zeros(dim, dtype=np.float32),
+        w_pca=np.eye(dim, dtype=np.float32),
+        meta_json=np.array(
+            json.dumps({"instruction_template": _TEST_TEMPLATE, "csls_k": 1}),
+            dtype=str,
+        ),
     )
 
 def test_no_non_start_slash_commands_in_handlers() -> None:
@@ -236,7 +246,7 @@ async def test_chat_agent_admin_adds_pet_name_embeds_and_pins_tomorrow(
         assert [p.word for p in pet_items] == ["пусяндрий"]
 
     assert "пусяндрий" in space_store.space.word_to_index
-    embedder.embed_texts.assert_awaited_once_with(["пусяндрий"])
+    embedder.embed_texts.assert_awaited_once_with([_TEST_TEMPLATE.format(word="пусяндрий")], expected_dim=2)
     tomorrow = datetime.now(test_settings.tz).date()
     summary = await pinned_store.get_summary(tomorrow)
     assert "пусяндрий" in summary.values()

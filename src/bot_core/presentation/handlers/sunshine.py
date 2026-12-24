@@ -59,7 +59,8 @@ from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import format_russian_date, format_signed_int
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import ContextNote, DigestReaction, PetName, SavedPlace
-from bot_core.infrastructure.clients.embedder import EmbedderClient, EmbedderError
+from bot_core.application.pet_names import save_and_embed_pet_names
+from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import LlmClientError
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
 from bot_core.infrastructure.clients.openweather import (
@@ -71,7 +72,6 @@ from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
     RATING_WEIGHTS,
     NicknameSpaceStore,
-    SamplerError,
 )
 from bot_core.lexicon.schema import LexiconSchema
 from bot_core.presentation.callbacks import (
@@ -1496,28 +1496,25 @@ async def _save_and_embed_pet_names(
     if not words:
         return l10n.sunshine.pet_names_add_prompt
 
-    repo = SunshineRepository(session)
-    saved_words: list[str] = []
-    for word in words:
-        await repo.add_pet_name(word=word, added_by=user.telegram_id, source="manual")
-        saved_words.append(word)
-    await session.commit()
-
-    embed_note = ""
-    if nickname_space_store is not None and embedder_client is not None:
-        vocab = nickname_space_store.space.word_to_index
-        missing = [w for w in saved_words if w.lower() not in vocab]
-        if missing:
-            try:
-                vectors = await embedder_client.embed_texts(missing)
-                added_count = await nickname_space_store.append_words(missing, vectors)
-                embed_note = f" (векторов добавлено в .npz: {added_count})"
-            except (EmbedderError, SamplerError) as exc:
-                logger.warning("On-demand pet name embedding skipped: {}", exc)
-                embed_note = " (векторы будут добавлены позже: embedder недоступен)"
+    result = await save_and_embed_pet_names(
+        words=words,
+        added_by=user.telegram_id,
+        session=session,
+        space_store=nickname_space_store,
+        embedder=embedder_client,
+    )
+    if result.embed_status == "embedded":
+        embed_note = f" (векторов добавлено в .npz: {result.embedded_count})"
+    elif result.embed_status == "already_in_space":
+        embed_note = " (все слова уже есть в .npz)"
+    elif result.embed_status == "embedder_error":
+        err_detail = html.escape(result.embed_error) if result.embed_error is not None else "unknown error"
+        embed_note = f" (ошибка векторизации: {err_detail})"
+    else:
+        embed_note = " (эмбеддер не настроен)"
 
     return l10n.sunshine.pet_names_added.format(
-        added=html.escape(", ".join(saved_words)),
+        added=html.escape(", ".join(result.added)),
         embed_note=embed_note,
     )
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
+import sys
 import io
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -137,7 +140,10 @@ from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
     NicknameSpace,
     NicknameSpaceStore,
+    SamplerError,
+    format_embedding_prompts,
     load_nickname_space,
+    project_raw_embeddings,
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import LexiconRegistry
@@ -1039,13 +1045,34 @@ def _make_tiny_space(npz_path: Path | None = None) -> NicknameSpace:
     gender = np.asarray([1, 0, 1, 0], dtype=np.int8)
     number = np.zeros(4, dtype=np.int8)
     is_indeclinable = np.zeros(4, dtype=np.bool_)
-    zipf = np.asarray([3.1, 2.8, 2.5, 2.4], dtype=np.float32)
-    semantic = np.eye(4, dtype=np.float32)
+    zipf = np.asarray([3.1, 2.8, 2.5, 2.4], dtype=np.float16)
+    semantic = np.eye(4, dtype=np.float16)
     r_k = np.full(4, 0.2, dtype=np.float32)
     b_init = np.asarray([0.8, 0.7, 0.6, 0.5], dtype=np.float32)
-    meta_json = '{"model": "test", "vocab_size": 4}'
+    mu = np.asarray([0.1, -0.2, 0.3, -0.1, 0.05, 0.15], dtype=np.float32)
+    w_pca = np.asarray(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.5, -0.5, 0.25, 0.0],
+            [0.0, 0.25, -0.5, 0.5],
+        ],
+        dtype=np.float32,
+    )
+    meta_json = json.dumps(
+        {
+            "model_id": "Qwen/Qwen3-Embedding-4B",
+            "instruction_template": "Instruct: Represent Russian noun\nQuery: {word}",
+            "vocab_size": 4,
+            "raw_dim": 6,
+            "d_sem": 4,
+            "csls_k": 2,
+        }
+    )
     target = npz_path if npz_path is not None else Path("/tmp/test_tiny_space.npz")
-    np.savez_compressed(
+    np.savez(
         target,
         words=words,
         lemmas=lemmas,
@@ -1056,6 +1083,8 @@ def _make_tiny_space(npz_path: Path | None = None) -> NicknameSpace:
         E=semantic,
         r_k=r_k,
         b_init=b_init,
+        mu=mu,
+        w_pca=w_pca,
         meta_json=np.asarray(meta_json),
     )
     return load_nickname_space(target)
@@ -1257,16 +1286,20 @@ async def test_pet_name_modifier_reuses_liked_morning_or_falls_back_to_curated(
 
 @pytest.mark.asyncio
 async def test_append_words_to_space_and_embedder_client(tmp_path: Path) -> None:
-    """NicknameSpaceStore appends OOV words atomically and EmbedderClient normalizes vectors."""
+    """Projects raw vectors via exact `(raw - mu) @ w_pca`, preserves float16, and validates fail-fast."""
     npz_path = tmp_path / "space.npz"
     space = _make_tiny_space(npz_path=npz_path)
     store = NicknameSpaceStore(path=npz_path, space=space)
-    dim = int(space.semantic.shape[1])
+    raw_dim = int(space.mu.shape[0])
+    vec_raw = [2.0, -1.0, 0.5, 1.5, 0.25, -0.75]
 
-    vec_raw = [3.0] + [0.0] * (dim - 1)
+    prompts = format_embedding_prompts(space, ["Мурзилка"])
+    assert prompts == ["Instruct: Represent Russian noun\nQuery: мурзилка"]
 
     def _handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/embeddings"
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["input"] == prompts
         return httpx.Response(
             200,
             json={"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": vec_raw}]},
@@ -1274,15 +1307,80 @@ async def test_append_words_to_space_and_embedder_client(tmp_path: Path) -> None
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
         embedder = EmbedderClient(http_client=client, endpoint_url="http://embedder:8090/v1/embeddings")
-        vectors = await embedder.embed_texts(["мурзилка"])
+        raw_vectors = await embedder.embed_texts(prompts, expected_dim=raw_dim)
 
-    assert vectors.shape == (1, dim)
-    assert abs(float(np.linalg.norm(vectors[0])) - 1.0) < 1e-5
+    assert raw_vectors.shape == (1, raw_dim)
+    assert abs(float(np.linalg.norm(raw_vectors[0])) - 1.0) < 1e-5
 
-    added = await store.append_words(["мурзилка"], vectors)
+    # Exact mathematical parity with offline build_nickname_space.py formula
+    expected_proj = (raw_vectors.astype(np.float64) - space.mu.astype(np.float64)) @ space.w_pca.astype(
+        np.float64
+    )
+    expected_proj = expected_proj / np.linalg.norm(expected_proj, axis=1, keepdims=True)
+    actual_proj = project_raw_embeddings(raw_vectors=raw_vectors, mu=space.mu, w_pca=space.w_pca)
+    assert float(np.dot(actual_proj[0], expected_proj[0])) > 0.999999
+
+    added = await store.append_words(["мурзилка"], raw_vectors)
     assert added == 1
     assert "мурзилка" in store.space.word_to_index
 
+    # Verify on-disk dtypes (float16 E & zipf, float32 mu & w_pca, zipf=0.0 for OOV)
+    with np.load(npz_path, allow_pickle=False) as raw_npz:
+        assert raw_npz["E"].dtype == np.float16
+        assert raw_npz["zipf"].dtype == np.float16
+        assert raw_npz["mu"].dtype == np.float32
+        assert raw_npz["w_pca"].dtype == np.float32
+
     reloaded = load_nickname_space(npz_path)
-    assert "мурзилка" in reloaded.word_to_index
-    assert reloaded.words.shape[0] == space.words.shape[0] + 1
+    idx = reloaded.word_to_index["мурзилка"]
+    assert float(reloaded.zipf[idx]) == 0.0
+    assert float(np.dot(reloaded.semantic[idx], expected_proj[0])) > 0.999
+
+    # Fail-fast when raw_dim mismatches space.mu
+    with pytest.raises(SamplerError, match="dim mismatch"):
+        await store.append_words(["новое"], np.ones((1, 2), dtype=np.float32))
+
+    # Fail-fast when .npz is missing mu / w_pca
+    broken_path = tmp_path / "broken_no_pca.npz"
+    np.savez(
+        broken_path,
+        words=space.words,
+        lemmas=space.lemmas,
+        gender=space.gender,
+        number=space.number,
+        is_indeclinable=space.is_indeclinable,
+        zipf=space.zipf.astype(np.float16),
+        E=space.semantic.astype(np.float16),
+        r_k=space.r_k,
+        b_init=space.b_init,
+        meta_json=np.asarray("{}"),
+    )
+    with pytest.raises(SamplerError, match="Missing keys"):
+        load_nickname_space(broken_path)
+
+
+def test_embedder_server_command_and_strict_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Embedder sidecar enforces `--pooling last` and fails fast on missing env vars."""
+    server_path = Path(__file__).resolve().parents[1] / "embedder" / "server.py"
+    spec = importlib.util.spec_from_file_location("embedder_server_mod", server_path)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "embedder_server_mod", mod)
+    spec.loader.exec_module(mod)
+
+    cmd = mod.build_llama_embedding_cmd(
+        binary="/app/llama-embedding",
+        model_path=Path("/models/Qwen3-Embedding-4B-Q4_K_M.gguf"),
+        threads=4,
+        text="Instruct: test\nQuery: котик",
+    )
+    assert "--pooling" in cmd
+    assert cmd[cmd.index("--pooling") + 1] == "last"
+    assert "--embd-normalize" in cmd
+    assert cmd[cmd.index("--embd-normalize") + 1] == "2"
+
+    for key in ("EMBEDDER_HOST", "EMBEDDER_PORT", "EMBEDDER_MODEL_PATH", "EMBEDDER_BIN", "EMBEDDER_THREADS"):
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(RuntimeError, match="EMBEDDER_HOST"):
+        mod.load_embedder_config()
