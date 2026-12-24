@@ -35,6 +35,7 @@ _SUBPROCESS_TIMEOUT_SEC: Final[int] = 180
 _MAX_BODY_BYTES: Final[int] = 1024 * 1024
 _POOLING_MODE: Final[str] = "last"
 _EMBD_SEPARATOR: Final[str] = "<#sep#>"
+_CTX_SIZE: Final[str] = "512"
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,12 @@ def build_llama_embedding_cmd(
         str(model_path),
         "-t",
         str(threads),
+        "-c",
+        _CTX_SIZE,
+        "-b",
+        _CTX_SIZE,
+        "-ub",
+        _CTX_SIZE,
         "--pooling",
         _POOLING_MODE,
         "--embd-normalize",
