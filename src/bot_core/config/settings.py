@@ -199,6 +199,7 @@ class DigestSettings(_StrictModel):
     window: str = Field(default="09:00-22:00", min_length=11, max_length=11)
     daily_count: str = Field(default="3-5", min_length=1, max_length=10)
     min_gap_minutes: int = Field(default=90, ge=15, le=480)
+    edge_jitter_minutes: int = Field(default=45, ge=0, le=180)
     modifiers_per_message: str = Field(default="1-2", min_length=1, max_length=10)
     modifiers: dict[str, DigestModifierPolicy] = Field(min_length=1)
     space_path: str = Field(min_length=1)

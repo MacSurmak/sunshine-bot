@@ -36,6 +36,7 @@ from loguru import logger
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot_core.application.chat_coordinator import ChatCoordinator
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import AuthMode, UserRole
 from bot_core.domain.models import User
@@ -116,12 +117,14 @@ class UserContextMiddleware(BaseMiddleware):
         settings: Settings,
         redis_client: Redis,
         screen_manager: ScreenManager,
+        chat_coordinator: ChatCoordinator | None = None,
     ) -> None:
         """Initializes middleware with Settings, internal Redis client, and ScreenManager."""
         super().__init__()
         self._settings = settings
         self._redis = redis_client
         self._screen_manager = screen_manager
+        self._chat_coordinator = chat_coordinator
         self._admin_ids = frozenset(settings.telegram.admin_ids)
         self._supported_langs = frozenset(settings.telegram.supported_languages)
 
@@ -209,6 +212,11 @@ class UserContextMiddleware(BaseMiddleware):
         data["user"] = db_user
         data["lang"] = resolved_lang
         data["responder"] = responder
+        if self._chat_coordinator is not None and (
+            isinstance(event, CallbackQuery)
+            or (isinstance(event, Message) and event.text is not None and event.text.startswith("/"))
+        ):
+            self._chat_coordinator.bump_epoch(resolved_chat_id)
         started = time.perf_counter()
         result = await handler(event, data)
         elapsed_ms = (time.perf_counter() - started) * 1000.0

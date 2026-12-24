@@ -23,7 +23,9 @@ Extension Point:
 
 from __future__ import annotations
 
+import html
 import math
+import re
 from datetime import date
 from typing import Final
 
@@ -112,3 +114,45 @@ def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
         + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * sin_lon * sin_lon
     )
     return 2.0 * _EARTH_RADIUS_M * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+_FENCED_CODE_RE: Final[re.Pattern[str]] = re.compile(
+    r"```(?:[A-Za-z0-9_+-]+)?\n(.*?)```",
+    re.DOTALL,
+)
+_INLINE_CODE_RE: Final[re.Pattern[str]] = re.compile(r"`([^`\n]+)`")
+_HEADING_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^#{1,6}\s+(.+)$")
+_BULLET_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^([ \t]*)[*-]\s+")
+_BOLD_AST_RE: Final[re.Pattern[str]] = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_BOLD_UND_RE: Final[re.Pattern[str]] = re.compile(r"__(?=\S)(.+?)(?<=\S)__")
+_ITALIC_AST_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<!\w)\*(?=\S)([^\*\n]+?)(?<=\S)\*(?!\w)"
+)
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Converts safe subset of Markdown to Telegram-valid HTML without raw tag injection."""
+    escaped = html.escape(text, quote=False)
+    placeholders: list[str] = []
+
+    def _stash_fenced(match: re.Match[str]) -> str:
+        idx = len(placeholders)
+        placeholders.append(f"<pre>{match.group(1).strip()}</pre>")
+        return f"\x00CODE{idx}\x00"
+
+    def _stash_inline(match: re.Match[str]) -> str:
+        idx = len(placeholders)
+        placeholders.append(f"<code>{match.group(1)}</code>")
+        return f"\x00CODE{idx}\x00"
+
+    rendered = _FENCED_CODE_RE.sub(_stash_fenced, escaped)
+    rendered = _INLINE_CODE_RE.sub(_stash_inline, rendered)
+    rendered = _HEADING_RE.sub(r"<b>\1</b>", rendered)
+    rendered = _BULLET_RE.sub(r"\1• ", rendered)
+    rendered = _BOLD_AST_RE.sub(r"<b>\1</b>", rendered)
+    rendered = _BOLD_UND_RE.sub(r"<b>\1</b>", rendered)
+    rendered = _ITALIC_AST_RE.sub(r"<i>\1</i>", rendered)
+
+    for idx, snippet in enumerate(placeholders):
+        rendered = rendered.replace(f"\x00CODE{idx}\x00", snippet)
+    return rendered

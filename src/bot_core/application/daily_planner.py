@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 
 from redis.asyncio import Redis
 
+from bot_core.application.note_service import parse_iso_time
 from bot_core.config.settings import DigestModifierPolicy, DigestSettings, ModifierPlacement
 from bot_core.domain.formatting import JsonValue
 
@@ -75,23 +76,101 @@ def _rand_inclusive(lo: int, hi: int) -> int:
     return lo + secrets.randbelow(hi - lo + 1)
 
 
-def _sample_spaced_minutes(
+def _sample_uniform_spaced(
     *,
     start_min: int,
     end_min: int,
     count: int,
     min_gap: int,
 ) -> tuple[int, ...]:
-    """Samples `count` sorted minute offsets in `[start_min, end_min]` with `>= min_gap` spacing."""
     if count <= 0:
         return ()
     if count == 1:
         return (_rand_inclusive(start_min, end_min),)
-    total_span = end_min - start_min
+    total_span = max(0, end_min - start_min)
     slack = max(0, total_span - min_gap * (count - 1))
     draws = sorted(secrets.randbelow(slack + 1) for _ in range(count))
     return tuple(start_min + draws[idx] + idx * min_gap for idx in range(count))
 
+
+def _sample_single_minute(
+    *,
+    start_min: int,
+    end_min: int,
+    anchor_start: bool,
+    anchor_end: bool,
+    edge_jitter: int,
+) -> int:
+    if anchor_end and not anchor_start:
+        return _rand_inclusive(max(start_min, end_min - edge_jitter), end_min)
+    if anchor_start and not anchor_end:
+        return _rand_inclusive(start_min, min(end_min, start_min + edge_jitter))
+    return _rand_inclusive(start_min, end_min)
+
+
+def _sample_spaced_minutes(
+    *,
+    start_min: int,
+    end_min: int,
+    count: int,
+    min_gap: int,
+    anchor_start: bool = True,
+    anchor_end: bool = True,
+    edge_jitter: int = 0,
+) -> tuple[int, ...]:
+    """Samples `count` sorted minute offsets with edge-anchored jitter and random interior."""
+    if count <= 0:
+        return ()
+    if count == 1:
+        return (
+            _sample_single_minute(
+                start_min=start_min,
+                end_min=end_min,
+                anchor_start=anchor_start,
+                anchor_end=anchor_end,
+                edge_jitter=edge_jitter,
+            ),
+        )
+    if not anchor_start and not anchor_end:
+        return _sample_uniform_spaced(
+            start_min=start_min,
+            end_min=end_min,
+            count=count,
+            min_gap=min_gap,
+        )
+
+    max_first = max(start_min, end_min - min_gap * (count - 1))
+    if anchor_start and anchor_end:
+        first = _rand_inclusive(start_min, min(start_min + edge_jitter, max_first))
+        min_last = min(end_min, first + min_gap * (count - 1))
+        last = _rand_inclusive(max(min_last, end_min - edge_jitter), end_min)
+        interior = _sample_uniform_spaced(
+            start_min=first + min_gap,
+            end_min=last - min_gap,
+            count=count - 2,
+            min_gap=min_gap,
+        )
+        return (first, *interior, last)
+
+    if anchor_end:
+        min_last = min(end_min, start_min + min_gap * (count - 1))
+        last = _rand_inclusive(max(min_last, end_min - edge_jitter), end_min)
+        prefix = _sample_uniform_spaced(
+            start_min=start_min,
+            end_min=last - min_gap,
+            count=count - 1,
+            min_gap=min_gap,
+        )
+        return (*prefix, last)
+
+    first = _rand_inclusive(start_min, min(start_min + edge_jitter, max_first))
+    suffix = _sample_uniform_spaced(
+        start_min=first + min_gap,
+        end_min=end_min,
+        count=count - 1,
+        min_gap=min_gap,
+    )
+    return (first, *suffix)
 
 def _placement_matches(placement: ModifierPlacement, *, index: int, total: int) -> bool:
     if placement == ModifierPlacement.FIRST:
@@ -243,6 +322,9 @@ def build_daily_plan(
         end_min=end_min,
         count=count,
         min_gap=settings.min_gap_minutes,
+        anchor_start=allow_first_placement,
+        anchor_end=True,
+        edge_jitter=settings.edge_jitter_minutes,
     )
 
     active_policies: dict[str, DigestModifierPolicy] = {}
@@ -364,6 +446,119 @@ def deserialize_daily_plan(raw: str, *, tz: ZoneInfo) -> DailyPlan | None:
     return DailyPlan(plan_date=plan_date, entries=tuple(entries))
 
 
+
+
+def _reindex_entries(entries: Sequence[PlannedDigest]) -> tuple[PlannedDigest, ...]:
+    ordered = sorted(entries, key=lambda item: item.run_at)
+    return tuple(
+        PlannedDigest(index=idx, run_at=item.run_at, modifier_ids=item.modifier_ids)
+        for idx, item in enumerate(ordered)
+    )
+
+
+def _validate_modifiers(
+    modifier_ids: Sequence[str] | None,
+    registered_ids: frozenset[str],
+) -> tuple[tuple[str, ...], str | None]:
+    if not modifier_ids:
+        return (), "modifier_ids must be a non-empty list"
+    cleaned = tuple(dict.fromkeys(m.strip() for m in modifier_ids if m.strip()))
+    if not cleaned:
+        return (), "modifier_ids must be a non-empty list"
+    unknown = [m for m in cleaned if m not in registered_ids]
+    if unknown:
+        allowed = ", ".join(sorted(registered_ids))
+        return (), f"unknown modifiers: {', '.join(unknown)}. Allowed: {allowed}"
+    return cleaned, None
+
+
+def _parse_future_run_at(
+    *,
+    plan_date: date,
+    time_hhmm: str | None,
+    now_local: datetime,
+    tz: ZoneInfo,
+) -> tuple[datetime | None, str | None]:
+    parsed_time = parse_iso_time(time_hhmm)
+    if parsed_time is None:
+        return None, "valid time_hhmm (HH:MM) is required"
+    run_at = datetime.combine(plan_date, parsed_time, tzinfo=tz)
+    if run_at <= now_local:
+        return None, f"time {time_hhmm} is already in the past"
+    return run_at, None
+
+
+def _add_plan_entry(
+    *,
+    entries: list[PlannedDigest],
+    plan_date: date,
+    now_local: datetime,
+    tz: ZoneInfo,
+    registered_ids: frozenset[str],
+    time_hhmm: str | None,
+    modifier_ids: Sequence[str] | None,
+) -> str | None:
+    run_at, time_err = _parse_future_run_at(
+        plan_date=plan_date, time_hhmm=time_hhmm, now_local=now_local, tz=tz
+    )
+    if time_err is not None or run_at is None:
+        return time_err
+    validated_mods, mod_err = _validate_modifiers(modifier_ids, registered_ids)
+    if mod_err is not None:
+        return mod_err
+    entries.append(PlannedDigest(index=len(entries), run_at=run_at, modifier_ids=validated_mods))
+    return None
+
+
+def _mutate_plan_entries(
+    *,
+    entries: list[PlannedDigest],
+    plan_date: date,
+    action: str,
+    now_local: datetime,
+    tz: ZoneInfo,
+    registered_ids: frozenset[str],
+    index: int | None,
+    time_hhmm: str | None,
+    modifier_ids: Sequence[str] | None,
+) -> str | None:
+    if action == "add":
+        return _add_plan_entry(
+            entries=entries,
+            plan_date=plan_date,
+            now_local=now_local,
+            tz=tz,
+            registered_ids=registered_ids,
+            time_hhmm=time_hhmm,
+            modifier_ids=modifier_ids,
+        )
+    if index is None or index < 1 or index > len(entries):
+        return f"valid 1-based index in 1..{len(entries)} is required"
+    target = entries[index - 1]
+    if target.run_at <= now_local:
+        return f"entry #{index} ({target.run_at.strftime('%H:%M')}) is already in the past"
+
+    err: str | None = None
+    if action == "remove":
+        entries.pop(index - 1)
+    elif action == "reschedule":
+        run_at, time_err = _parse_future_run_at(
+            plan_date=plan_date, time_hhmm=time_hhmm, now_local=now_local, tz=tz
+        )
+        if time_err is not None or run_at is None:
+            err = time_err
+        else:
+            entries[index - 1] = PlannedDigest(index=target.index, run_at=run_at, modifier_ids=target.modifier_ids)
+    elif action == "set_modifiers":
+        validated_mods, mod_err = _validate_modifiers(modifier_ids, registered_ids)
+        if mod_err is not None:
+            err = mod_err
+        else:
+            entries[index - 1] = PlannedDigest(index=target.index, run_at=target.run_at, modifier_ids=validated_mods)
+    else:
+        err = f"unknown action: {action}"
+    return err
+
 class DailyPlanStore:
     """Redis-backed persistence for today's pre-planned digest schedule."""
 
@@ -453,3 +648,34 @@ class DailyPlanStore:
         combined = DailyPlan(plan_date=today, entries=past_entries + tail.entries)
         await self.save_plan(combined)
         return combined
+
+    async def edit_plan(
+        self,
+        *,
+        plan_date: date,
+        action: str,
+        now_local: datetime,
+        registered_ids: frozenset[str],
+        index: int | None = None,
+        time_hhmm: str | None = None,
+        modifier_ids: Sequence[str] | None = None,
+    ) -> tuple[DailyPlan | None, str | None]:
+        """Applies targeted edits (`reschedule`, `set_modifiers`, `add`, `remove`) to today's plan."""
+        existing = await self.get_plan(plan_date)
+        entries = list(existing.entries) if existing is not None else []
+        err = _mutate_plan_entries(
+            entries=entries,
+            plan_date=plan_date,
+            action=action,
+            now_local=now_local,
+            tz=self._tz,
+            registered_ids=registered_ids,
+            index=index,
+            time_hhmm=time_hhmm,
+            modifier_ids=modifier_ids,
+        )
+        if err is not None:
+            return None, err
+        updated = DailyPlan(plan_date=plan_date, entries=_reindex_entries(entries))
+        await self.save_plan(updated)
+        return updated, None

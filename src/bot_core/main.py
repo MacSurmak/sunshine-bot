@@ -426,6 +426,7 @@ def _build_dispatcher(
             settings=settings,
             redis_client=redis_manager.client,
             screen_manager=screen_manager,
+            chat_coordinator=chat_coordinator,
         )
     )
     dp.update.outer_middleware(AuthMiddleware(settings))
@@ -511,8 +512,7 @@ async def _start_embed_worker_with_recovery(
     async with session_factory() as session:
         active_pets = await SunshineRepository(session).list_active_pet_names()
     recovered = embed_worker.enqueue([item.word for item in active_pets])
-    if recovered:
-        logger.info("Queued {} unembedded pet names on startup: {}", len(recovered), recovered)
+    logger.info("PetNameEmbedWorker started (queued_recovery={})", len(recovered))
 
 
 async def _start_scheduler_with_today_plan(
@@ -567,6 +567,47 @@ async def _start_health_server(
     )
     await health_server.start()
     return health_server
+
+
+async def _sync_plan_to_scheduler(
+    updated: DailyPlan,
+    *,
+    scheduler_manager: SchedulerManager | None,
+    settings: Settings,
+    digest_service: DigestService,
+) -> None:
+    if scheduler_manager is not None:
+        _schedule_daily_plan_jobs(
+            scheduler_manager=scheduler_manager,
+            plan=updated,
+            now_local=datetime.now(settings.tz),
+            digest_service=digest_service,
+        )
+
+
+async def _reroll_plan_and_sync(
+    *,
+    daily_plan_store: DailyPlanStore,
+    scheduler_manager: SchedulerManager | None,
+    settings: Settings,
+    digest_service: DigestService,
+) -> DailyPlan:
+    now_local = datetime.now(settings.tz)
+    recent_sets = await digest_service.recent_modifier_sets()
+    registered_ids = frozenset(desc.id for desc in digest_service.registered_modifiers())
+    updated = await daily_plan_store.reroll_remaining_plan(
+        now_local=now_local,
+        settings=settings.digest,
+        registered_ids=registered_ids,
+        recent_sets=recent_sets,
+    )
+    await _sync_plan_to_scheduler(
+        updated,
+        scheduler_manager=scheduler_manager,
+        settings=settings,
+        digest_service=digest_service,
+    )
+    return updated
 
 
 async def run_bot(settings: Settings) -> None:
@@ -627,26 +668,19 @@ async def run_bot(settings: Settings) -> None:
         else None
     )
 
-    async def _reroll_today_plan() -> DailyPlan:
-        now_local = datetime.now(settings.tz)
-        recent_sets = await sunshine.digest_service.recent_modifier_sets()
-        registered_ids = frozenset(
-            desc.id for desc in sunshine.digest_service.registered_modifiers()
-        )
-        updated = await daily_plan_store.reroll_remaining_plan(
-            now_local=now_local,
-            settings=settings.digest,
-            registered_ids=registered_ids,
-            recent_sets=recent_sets,
-        )
-        if scheduler_manager is not None:
-            _schedule_daily_plan_jobs(
-                scheduler_manager=scheduler_manager,
-                plan=updated,
-                now_local=now_local,
-                digest_service=sunshine.digest_service,
-            )
-        return updated
+    reroll_today_plan = partial(
+        _reroll_plan_and_sync,
+        daily_plan_store=daily_plan_store,
+        scheduler_manager=scheduler_manager,
+        settings=settings,
+        digest_service=sunshine.digest_service,
+    )
+    sync_today_plan = partial(
+        _sync_plan_to_scheduler,
+        scheduler_manager=scheduler_manager,
+        settings=settings,
+        digest_service=sunshine.digest_service,
+    )
 
     async def _notify_embed_result(chat_id: int, message_html: str) -> None:
         await screen_manager.send_notice(chat_id=chat_id, text=message_html)
@@ -667,7 +701,9 @@ async def run_bot(settings: Settings) -> None:
         embed_worker=embed_worker,
         pinned_store=sunshine.pinned_store,
         daily_plan_store=daily_plan_store,
-        reroll_plan_cb=_reroll_today_plan,
+        reroll_plan_cb=reroll_today_plan,
+        sync_plan_cb=sync_today_plan,
+        registered_modifier_ids=frozenset(d.id for d in sunshine.digest_service.registered_modifiers()),
         redis_client=redis_manager.client,
     )
     dp = _build_dispatcher(
@@ -681,7 +717,7 @@ async def run_bot(settings: Settings) -> None:
         vault=vault,
         sunshine=sunshine,
         daily_plan_store=daily_plan_store,
-        reroll_plan_cb=_reroll_today_plan,
+        reroll_plan_cb=reroll_today_plan,
         chat_agent=chat_agent,
         embed_worker=embed_worker,
         chat_coordinator=chat_coordinator,

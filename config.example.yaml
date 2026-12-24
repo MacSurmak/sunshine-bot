@@ -48,16 +48,17 @@ llm:
 digest:
   # Unified slotless daily planner window in app.timezone (Europe/Moscow)
   window: "09:00-22:00"
-  daily_count: "3-5"
+  daily_count: "4-6"
   min_gap_minutes: 90
+  edge_jitter_minutes: 45
   modifiers_per_message: "1-2"
   # Declarative placement & priority policies (saved_places is auto-pulled by DAG dependencies)
   modifiers:
     nickname:            { placement: first,       required: true,  slot_cost: 0 }
     pet_name:            { placement: after_first, required: true,  slot_cost: 0 }
     weather_today:       { placement: first,       required: true }
-    weather_tomorrow:    { placement: last,        weight: 2.0 }
-    notes:               { placement: any,         weight: 2.5, max_per_day: 1 }
+    weather_tomorrow:    { placement: last,        required: true }
+    notes:               { placement: any,         required: true,  max_per_day: 1 }
     immich_memory:       { placement: any,         weight: 2.0, max_per_day: 1 }
     world_city:          { placement: any,         weight: 1.5, max_per_day: 1 }
     earth_news:          { placement: any,         weight: 1.0, max_per_day: 1 }

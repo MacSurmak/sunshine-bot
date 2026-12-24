@@ -83,10 +83,12 @@ _MUTATING_TOOLS: Final[frozenset[str]] = frozenset(
         "update_note",
         "delete_note",
         "reroll_daily_plan",
+        "edit_daily_plan",
     }
 )
 
 type RerollPlanCallback = Callable[[], Awaitable[DailyPlan | None]]
+type SyncPlanCallback = Callable[[DailyPlan], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -339,6 +341,44 @@ def _build_admin_tools() -> list[ToolSchema]:
             description="Пересобрать оставшиеся на сегодня выпуски дайджеста.",
             properties={},
         ),
+        _tool_def(
+            name="edit_daily_plan",
+            description=(
+                "Точечно изменить сегодняшний план выпусков: перенести время выпуска (`reschedule`), "
+                "поменять модификаторы (`set_modifiers`), добавить выпуск (`add`) или удалить будущий (`remove`)."
+            ),
+            properties={
+                "action": {
+                    "type": "string",
+                    "enum": ["reschedule", "set_modifiers", "add", "remove"],
+                    "description": "Тип правки плана.",
+                },
+                "index": {
+                    "type": "integer",
+                    "description": "Порядковый номер выпуска (1..N) для reschedule/set_modifiers/remove.",
+                },
+                "time_hhmm": {
+                    "type": "string",
+                    "description": "Время в формате HH:MM (24ч) для reschedule/add.",
+                },
+                "modifier_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Список ID модификаторов для set_modifiers/add.",
+                },
+            },
+            required=["action"],
+        ),
+        _tool_def(
+            name="list_recent_digests",
+            description="Показать последние отправленные дайджесты с датой, прозвищем и оценкой (1..5).",
+            properties={
+                "limit": {
+                    "type": "integer",
+                    "description": "Сколько последних дайджестов вернуть (1..15, по умолчанию 5).",
+                },
+            },
+        ),
     ]
 
 
@@ -386,6 +426,8 @@ class ChatAgentService:
         pinned_store: PinnedNicknameStore | None = None,
         daily_plan_store: DailyPlanStore | None = None,
         reroll_plan_cb: RerollPlanCallback | None = None,
+        sync_plan_cb: SyncPlanCallback | None = None,
+        registered_modifier_ids: frozenset[str] = frozenset(),
         redis_client: Redis | None = None,
     ) -> None:
         self._llm = llm_client
@@ -398,6 +440,8 @@ class ChatAgentService:
         self._pinned = pinned_store
         self._plan_store = daily_plan_store
         self._reroll_cb = reroll_plan_cb
+        self._sync_plan_cb = sync_plan_cb
+        self._registered_modifiers = registered_modifier_ids
         self._history: ChatHistoryStore | None = (
             ChatHistoryStore(redis_client) if redis_client is not None else None
         )
@@ -540,6 +584,8 @@ class ChatAgentService:
             "delete_note": lambda: self._tool_delete_note(args=args, session=session),
             "get_daily_plan": lambda: self._tool_get_plan(today=today),
             "reroll_daily_plan": self._tool_reroll_plan,
+            "edit_daily_plan": lambda: self._tool_edit_plan(args=args, now_local=now_local),
+            "list_recent_digests": lambda: self._tool_list_recent_digests(args=args, session=session),
         }
         handler = admin_handlers.get(name)
         if handler is None:
@@ -907,6 +953,70 @@ class ChatAgentService:
         ]
         return {"status": "ok", "entries": entries}
 
+    async def _tool_edit_plan(
+        self,
+        *,
+        args: dict[str, JsonValue],
+        now_local: datetime,
+    ) -> dict[str, JsonValue]:
+        if self._plan_store is None:
+            return {"error": "plan_store_unavailable"}
+        action = str(args.get("action", "")).strip()
+        raw_idx = args.get("index")
+        index = raw_idx if isinstance(raw_idx, int) else None
+        raw_time = args.get("time_hhmm")
+        time_hhmm = raw_time.strip() if isinstance(raw_time, str) else None
+        raw_mods = args.get("modifier_ids")
+        modifier_ids = (
+            [item for item in raw_mods if isinstance(item, str)]
+            if isinstance(raw_mods, list)
+            else None
+        )
+        registered = self._registered_modifiers or frozenset(self._settings.digest.modifiers.keys())
+        updated, err = await self._plan_store.edit_plan(
+            plan_date=now_local.date(),
+            action=action,
+            now_local=now_local,
+            registered_ids=registered,
+            index=index,
+            time_hhmm=time_hhmm,
+            modifier_ids=modifier_ids,
+        )
+        if err is not None or updated is None:
+            return {"error": err or "edit_failed"}
+        if self._sync_plan_cb is not None:
+            await self._sync_plan_cb(updated)
+        entries: list[JsonValue] = [
+            {
+                "index": entry.index + 1,
+                "time": entry.run_at.strftime("%H:%M"),
+                "modifiers": list(entry.modifier_ids),
+            }
+            for entry in updated.entries
+        ]
+        return {"status": "ok", "entries": entries}
+
+    async def _tool_list_recent_digests(
+        self,
+        *,
+        args: dict[str, JsonValue],
+        session: AsyncSession,
+    ) -> dict[str, JsonValue]:
+        raw_limit = args.get("limit")
+        limit = max(1, min(15, raw_limit)) if isinstance(raw_limit, int) else 5
+        digests = await SunshineRepository(session).list_recent_digests(limit=limit)
+        items: list[JsonValue] = [
+            {
+                "id": d.id,
+                "date": d.created_at.astimezone(self._settings.tz).strftime("%Y-%m-%d %H:%M"),
+                "type": d.digest_type,
+                "display_word": d.display_word,
+                "reaction": d.reaction,
+            }
+            for d in digests
+        ]
+        return {"count": len(items), "digests": items}
+
 
 __all__ = [
     "ChatAgentReply",
@@ -914,4 +1024,5 @@ __all__ = [
     "ChatHistoryStore",
     "LlmClientError",
     "RerollPlanCallback",
+    "SyncPlanCallback",
 ]

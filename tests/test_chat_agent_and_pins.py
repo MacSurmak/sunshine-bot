@@ -16,6 +16,7 @@ from fakeredis.aioredis import FakeRedis
 
 from bot_core.application.chat_agent import ChatAgentReply, ChatAgentService, ChatHistoryStore
 from bot_core.application.chat_coordinator import ChatCoordinator
+from bot_core.application.daily_planner import DailyPlan, DailyPlanStore, build_daily_plan
 from bot_core.application.note_service import compute_note_expires_at, validate_note_not_in_past
 from bot_core.application.pet_names import PetNameEmbedWorker, save_pet_names_async
 from bot_core.application.pinned_nickname import PinnedNicknameStore
@@ -25,7 +26,7 @@ from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.core_modifiers import NicknameModifier, PetNameModifier
 from bot_core.application.pipeline.subagent import SubagentRunner
 from bot_core.config.settings import Settings
-from bot_core.domain.formatting import JsonValue
+from bot_core.domain.formatting import JsonValue, markdown_to_telegram_html
 from bot_core.domain.models import UserRole
 from bot_core.domain.sunshine import ContextNote, PetName
 from bot_core.infrastructure.clients.embedder import EmbedderClient
@@ -775,3 +776,160 @@ def test_ssot_paginator_and_list_keyboards_are_uniform() -> None:
     )
     assert "⏳" in p_kb.inline_keyboard[1][0].text
     assert "✓" in p_kb.inline_keyboard[2][0].text
+
+
+def test_markdown_to_telegram_html_renders_safe_formatting() -> None:
+    """SSOT converter renders Markdown bold/italic/code/bullets into valid Telegram HTML and escapes raw tags."""
+    raw = "**Мои инструменты:**\n* **Заметки:** `<script>alert(1)</script>` и *курсив*\n### Итог"
+    rendered = markdown_to_telegram_html(raw)
+    assert "<b>Мои инструменты:</b>" in rendered
+    assert "• <b>Заметки:</b> <code>&lt;script&gt;alert(1)&lt;/script&gt;</code> и <i>курсив</i>" in rendered
+    assert "<b>Итог</b>" in rendered
+    assert "<script>" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_daily_planner_edge_jitter_and_targeted_edits(test_settings: Settings) -> None:
+    """First/last digests anchor to window edges within jitter while interior entries stay spaced; edit_plan mutates cleanly."""
+    registered = frozenset(test_settings.digest.modifiers.keys())
+    plan_date = date(2026, 12, 25)
+    for _ in range(20):
+        plan = build_daily_plan(
+            plan_date=plan_date,
+            tz=test_settings.tz,
+            settings=test_settings.digest,
+            registered_ids=registered,
+        )
+        assert len(plan.entries) >= 3
+        first_min = plan.entries[0].run_at.hour * 60 + plan.entries[0].run_at.minute
+        last_min = plan.entries[-1].run_at.hour * 60 + plan.entries[-1].run_at.minute
+        assert test_settings.digest.window_start_minutes <= first_min <= (
+            test_settings.digest.window_start_minutes + test_settings.digest.edge_jitter_minutes
+        )
+        assert (
+            test_settings.digest.window_end_minutes - test_settings.digest.edge_jitter_minutes
+        ) <= last_min <= test_settings.digest.window_end_minutes
+        for prev_e, next_e in zip(plan.entries, plan.entries[1:], strict=False):
+            gap_min = int((next_e.run_at - prev_e.run_at).total_seconds() // 60)
+            assert gap_min >= test_settings.digest.min_gap_minutes
+
+    fake_redis = FakeRedis(decode_responses=False)
+    store = DailyPlanStore(fake_redis, tz=test_settings.tz)  # type: ignore[arg-type]
+    now_local = datetime(2026, 12, 25, 10, 0, tzinfo=test_settings.tz)
+
+    added, err1 = await store.edit_plan(
+        plan_date=plan_date,
+        action="add",
+        now_local=now_local,
+        registered_ids=registered,
+        time_hhmm="20:30",
+        modifier_ids=["pet_name", "weather_tomorrow"],
+    )
+    assert err1 is None and added is not None and len(added.entries) == 1
+
+    moved, err2 = await store.edit_plan(
+        plan_date=plan_date,
+        action="reschedule",
+        now_local=now_local,
+        registered_ids=registered,
+        index=1,
+        time_hhmm="21:15",
+    )
+    assert err2 is None and moved is not None and moved.entries[0].run_at.strftime("%H:%M") == "21:15"
+
+    _, err_past = await store.edit_plan(
+        plan_date=plan_date,
+        action="reschedule",
+        now_local=now_local,
+        registered_ids=registered,
+        index=1,
+        time_hhmm="09:00",
+    )
+    assert err_past is not None
+
+    removed, err3 = await store.edit_plan(
+        plan_date=plan_date,
+        action="remove",
+        now_local=now_local,
+        registered_ids=registered,
+        index=1,
+    )
+    assert err3 is None and removed is not None and len(removed.entries) == 0
+    await fake_redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_chat_agent_edit_daily_plan_syncs_scheduler(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+) -> None:
+    """`edit_daily_plan` persists edits to Redis and invokes `sync_plan_cb` immediately."""
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "chat_agent.md").write_text("Chat agent system prompt", encoding="utf-8")
+
+    fake_redis = FakeRedis(decode_responses=False)
+    plan_store = DailyPlanStore(fake_redis, tz=test_settings.tz)  # type: ignore[arg-type]
+    synced: list[DailyPlan] = []
+
+    async def _on_sync(updated: DailyPlan) -> None:
+        synced.append(updated)
+
+    future_hhmm = (datetime.now(test_settings.tz) + timedelta(minutes=30)).strftime("%H:%M")
+    step: list[int] = []
+
+    async def fake_complete(
+        *,
+        messages: list[ChatMessage],
+        tools: list[ToolSchema] | None = None,
+    ) -> LlmResponse:
+        _ = messages, tools
+        step.append(1)
+        if len(step) == 1:
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="p1",
+                        name="edit_daily_plan",
+                        arguments={
+                            "action": "add",
+                            "time_hhmm": future_hhmm,
+                            "modifier_ids": ["pet_name", "notes"],
+                        },
+                        raw_arguments="{}",
+                    ),
+                ),
+            )
+        return LlmResponse(content=f"Добавил выпуск на {future_hhmm}.", finish_reason="stop", tool_calls=())
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=fake_complete)
+    agent = ChatAgentService(
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(prompts_dir),
+        openweather_client=MagicMock(spec=OpenWeatherClient),
+        settings=test_settings,
+        daily_plan_store=plan_store,
+        sync_plan_cb=_on_sync,
+        registered_modifier_ids=frozenset(test_settings.digest.modifiers.keys()),
+    )
+
+    async with db_manager.session_factory() as session:
+        admin = await UserRepository(session).create(
+            telegram_id=9005,
+            username="admin_plan",
+            full_name="Admin",
+            lang="ru",
+            role=UserRole.ADMIN,
+            is_authorized=True,
+        )
+        await session.commit()
+        reply = await agent.handle_message(text="Добавь выпуск", user=admin, session=session, lang="ru")
+        assert reply.mutated is True
+
+    assert len(synced) == 1
+    assert synced[0].entries[0].run_at.strftime("%H:%M") == future_hhmm
+    await fake_redis.aclose()

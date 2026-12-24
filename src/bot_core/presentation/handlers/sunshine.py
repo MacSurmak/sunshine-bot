@@ -59,7 +59,11 @@ from bot_core.application.pet_names import (
 )
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
-from bot_core.domain.formatting import format_russian_date, format_signed_int
+from bot_core.domain.formatting import (
+    format_russian_date,
+    format_signed_int,
+    markdown_to_telegram_html,
+)
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import ContextNote, DigestReaction, PetName, SavedPlace
 from bot_core.infrastructure.clients.embedder import EmbedderClient
@@ -529,8 +533,6 @@ async def cb_places_manage(
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    if chat_coordinator is not None:
-        chat_coordinator.bump_epoch(user.telegram_id)
     await _render_places_manage(session=session, responder=responder, page=1)
 
 
@@ -623,8 +625,6 @@ async def cb_place_add(
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    if chat_coordinator is not None:
-        chat_coordinator.bump_epoch(user.telegram_id)
 
     await state.set_state(PlaceAddState.waiting_location)
     await responder.show_screen(
@@ -990,8 +990,6 @@ async def cb_notes_open(
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    if chat_coordinator is not None:
-        chat_coordinator.bump_epoch(user.telegram_id)
 
     await _render_notes_list(session=session, responder=responder, page=1)
 
@@ -1025,8 +1023,6 @@ async def cb_note_add(
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    if chat_coordinator is not None:
-        chat_coordinator.bump_epoch(user.telegram_id)
 
     await state.set_state(NoteAddState.waiting_text)
     await responder.show_screen(
@@ -1171,8 +1167,6 @@ async def cb_test_digest_builder(
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    if chat_coordinator is not None:
-        chat_coordinator.bump_epoch(user.telegram_id)
     await _render_test_builder(
         state=state,
         digest_service=digest_service,
@@ -1451,8 +1445,6 @@ async def cb_daily_plan(
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    if chat_coordinator is not None:
-        chat_coordinator.bump_epoch(user.telegram_id)
     await _render_daily_plan(
         settings=settings,
         daily_plan_store=daily_plan_store,
@@ -1636,8 +1628,6 @@ async def cb_pet_names(
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    if chat_coordinator is not None:
-        chat_coordinator.bump_epoch(user.telegram_id)
     await _render_pet_names(
         session=session,
         nickname_space_store=nickname_space_store,
@@ -1684,8 +1674,6 @@ async def cb_pet_name_add(
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    if chat_coordinator is not None:
-        chat_coordinator.bump_epoch(user.telegram_id)
     await state.set_state(PetNameAddState.waiting_words)
     await responder.show_screen(
         responder.l10n.sunshine.pet_names_add_prompt,
@@ -1810,7 +1798,7 @@ async def _execute_chat_turn(
     )
     if stale:
         if reply.mutated and reply.text:
-            await responder.send_to(chat_id=user.telegram_id, text=html.escape(reply.text))
+            await responder.send_to(chat_id=user.telegram_id, text=markdown_to_telegram_html(reply.text))
         return
 
     if reply.city_options:
@@ -1839,7 +1827,7 @@ async def _execute_chat_turn(
         return
 
     if reply.text:
-        await responder.send_card(html.escape(reply.text))
+        await responder.send_card(markdown_to_telegram_html(reply.text))
 
 
 @router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
