@@ -490,6 +490,7 @@ class DigestService:
         reference_local_dt: datetime,
         modifier_ids: Sequence[str],
         on_progress: Callable[[str], Awaitable[None]] | None,
+        is_dry_run: bool = False,
     ) -> _GeneratedDigest:
         trace = DigestTraceRecorder()
         now_utc = datetime.now(UTC)
@@ -522,6 +523,7 @@ class DigestService:
             session_factory=self._session_factory,
             on_progress=_notify,
             on_llm_call=trace.record_llm_call,
+            is_dry_run=is_dry_run,
         )
         await _notify(
             "Запуск DAG (" + ", ".join(adapter.title_ru for adapter in adapters) + ")…"
@@ -677,6 +679,7 @@ class DigestService:
             reference_local_dt=reference_local_dt,
             modifier_ids=active_ids,
             on_progress=on_progress,
+            is_dry_run=True,
         )
 
         async with self._session_factory() as session:

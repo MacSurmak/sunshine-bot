@@ -3,13 +3,15 @@
 Responsibility:
     Bundles the run-scoped `ArtifactBus`, `SubagentRunner`, reference local
     datetime, slot identifier, structured anti-repeat `DigestHistory`, DB
-    session factory, and optional progress callback into a single immutable
-    runtime context.
+    session factory, dry-run flag, and optional progress callback into a single
+    immutable runtime context.
 
 Invariants:
     - `PipelineContext` itself contains zero modifier-specific logic.
     - All timestamps are timezone-aware; `local_today` is derived strictly from
       `reference_local_dt.date()`.
+    - When `is_dry_run` is True, modifiers MUST NOT mutate persistent state
+      (e.g. must peek instead of popping one-shot pinned nicknames).
     - Zero `Any`, zero `object`.
 
 Dependencies:
@@ -47,6 +49,7 @@ class PipelineContext:
     session_factory: async_sessionmaker[AsyncSession]
     on_progress: Callable[[str], Awaitable[None]] | None = None
     on_llm_call: Callable[[], None] | None = None
+    is_dry_run: bool = False
 
     @property
     def local_today(self) -> date:

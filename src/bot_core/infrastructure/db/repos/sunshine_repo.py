@@ -256,6 +256,37 @@ class SunshineRepository:
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def get_note_by_id(self, note_id: int) -> ContextNote | None:
+        """Fetches a context note by primary key."""
+        return await self._session.get(ContextNote, note_id)
+
+    async def update_note(
+        self,
+        *,
+        note_id: int,
+        summary: str | None = None,
+        event_date: date | None = None,
+        event_time: time | None = None,
+        update_date: bool = False,
+        update_time: bool = False,
+        expires_at: datetime | None = None,
+        update_expires_at: bool = False,
+    ) -> ContextNote | None:
+        """Updates an active context note in place; returns None when missing or already done."""
+        note = await self._session.get(ContextNote, note_id)
+        if note is None or note.is_done:
+            return None
+        if summary is not None and summary.strip():
+            note.summary = summary.strip()
+        if update_date:
+            note.event_date = event_date
+        if update_time:
+            note.event_time = event_time
+        if update_expires_at:
+            note.expires_at = expires_at
+        await self._session.flush()
+        return note
+
     async def mark_note_done(self, note_id: int) -> bool:
         """Marks a context note as completed; returns False when not found."""
         note = await self._session.get(ContextNote, note_id)
@@ -347,6 +378,17 @@ class SunshineRepository:
                 DailyDigest.reaction.in_(_FAVORITE_REACTIONS),
             )
             .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
+            .limit(1)
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_pet_name_by_lemma(self, word: str) -> PetName | None:
+        """Fetches an active pet name by case-insensitive lemma."""
+        lemma = word.strip().lower()
+        stmt = (
+            select(PetName)
+            .where(PetName.lemma == lemma, PetName.is_active.is_(True))
             .limit(1)
         )
         result = await self._session.execute(stmt)

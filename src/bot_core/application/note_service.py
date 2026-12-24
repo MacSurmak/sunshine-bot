@@ -1,22 +1,21 @@
-"""LLM-assisted admin context note parser and persistence service.
+"""LLM-assisted admin context note parser, validation helpers, and persistence service (SSOT).
 
 Responsibility:
-    Parses natural-language `/note <text>` commands (e.g. relative dates like
-    "tomorrow at 14:30 thesis pre-defense") into structured `ContextNote` records
-    via OpenWebUI tool calling (`save_note`), loading its Russian system prompt
-    from `prompts/note_parser.md` and failing fast on LLM or contract errors.
+    Provides the canonical Single Source of Truth for note date/time parsing,
+    finite UTC expiration calculation, past-time guard validation, and
+    natural-language note creation via OpenWebUI tool calling (`save_note`).
 
 Invariants:
     - Relative dates are resolved strictly against the application timezone (`settings.tz`).
-    - All `expires_at` timestamps are stored in UTC; undated notes receive a finite
-      3-day TTL so they never loop indefinitely in digests.
+    - All `expires_at` timestamps are stored in UTC; dated notes expire at 23:59:59
+      local time on `event_date`, and undated notes receive a finite 3-day TTL.
     - System prompt is loaded externally via `PromptLoader` (never hardcoded in Python)
       and fails fast with `PromptLoadError` if missing or unreadable.
     - Zero silent fallback: raises `LlmClientError` if the LLM is unreachable or
       fails to invoke `save_note` with a valid summary.
 
 Dependencies:
-    datetime, typing, sqlalchemy, bot_core.config.settings,
+    datetime, typing, zoneinfo, sqlalchemy, bot_core.config.settings,
     bot_core.domain.sunshine, bot_core.infrastructure.*.
 
 Extension Point:
@@ -27,6 +26,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Final
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,7 +43,8 @@ from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.prompts.loader import PromptLoader
 
 _NOTE_PROMPT_NAME: Final[str] = "note_parser"
-_UNDATED_NOTE_TTL_DAYS: Final[int] = 3
+UNDATED_NOTE_TTL_DAYS: Final[int] = 3
+_NOON_HOUR: Final[int] = 12
 
 _NOTE_TOOLS: Final[tuple[ToolSchema, ...]] = (
     {
@@ -75,7 +76,8 @@ _NOTE_TOOLS: Final[tuple[ToolSchema, ...]] = (
 )
 
 
-def _parse_optional_date(raw: JsonValue) -> date | None:
+def parse_iso_date(raw: JsonValue) -> date | None:
+    """Parses an optional ISO-8601 date string (`YYYY-MM-DD`) into `date`."""
     if not isinstance(raw, str) or not raw.strip():
         return None
     try:
@@ -84,14 +86,53 @@ def _parse_optional_date(raw: JsonValue) -> date | None:
         return None
 
 
-def _parse_optional_time(raw: JsonValue) -> time | None:
+def parse_iso_time(raw: JsonValue) -> time | None:
+    """Parses an optional ISO-8601 time string (`HH:MM` or `HH:MM:SS`) into `time`."""
     if not isinstance(raw, str) or not raw.strip():
         return None
-    cleaned = raw.strip()
     try:
-        return time.fromisoformat(cleaned)
+        return time.fromisoformat(raw.strip())
     except ValueError:
         return None
+
+
+def compute_note_expires_at(
+    *,
+    event_date: date | None,
+    now_local: datetime,
+    tz: ZoneInfo,
+) -> datetime:
+    """Computes canonical UTC expiration for dated and undated notes."""
+    if event_date is not None:
+        end_of_day_local = datetime.combine(
+            event_date,
+            time(23, 59, 59),
+            tzinfo=tz,
+        )
+        return end_of_day_local.astimezone(UTC)
+    return now_local.astimezone(UTC) + timedelta(days=UNDATED_NOTE_TTL_DAYS)
+
+
+def validate_note_not_in_past(
+    *,
+    event_date: date | None,
+    event_time: time | None,
+    now_local: datetime,
+) -> str | None:
+    """Returns a diagnostic error string when a note targets an already-elapsed time today."""
+    if event_date is None or event_time is None:
+        return None
+    if event_date == now_local.date() and event_time < now_local.time().replace(second=0, microsecond=0):
+        suggested = ""
+        if event_time.hour < _NOON_HOUR:
+            pm_hour = event_time.hour + _NOON_HOUR
+            if pm_hour > now_local.hour or (pm_hour == now_local.hour and event_time.minute >= now_local.minute):
+                suggested = f" If the user meant evening, use {pm_hour:02d}:{event_time.minute:02d}."
+        return (
+            f"Requested time {event_time.strftime('%H:%M')} on {event_date.isoformat()} "
+            f"is already in the past (current local time is {now_local.strftime('%H:%M')}).{suggested}"
+        )
+    return None
 
 
 class NoteService:
@@ -141,23 +182,19 @@ class NoteService:
                 raw_summary = call.arguments.get("summary")
                 if isinstance(raw_summary, str) and raw_summary.strip():
                     summary = raw_summary.strip()
-                event_date = _parse_optional_date(call.arguments.get("event_date"))
-                event_time = _parse_optional_time(call.arguments.get("event_time"))
+                event_date = parse_iso_date(call.arguments.get("event_date"))
+                event_time = parse_iso_time(call.arguments.get("event_time"))
                 break
 
         if summary is None:
             msg = "LLM did not invoke `save_note` with a valid non-empty summary"
             raise LlmClientError(msg)
 
-        if event_date is not None:
-            end_of_day_local = datetime.combine(
-                event_date,
-                time(23, 59, 59),
-                tzinfo=self._settings.tz,
-            )
-            expires_at = end_of_day_local.astimezone(UTC)
-        else:
-            expires_at = local_now.astimezone(UTC) + timedelta(days=_UNDATED_NOTE_TTL_DAYS)
+        expires_at = compute_note_expires_at(
+            event_date=event_date,
+            now_local=local_now,
+            tz=self._settings.tz,
+        )
 
         repo = SunshineRepository(session)
         return await repo.create_note(

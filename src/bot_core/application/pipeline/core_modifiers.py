@@ -169,6 +169,39 @@ def _format_notes_brief(notes: list[ContextNote]) -> str:
     return "\n".join(lines)
 
 
+async def _resolve_and_publish_pinned_nickname(
+    ctx: PipelineContext,
+    pinned_store: PinnedNicknameStore | None,
+    *,
+    modifier_id: str,
+    echo_instruction: str,
+) -> bool:
+    """Publishes an active pinned nickname brief without consuming `next` in dry-run mode."""
+    if pinned_store is None:
+        return False
+    pinned_word = await pinned_store.resolve_for_digest(
+        ctx.local_today,
+        consume_next=not ctx.is_dry_run,
+    )
+    if pinned_word is None:
+        return False
+    ctx.bus.publish(
+        COMPOSER_BRIEFS,
+        ComposerBrief(
+            modifier_id=modifier_id,
+            heading="Прозвище для обращения",
+            body=(
+                f"Выбранное прозвище: «{pinned_word}».\n"
+                f"Вплети обращение через `<b>{pinned_word}</b>` в первое приветственное "
+                f"{echo_instruction} (не придумывай и не меняй прозвище)."
+            ),
+            summary_label=f"закреплённое прозвище «{pinned_word}»",
+            priority=_PRIORITY_NICKNAME,
+        ),
+    )
+    return True
+
+
 class NicknameModifier:
     """Self-contained subagent DAG modifier that samples and selects one daily nickname."""
 
@@ -210,25 +243,13 @@ class NicknameModifier:
         return ()
 
     async def run(self, ctx: PipelineContext) -> None:
-        if self._pinned_store is not None:
-            pinned_word = await self._pinned_store.resolve_for_digest(ctx.local_today)
-            if pinned_word is not None:
-                ctx.bus.publish(
-                    COMPOSER_BRIEFS,
-                    ComposerBrief(
-                        modifier_id=self.id,
-                        heading="Прозвище для обращения",
-                        body=(
-                            f"Выбранное прозвище: «{pinned_word}».\n"
-                            f"Вплети обращение через `<b>{pinned_word}</b>` в первое приветственное "
-                            "предложение и один раз естественно перекликнись с ним в тексте "
-                            "(не придумывай и не меняй прозвище)."
-                        ),
-                        summary_label=f"закреплённое прозвище «{pinned_word}»",
-                        priority=_PRIORITY_NICKNAME,
-                    ),
-                )
-                return
+        if await _resolve_and_publish_pinned_nickname(
+            ctx,
+            self._pinned_store,
+            modifier_id=self.id,
+            echo_instruction="предложение и один раз естественно перекликнись с ним в тексте",
+        ):
+            return
 
         now_utc = datetime.now(UTC)
         local_today = ctx.reference_local_dt.date()
@@ -404,27 +425,12 @@ class PetNameModifier:
         return ()
 
     async def run(self, ctx: PipelineContext) -> None:
-        pinned_word = (
-            await self._pinned_store.resolve_for_digest(ctx.local_today)
-            if self._pinned_store is not None
-            else None
-        )
-        if pinned_word is not None:
-            ctx.bus.publish(
-                COMPOSER_BRIEFS,
-                ComposerBrief(
-                    modifier_id=self.id,
-                    heading="Прозвище для обращения",
-                    body=(
-                        f"Выбранное прозвище: «{pinned_word}».\n"
-                        f"Вплети обращение через `<b>{pinned_word}</b>` в первое приветственное "
-                        "предложение и при желании мягко перекликнись с ним в тексте "
-                        "(не придумывай и не меняй прозвище)."
-                    ),
-                    summary_label=f"закреплённое прозвище «{pinned_word}»",
-                    priority=_PRIORITY_NICKNAME,
-                ),
-            )
+        if await _resolve_and_publish_pinned_nickname(
+            ctx,
+            self._pinned_store,
+            modifier_id=self.id,
+            echo_instruction="предложение и при желании мягко перекликнись с ним в тексте",
+        ):
             return
 
         local_tz = ctx.reference_local_dt.tzinfo

@@ -50,9 +50,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from bot_core import __version__
 from bot_core.application.broadcast import BroadcastService
 from bot_core.application.chat_agent import ChatAgentService
+from bot_core.application.chat_coordinator import ChatCoordinator
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
+from bot_core.application.pet_names import PetNameEmbedWorker
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.core_modifiers import (
     NicknameModifier,
@@ -87,6 +89,7 @@ from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.clients.searxng import SearxngClient
 from bot_core.infrastructure.crypto.fernet import FernetVault
 from bot_core.infrastructure.db.engine import DatabaseManager
+from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.health.server import HealthServer
 from bot_core.infrastructure.nicknames.sampler import (
     NicknameSpace,
@@ -393,6 +396,8 @@ def _build_dispatcher(
     daily_plan_store: DailyPlanStore,
     reroll_plan_cb: Callable[[], Awaitable[DailyPlan]],
     chat_agent: ChatAgentService,
+    embed_worker: PetNameEmbedWorker,
+    chat_coordinator: ChatCoordinator,
 ) -> Dispatcher:
     """Wires DI keys, outer middleware pipeline, and core + sunshine routers."""
     dp = Dispatcher(storage=redis_manager.fsm_storage)
@@ -412,6 +417,8 @@ def _build_dispatcher(
     dp["daily_plan_store"] = daily_plan_store
     dp["reroll_plan_cb"] = reroll_plan_cb
     dp["chat_agent"] = chat_agent
+    dp["embed_worker"] = embed_worker
+    dp["chat_coordinator"] = chat_coordinator
 
     dp.update.outer_middleware(DbSessionMiddleware(db_manager.session_factory))
     dp.update.outer_middleware(
@@ -490,6 +497,76 @@ async def _ensure_and_schedule_today_plan(
             digest_service=digest_service,
         )
     return plan
+
+
+async def _start_embed_worker_with_recovery(
+    *,
+    embed_worker: PetNameEmbedWorker,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Starts the background embed worker and queues any DB pet names missing from `.npz`."""
+    embed_worker.start()
+    if not embed_worker.is_configured:
+        return
+    async with session_factory() as session:
+        active_pets = await SunshineRepository(session).list_active_pet_names()
+    recovered = embed_worker.enqueue([item.word for item in active_pets])
+    if recovered:
+        logger.info("Queued {} unembedded pet names on startup: {}", len(recovered), recovered)
+
+
+async def _start_scheduler_with_today_plan(
+    *,
+    scheduler_manager: SchedulerManager | None,
+    daily_plan_store: DailyPlanStore,
+    settings: Settings,
+    digest_service: DigestService,
+) -> None:
+    """Registers the 00:05 daily planner cron job and schedules today's remaining digests."""
+    if scheduler_manager is None:
+        return
+
+    async def _daily_planner_job() -> None:
+        await _ensure_and_schedule_today_plan(
+            daily_plan_store=daily_plan_store,
+            scheduler_manager=scheduler_manager,
+            settings=settings,
+            digest_service=digest_service,
+        )
+
+    scheduler_manager.add_cron_job(
+        _daily_planner_job,
+        job_id="digest_daily_planner",
+        hour="0",
+        minute="5",
+    )
+    await _ensure_and_schedule_today_plan(
+        daily_plan_store=daily_plan_store,
+        scheduler_manager=scheduler_manager,
+        settings=settings,
+        digest_service=digest_service,
+    )
+    scheduler_manager.start()
+
+
+async def _start_health_server(
+    *,
+    settings: Settings,
+    bot: Bot,
+    db_manager: DatabaseManager,
+    redis_manager: RedisManager,
+) -> HealthServer | None:
+    if not settings.health.enabled:
+        return None
+    health_server = HealthServer(
+        bot=bot,
+        db_manager=db_manager,
+        redis_manager=redis_manager,
+        host=settings.health.host,
+        port=settings.health.port,
+    )
+    await health_server.start()
+    return health_server
 
 
 async def run_bot(settings: Settings) -> None:
@@ -571,6 +648,15 @@ async def run_bot(settings: Settings) -> None:
             )
         return updated
 
+    async def _notify_embed_result(chat_id: int, message_html: str) -> None:
+        await screen_manager.send_notice(chat_id=chat_id, text=message_html)
+
+    embed_worker = PetNameEmbedWorker(
+        space_store=sunshine.nickname_space_store,
+        embedder=sunshine.embedder_client,
+        notify_cb=_notify_embed_result,
+    )
+    chat_coordinator = ChatCoordinator(debounce_sec=1.5)
     chat_agent = ChatAgentService(
         llm_client=sunshine.llm_client,
         prompt_loader=sunshine.prompt_loader,
@@ -578,9 +664,11 @@ async def run_bot(settings: Settings) -> None:
         settings=settings,
         nickname_space_store=sunshine.nickname_space_store,
         embedder_client=sunshine.embedder_client,
+        embed_worker=embed_worker,
         pinned_store=sunshine.pinned_store,
         daily_plan_store=daily_plan_store,
         reroll_plan_cb=_reroll_today_plan,
+        redis_client=redis_manager.client,
     )
     dp = _build_dispatcher(
         settings=settings,
@@ -595,42 +683,29 @@ async def run_bot(settings: Settings) -> None:
         daily_plan_store=daily_plan_store,
         reroll_plan_cb=_reroll_today_plan,
         chat_agent=chat_agent,
+        embed_worker=embed_worker,
+        chat_coordinator=chat_coordinator,
     )
     await set_bot_commands(bot, lexicon)
 
-    health_server: HealthServer | None = None
-    if settings.health.enabled:
-        health_server = HealthServer(
-            bot=bot,
-            db_manager=db_manager,
-            redis_manager=redis_manager,
-            host=settings.health.host,
-            port=settings.health.port,
-        )
-        await health_server.start()
+    health_server = await _start_health_server(
+        settings=settings,
+        bot=bot,
+        db_manager=db_manager,
+        redis_manager=redis_manager,
+    )
 
-    if scheduler_manager is not None:
-        async def _daily_planner_job() -> None:
-            await _ensure_and_schedule_today_plan(
-                daily_plan_store=daily_plan_store,
-                scheduler_manager=scheduler_manager,
-                settings=settings,
-                digest_service=sunshine.digest_service,
-            )
+    await _start_scheduler_with_today_plan(
+        scheduler_manager=scheduler_manager,
+        daily_plan_store=daily_plan_store,
+        settings=settings,
+        digest_service=sunshine.digest_service,
+    )
 
-        scheduler_manager.add_cron_job(
-            _daily_planner_job,
-            job_id="digest_daily_planner",
-            hour="0",
-            minute="5",
-        )
-        await _ensure_and_schedule_today_plan(
-            daily_plan_store=daily_plan_store,
-            scheduler_manager=scheduler_manager,
-            settings=settings,
-            digest_service=sunshine.digest_service,
-        )
-        scheduler_manager.start()
+    await _start_embed_worker_with_recovery(
+        embed_worker=embed_worker,
+        session_factory=db_manager.session_factory,
+    )
 
     stop_event = asyncio.Event()
     _install_signal_handlers(stop_event)
@@ -643,6 +718,7 @@ async def run_bot(settings: Settings) -> None:
             logger.info("Starting long-polling mode")
             await dp.start_polling(bot, handle_signals=True)
     finally:
+        await embed_worker.stop()
         if scheduler_manager is not None:
             scheduler_manager.shutdown()
         if health_server is not None:

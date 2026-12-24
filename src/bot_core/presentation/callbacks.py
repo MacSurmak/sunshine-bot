@@ -48,14 +48,15 @@ class PageCb(CallbackData, prefix="pg"):
 
 
 class SunshineCb(CallbackData, prefix="sn"):
-    """Sunshine-bot navigation and action callbacks (weather, support, collection, notes)."""
+    """Sunshine-bot navigation and action callbacks (weather, collection, notes, pet names)."""
 
     action: str
     item_id: int = 0
+    page: int = 1
 
 
 class DigestReactCb(CallbackData, prefix="dr"):
-    """User reaction callback attached to a delivered morning/evening digest."""
+    """User reaction callback attached to a delivered digest."""
 
     digest_id: int
     reaction: str

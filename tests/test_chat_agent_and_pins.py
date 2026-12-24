@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -14,7 +14,10 @@ import pytest
 from aiogram import Bot
 from fakeredis.aioredis import FakeRedis
 
-from bot_core.application.chat_agent import ChatAgentReply, ChatAgentService
+from bot_core.application.chat_agent import ChatAgentReply, ChatAgentService, ChatHistoryStore
+from bot_core.application.chat_coordinator import ChatCoordinator
+from bot_core.application.note_service import compute_note_expires_at, validate_note_not_in_past
+from bot_core.application.pet_names import PetNameEmbedWorker, save_pet_names_async
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import COMPOSER_BRIEFS, NICKNAME_SELECTIONS
 from bot_core.application.pipeline.bus import ArtifactBus
@@ -22,9 +25,17 @@ from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.core_modifiers import NicknameModifier, PetNameModifier
 from bot_core.application.pipeline.subagent import SubagentRunner
 from bot_core.config.settings import Settings
+from bot_core.domain.formatting import JsonValue
 from bot_core.domain.models import UserRole
+from bot_core.domain.sunshine import ContextNote, PetName
 from bot_core.infrastructure.clients.embedder import EmbedderClient
-from bot_core.infrastructure.clients.llm import ChatMessage, LlmResponse, LlmToolCall, OpenWebUiClient, ToolSchema
+from bot_core.infrastructure.clients.llm import (
+    ChatMessage,
+    LlmResponse,
+    LlmToolCall,
+    OpenWebUiClient,
+    ToolSchema,
+)
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient, WeatherSnapshot
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
@@ -34,8 +45,10 @@ from bot_core.infrastructure.nicknames.sampler import (
     load_nickname_space,
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader
+from bot_core.lexicon.loader import load_lexicon
 from bot_core.presentation.handlers.sunshine import msg_chat_agent
-
+from bot_core.presentation.keyboards.paginator import paginate_sequence
+from bot_core.presentation.keyboards.sunshine_kb import notes_kb, pet_names_kb
 
 _TEST_TEMPLATE: Final[str] = "Instruct: Represent noun\nQuery: {word}"
 
@@ -388,3 +401,377 @@ async def test_msg_chat_agent_sends_native_typing_status(test_settings: Settings
     assert mock_bot.send_chat_action.await_args.kwargs["action"] == "typing"
     assert mock_bot.send_chat_action.await_args.kwargs["chat_id"] == 4242
     mock_responder.send_card.assert_awaited_once_with("Готово!")
+
+
+@pytest.mark.asyncio
+async def test_dry_run_nickname_modifier_preserves_next_pin(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+) -> None:
+    """Dry-run tests peek `_NEXT_KEY` without deleting it; real runs consume it once."""
+    fake_redis = FakeRedis(decode_responses=False)
+    store = PinnedNicknameStore(fake_redis)  # type: ignore[arg-type]
+    await store.pin_next("пусяндрий")
+
+    space_path = tmp_path / "space.npz"
+    _write_minimal_space(space_path, ["солнышко"], [[1.0, 0.0]])
+    space_store = NicknameSpaceStore(path=space_path, space=load_nickname_space(space_path))
+    subagent = MagicMock(spec=SubagentRunner)
+    subagent.run = AsyncMock(side_effect=AssertionError("LLM must not run when pinned"))
+
+    nick_mod = NicknameModifier(
+        space=space_store,
+        taste_count=5,
+        explore_count=5,
+        history_context_days=10,
+        pinned_store=store,
+    )
+    ref_dt = datetime(2026, 12, 24, 18, 15, tzinfo=test_settings.tz)
+
+    dry_ctx = PipelineContext(
+        bus=ArtifactBus(),
+        session_factory=db_manager.session_factory,
+        subagent=subagent,
+        slot_id="test",
+        slot_label="Тест",
+        reference_local_dt=ref_dt,
+        history=MagicMock(),
+        is_dry_run=True,
+    )
+    await nick_mod.run(dry_ctx)
+    assert "пусяндрий" in dry_ctx.bus.get(COMPOSER_BRIEFS)[0].body
+    assert (await store.get_summary(ref_dt.date())).get("next") == "пусяндрий"
+
+    prod_ctx = PipelineContext(
+        bus=ArtifactBus(),
+        session_factory=db_manager.session_factory,
+        subagent=subagent,
+        slot_id="digest_1",
+        slot_label="Выпуск #1",
+        reference_local_dt=ref_dt,
+        history=MagicMock(),
+        is_dry_run=False,
+    )
+    await nick_mod.run(prod_ctx)
+    assert "пусяндрий" in prod_ctx.bus.get(COMPOSER_BRIEFS)[0].body
+    assert "next" not in await store.get_summary(ref_dt.date())
+    await fake_redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pet_name_embed_worker_saves_immediately_and_embeds_async(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+) -> None:
+    """`save_pet_names_async` returns immediately while `PetNameEmbedWorker` updates `.npz` in background."""
+    space_path = tmp_path / "space.npz"
+    _write_minimal_space(space_path, ["солнышко"], [[1.0, 0.0]])
+    space_store = NicknameSpaceStore(path=space_path, space=load_nickname_space(space_path))
+
+    embedder = MagicMock(spec=EmbedderClient)
+    embedder.embed_texts = AsyncMock(return_value=np.array([[0.0, 1.0]], dtype=np.float32))
+    notices: list[tuple[int, str]] = []
+
+    async def _on_notify(chat_id: int, text: str) -> None:
+        notices.append((chat_id, text))
+
+    worker = PetNameEmbedWorker(
+        space_store=space_store,
+        embedder=embedder,
+        notify_cb=_on_notify,
+    )
+    worker.start()
+    try:
+        async with db_manager.session_factory() as session:
+            result = await save_pet_names_async(
+                words=["пусяндрий", "солнышко"],
+                added_by=9001,
+                session=session,
+                space_store=space_store,
+                embed_worker=worker,
+                notify_chat_id=9001,
+            )
+            assert result.embed_status == "queued"
+            assert result.queued_for_embed == ("пусяндрий",)
+            assert result.already_in_space == ("солнышко",)
+
+        await worker.drain_for_tests()
+        assert "пусяндрий" in space_store.space.word_to_index
+        assert worker.pending_lemmas() == frozenset()
+        assert len(notices) == 1
+        assert notices[0][0] == 9001
+        assert "пусяндрий" in notices[0][1]
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_chat_agent_pin_rejects_declined_word_and_accepts_canonical_pet_name(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+) -> None:
+    """`pin_nickname` rejects inflected/unlisted words with `not_in_pet_names` and accepts canonical `pet_names`."""
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "chat_agent.md").write_text("Chat agent system prompt", encoding="utf-8")
+
+    fake_redis = FakeRedis(decode_responses=False)
+    pinned_store = PinnedNicknameStore(fake_redis)  # type: ignore[arg-type]
+    tool_outputs: list[dict[str, JsonValue]] = []
+    step: list[int] = []
+
+    async def fake_complete(
+        *,
+        messages: list[ChatMessage],
+        tools: list[ToolSchema] | None = None,
+    ) -> LlmResponse:
+        _ = tools
+        step.append(1)
+        if len(step) == 1:
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="c1",
+                        name="pin_nickname",
+                        arguments={"word": "пусяндрию", "scope": "next"},
+                        raw_arguments=json.dumps({"word": "пусяндрию", "scope": "next"}, ensure_ascii=False),
+                    ),
+                ),
+            )
+        if len(step) == 2:
+            last_tool_msg = messages[-1]["content"]
+            assert isinstance(last_tool_msg, str)
+            tool_outputs.append(json.loads(last_tool_msg))
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="c2",
+                        name="pin_nickname",
+                        arguments={"word": "пусяндрий", "scope": "next"},
+                        raw_arguments=json.dumps({"word": "пусяндрий", "scope": "next"}, ensure_ascii=False),
+                    ),
+                ),
+            )
+        last_tool_msg = messages[-1]["content"]
+        assert isinstance(last_tool_msg, str)
+        tool_outputs.append(json.loads(last_tool_msg))
+        return LlmResponse(content="Закрепил «пусяндрий» на ближайший выпуск.", finish_reason="stop", tool_calls=())
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=fake_complete)
+    agent = ChatAgentService(
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(prompts_dir),
+        openweather_client=MagicMock(spec=OpenWeatherClient),
+        settings=test_settings,
+        pinned_store=pinned_store,
+    )
+
+    async with db_manager.session_factory() as session:
+        admin = await UserRepository(session).create(
+            telegram_id=9003,
+            username="admin_pin",
+            full_name="Admin",
+            lang="ru",
+            role=UserRole.ADMIN,
+            is_authorized=True,
+        )
+        await SunshineRepository(session).add_pet_name(word="пусяндрий", added_by=admin.id)
+        await session.commit()
+
+        reply = await agent.handle_message(
+            text="Поставь пусяндрия на следующий дайджест",
+            user=admin,
+            session=session,
+            lang="ru",
+        )
+        assert "пусяндрий" in reply.text
+        assert reply.mutated is True
+
+    assert tool_outputs[0]["error"] == "not_in_pet_names"
+    assert tool_outputs[0]["available_pet_names"] == ["пусяндрий"]
+    assert tool_outputs[1]["status"] == "ok"
+    assert tool_outputs[1]["word"] == "пусяндрий"
+    assert (await pinned_store.get_summary(datetime.now(test_settings.tz).date())).get("next") == "пусяндрий"
+    await fake_redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_note_ssot_past_time_guard_update_note_and_redis_history(
+    tmp_path: Path,
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+) -> None:
+    """SSOT note helpers reject today's past times, compute finite TTL, and ChatHistoryStore persists turns."""
+    ref_now = datetime(2026, 12, 24, 18, 21, tzinfo=test_settings.tz)
+    assert validate_note_not_in_past(
+        event_date=date(2026, 12, 24),
+        event_time=time(9, 0),
+        now_local=ref_now,
+    ) is not None
+    assert validate_note_not_in_past(
+        event_date=date(2026, 12, 24),
+        event_time=time(21, 0),
+        now_local=ref_now,
+    ) is None
+    undated_exp = compute_note_expires_at(event_date=None, tz=test_settings.tz, now_local=ref_now)
+    assert undated_exp > ref_now.astimezone(UTC)
+
+    fake_redis = FakeRedis(decode_responses=False)
+    history_store = ChatHistoryStore(fake_redis)  # type: ignore[arg-type]
+    await history_store.append_turn(
+        user_id=9004,
+        user_text="Забрать стаканы до 9",
+        assistant_text="Записал заметку #1.",
+        tool_summaries=["add_note(#1)"],
+    )
+    loaded = await history_store.load(9004)
+    assert len(loaded) == 2
+    assert "add_note(#1)" in str(loaded[1]["content"])
+    await history_store.clear(9004)
+    assert await history_store.load(9004) == []
+
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "chat_agent.md").write_text("Chat agent system prompt", encoding="utf-8")
+
+    tomorrow = (datetime.now(test_settings.tz) + timedelta(days=1)).date().isoformat()
+    step: list[int] = []
+
+    async def fake_complete(
+        *,
+        messages: list[ChatMessage],
+        tools: list[ToolSchema] | None = None,
+    ) -> LlmResponse:
+        _ = messages, tools
+        step.append(1)
+        if len(step) == 1:
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="n1",
+                        name="add_note",
+                        arguments={"summary": "Забрать стаканы", "event_date": tomorrow, "event_time": "09:00"},
+                        raw_arguments="{}",
+                    ),
+                ),
+            )
+        if len(step) == 2:
+            return LlmResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    LlmToolCall(
+                        call_id="n2",
+                        name="update_note",
+                        arguments={"note_id": 1, "summary": "Забрать стаканы", "event_time": "21:00"},
+                        raw_arguments="{}",
+                    ),
+                ),
+            )
+        return LlmResponse(content="Обновил время на 21:00.", finish_reason="stop", tool_calls=())
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=fake_complete)
+    agent = ChatAgentService(
+        llm_client=mock_llm,
+        prompt_loader=PromptLoader(prompts_dir),
+        openweather_client=MagicMock(spec=OpenWeatherClient),
+        settings=test_settings,
+        redis_client=fake_redis,  # type: ignore[arg-type]
+    )
+
+    async with db_manager.session_factory() as session:
+        admin = await UserRepository(session).create(
+            telegram_id=9004,
+            username="admin_notes",
+            full_name="Admin",
+            lang="ru",
+            role=UserRole.ADMIN,
+            is_authorized=True,
+        )
+        await session.commit()
+
+        await agent.handle_message(text="Забрать стаканы", user=admin, session=session, lang="ru")
+        notes = await SunshineRepository(session).list_all_active_notes()
+        assert len(notes) == 1
+        assert notes[0].event_time == time(21, 0)
+        assert notes[0].expires_at is not None
+
+    persisted = await history_store.load(admin.telegram_id)
+    assert len(persisted) == 2
+    await fake_redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_chat_coordinator_coalesces_burst_and_tracks_epoch() -> None:
+    """`ChatCoordinator` merges rapid burst messages into one turn and invalidates stale epochs."""
+    coord = ChatCoordinator(debounce_sec=0.05)
+    received: list[tuple[str, int]] = []
+
+    async def _on_turn(batch: str, epoch: int) -> None:
+        received.append((batch, epoch))
+
+    t1 = asyncio.create_task(coord.submit_message(chat_id=77, text="Первая строка", on_turn=_on_turn))
+    await asyncio.sleep(0.01)
+    t2 = asyncio.create_task(coord.submit_message(chat_id=77, text="Вторая строка", on_turn=_on_turn))
+    await asyncio.gather(t1, t2)
+
+    assert received == [("Первая строка\nВторая строка", 0)]
+    new_epoch = coord.bump_epoch(77)
+    assert new_epoch == 1
+    assert coord.is_epoch_current(77, 0) is False
+    assert coord.is_epoch_current(77, 1) is True
+
+
+def test_ssot_paginator_and_list_keyboards_are_uniform() -> None:
+    """`paginate_sequence` clamps bounds and `notes_kb`/`pet_names_kb` render 1 item per row + pagination."""
+    page_slice = paginate_sequence(list(range(1, 13)), page=99, page_size=5)
+    assert page_slice.page == 3
+    assert page_slice.total_pages == 3
+    assert page_slice.items == (11, 12)
+
+    lexicon = load_lexicon(Path("locales"), languages=("ru",), default_language="ru")
+    l10n = lexicon.get("ru")
+    now_utc = datetime.now(UTC)
+
+    notes = [
+        ContextNote(
+            id=idx,
+            raw_text=f"Заметка {idx}",
+            summary=f"Очень длинный текст заметки номер {idx} для проверки обрезки",
+            event_date=date(2026, 12, 24),
+            event_time=None,
+            is_done=False,
+            expires_at=now_utc + timedelta(days=3),
+            created_at=now_utc,
+        )
+        for idx in range(1, 4)
+    ]
+    n_kb = notes_kb(l10n, notes, page=1, total_pages=2)
+    # 3 single-button note rows + 1 pagination row + 1 add row + 1 back row = 6 rows
+    assert len(n_kb.inline_keyboard) == 6
+    assert all(len(row) == 1 for row in n_kb.inline_keyboard[:3])
+
+    pets = [
+        PetName(id=1, word="пусяндрий", lemma="пусяндрий", source="manual", added_by=1, is_active=True, created_at=now_utc),
+        PetName(id=2, word="муся", lemma="муся", source="manual", added_by=1, is_active=True, created_at=now_utc),
+    ]
+    p_kb = pet_names_kb(
+        l10n,
+        pets,
+        page=1,
+        total_pages=2,
+        vocab={"муся": 0},
+        pending_lemmas=frozenset({"пусяндрий"}),
+    )
+    assert "⏳" in p_kb.inline_keyboard[1][0].text
+    assert "✓" in p_kb.inline_keyboard[2][0].text

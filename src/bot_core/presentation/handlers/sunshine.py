@@ -2,15 +2,13 @@
 
 Responsibility:
     Handles all sunshine-bot user and admin interactions:
-    - Weather menu (`/weather`, DB-backed `SavedPlace` buttons, and free-text city
-      lookup when FSM state is idle).
-    - Admin saved places management (`/places`, 1-click active `is_current` switching,
+    - Weather menu (DB-backed `SavedPlace` buttons and free-location weather lookup).
+    - Paginated admin saved places management (1-click active `is_current` switching,
       live-validated place addition via `PlaceAddState`, and deletion).
     - Five-point digest rating buttons (`1`..`5`) updating DB
       weights for the blind nickname sampler while keeping the digest readable.
-    - Favorite digests collection (`/collection` + paginated `PageCb`).
-    - Admin `/note <text>`, `/notes`, one-tap note completion, and `/test_digest`
-      plus 1-click `🧪 Тест дайджеста` / `🧪 Ещё дайджест` callback buttons.
+    - Paginated favorite digests collection, active notes, and curated pet names.
+    - Admin interactive test-digest modifier checklist and natural-language chat agent.
 
 Invariants:
     - Zero hardcoded UI strings (strictly `responder.l10n`).
@@ -31,8 +29,6 @@ Extension Point:
 from __future__ import annotations
 
 import html
-import math
-import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -50,16 +46,22 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.application.chat_agent import ChatAgentService
+from bot_core.application.chat_coordinator import ChatCoordinator
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.digest_trace import build_progress_body, format_admin_trace_html
 from bot_core.application.note_service import NoteService
+from bot_core.application.pet_names import (
+    PetNameEmbedWorker,
+    parse_pet_words_text,
+    save_and_embed_pet_names,
+    save_pet_names_async,
+)
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import format_russian_date, format_signed_int
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import ContextNote, DigestReaction, PetName, SavedPlace
-from bot_core.application.pet_names import save_and_embed_pet_names
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import LlmClientError
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
@@ -83,8 +85,15 @@ from bot_core.presentation.callbacks import (
     WeatherPickCb,
 )
 from bot_core.presentation.keyboards.common_kb import back_to_main_kb
+from bot_core.presentation.keyboards.paginator import (
+    compute_page_bounds,
+    paginate_sequence,
+)
 from bot_core.presentation.keyboards.sunshine_kb import (
     COLLECTION_PAGE_SCOPE,
+    NOTES_PAGE_SCOPE,
+    PET_NAMES_PAGE_SCOPE,
+    PLACES_PAGE_SCOPE,
     collection_kb,
     daily_plan_kb,
     note_saved_kb,
@@ -116,9 +125,23 @@ async def _typing_while_busy(message: Message) -> AsyncIterator[None]:
     async with ChatActionSender.typing(bot=bot, chat_id=message.chat.id):
         yield
 _COLLECTION_PAGE_SIZE: Final[int] = 4
+_NOTES_PAGE_SIZE: Final[int] = 5
+_PET_NAMES_PAGE_SIZE: Final[int] = 6
+_PLACES_PAGE_SIZE: Final[int] = 5
 _PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
 _TEST_BUILDER_KEY: Final[str] = "test_builder_selected"
+
+
+async def _require_admin(*, user: User, responder: Responder) -> bool:
+    """Renders admin-only screen and returns False when `user` is not an admin."""
+    if user.is_admin:
+        return True
+    await responder.show_screen(
+        responder.l10n.errors.admin_only,
+        reply_markup=back_to_main_kb(responder.l10n),
+    )
+    return False
 
 
 def _resolve_wind_advice(l10n: LexiconSchema, wind_key: str) -> str:
@@ -177,16 +200,23 @@ async def _render_places_manage(
     *,
     session: AsyncSession,
     responder: Responder,
+    page: int = 1,
     force_new: bool = False,
     banner: str | None = None,
 ) -> None:
-    """Renders the admin saved-places management screen."""
+    """Renders a paginated admin saved-places management screen."""
     places = await _load_saved_places(session)
-    title = responder.l10n.sunshine.places_title.format(count=len(places))
+    page_slice = paginate_sequence(places, page=page, page_size=_PLACES_PAGE_SIZE)
+    title = responder.l10n.sunshine.places_title.format(count=page_slice.total_items)
     text = f"{banner}\n\n{title}" if banner else title
     await responder.show_screen(
         text,
-        reply_markup=places_manage_kb(responder.l10n, places),
+        reply_markup=places_manage_kb(
+            responder.l10n,
+            page_slice.items,
+            page=page_slice.page,
+            total_pages=page_slice.total_pages,
+        ),
         force_new=force_new,
     )
 
@@ -214,11 +244,14 @@ async def _render_collection_page(
         )
         return
 
-    total_pages = max(1, math.ceil(total / _COLLECTION_PAGE_SIZE))
-    clamped_page = min(max(1, page), total_pages)
+    clamped_page, total_pages, clamped_offset = compute_page_bounds(
+        total,
+        page=page,
+        page_size=_COLLECTION_PAGE_SIZE,
+    )
     if clamped_page != page:
         items, total = await repo.list_favorites_page(
-            offset=(clamped_page - 1) * _COLLECTION_PAGE_SIZE,
+            offset=clamped_offset,
             limit=_COLLECTION_PAGE_SIZE,
         )
 
@@ -253,12 +286,13 @@ async def _render_notes_list(
     *,
     session: AsyncSession,
     responder: Responder,
+    page: int = 1,
     force_new: bool = False,
     banner: str | None = None,
 ) -> None:
-    """Renders active admin context notes with one-tap completion buttons."""
+    """Renders paginated active admin context notes with one-row completion buttons."""
     repo = SunshineRepository(session)
-    notes = await repo.list_all_active_notes(limit=15)
+    notes = await repo.list_all_active_notes(limit=100)
     if not notes:
         body = responder.l10n.sunshine.notes_empty
         text = f"{banner}\n\n{body}" if banner else body
@@ -269,9 +303,10 @@ async def _render_notes_list(
         )
         return
 
-    header = responder.l10n.sunshine.notes_title.format(count=len(notes))
+    page_slice = paginate_sequence(notes, page=page, page_size=_NOTES_PAGE_SIZE)
+    header = responder.l10n.sunshine.notes_title.format(count=page_slice.total_items)
     parts: list[str] = [f"{banner}\n\n{header}" if banner else header]
-    for note in notes:
+    for note in page_slice.items:
         parts.append(
             responder.l10n.sunshine.notes_item.format(
                 id=note.id,
@@ -281,7 +316,12 @@ async def _render_notes_list(
         )
     await responder.show_screen(
         "\n\n".join(parts),
-        reply_markup=notes_kb(responder.l10n, notes),
+        reply_markup=notes_kb(
+            responder.l10n,
+            page_slice.items,
+            page=page_slice.page,
+            total_pages=page_slice.total_pages,
+        ),
         force_new=force_new,
     )
 
@@ -483,16 +523,31 @@ async def cb_places_manage(
     session: AsyncSession,
     user: User,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback opening the saved-places management screen in place."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
-    await _render_places_manage(session=session, responder=responder)
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
+    await _render_places_manage(session=session, responder=responder, page=1)
+
+
+@router.callback_query(PageCb.filter(F.scope == PLACES_PAGE_SCOPE))
+async def cb_places_page(
+    callback: CallbackQuery,
+    callback_data: PageCb,
+    *,
+    session: AsyncSession,
+    user: User,
+    responder: Responder,
+) -> None:
+    """Navigates between pages of the admin saved-places list."""
+    _ = callback
+    if not await _require_admin(user=user, responder=responder):
+        return
+    await _render_places_manage(session=session, responder=responder, page=callback_data.page)
 
 
 @router.callback_query(SunshineCb.filter(F.action == "place_set_current"))
@@ -506,11 +561,7 @@ async def cb_place_set_current(
 ) -> None:
     """Admin 1-click switch of the active `is_current=True` focus location."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
 
     repo = SunshineRepository(session)
@@ -525,6 +576,7 @@ async def cb_place_set_current(
     await _render_places_manage(
         session=session,
         responder=responder,
+        page=callback_data.page,
         banner=banner,
     )
 
@@ -540,11 +592,7 @@ async def cb_place_delete(
 ) -> None:
     """Admin callback removing a saved place."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
 
     repo = SunshineRepository(session)
@@ -557,6 +605,7 @@ async def cb_place_delete(
     await _render_places_manage(
         session=session,
         responder=responder,
+        page=callback_data.page,
         banner=banner,
     )
 
@@ -568,15 +617,14 @@ async def cb_place_add(
     *,
     user: User,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback starting the unified pin-only FSM to add a new saved place."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
 
     await state.set_state(PlaceAddState.waiting_location)
     await responder.show_screen(
@@ -936,17 +984,32 @@ async def cb_notes_open(
     session: AsyncSession,
     user: User,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback opening the active context notes screen in place."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
 
-    await _render_notes_list(session=session, responder=responder)
+    await _render_notes_list(session=session, responder=responder, page=1)
+
+
+@router.callback_query(PageCb.filter(F.scope == NOTES_PAGE_SCOPE))
+async def cb_notes_page(
+    callback: CallbackQuery,
+    callback_data: PageCb,
+    *,
+    session: AsyncSession,
+    user: User,
+    responder: Responder,
+) -> None:
+    """Navigates between pages of active admin context notes."""
+    _ = callback
+    if not await _require_admin(user=user, responder=responder):
+        return
+    await _render_notes_list(session=session, responder=responder, page=callback_data.page)
 
 
 @router.callback_query(SunshineCb.filter(F.action == "note_add"))
@@ -956,15 +1019,14 @@ async def cb_note_add(
     *,
     user: User,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback starting the button-driven FSM to add a context note."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
 
     await state.set_state(NoteAddState.waiting_text)
     await responder.show_screen(
@@ -1033,13 +1095,9 @@ async def cb_note_done(
     user: User,
     responder: Responder,
 ) -> None:
-    """Admin callback marking a context note as done and refreshing the list."""
+    """Admin callback marking a context note as done and refreshing the current page."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
 
     repo = SunshineRepository(session)
@@ -1050,7 +1108,12 @@ async def cb_note_done(
     else:
         banner = responder.l10n.sunshine.note_not_found
 
-    await _render_notes_list(session=session, responder=responder, banner=banner)
+    await _render_notes_list(
+        session=session,
+        responder=responder,
+        page=callback_data.page,
+        banner=banner,
+    )
 
 
 async def _load_builder_selection(
@@ -1102,15 +1165,14 @@ async def cb_test_digest_builder(
     user: User,
     digest_service: DigestService,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback opening the dynamic modifier checklist in place."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
     await _render_test_builder(
         state=state,
         digest_service=digest_service,
@@ -1130,11 +1192,7 @@ async def cb_test_builder_toggle(
 ) -> None:
     """Toggles a single modifier checkbox in Redis FSM and updates the checklist in place."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
 
     valid_ids = {desc.id for desc in digest_service.registered_modifiers()}
@@ -1162,14 +1220,11 @@ async def cb_test_builder_run(
     user: User,
     digest_service: DigestService,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Runs a dry-run test digest using the admin's checked modifier subset."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
 
     selected = await _load_builder_selection(state, digest_service)
@@ -1187,12 +1242,23 @@ async def cb_test_builder_run(
         for desc in digest_service.registered_modifiers()
         if desc.id in selected
     )
-    await _run_admin_test_digest(
-        user=user,
-        digest_service=digest_service,
-        responder=responder,
-        modifier_ids=ordered,
-    )
+    if chat_coordinator is None:
+        await _run_admin_test_digest(
+            user=user,
+            digest_service=digest_service,
+            responder=responder,
+            modifier_ids=ordered,
+        )
+        return
+    async with chat_coordinator.heavy_guard(user.telegram_id) as acquired:
+        if not acquired:
+            return
+        await _run_admin_test_digest(
+            user=user,
+            digest_service=digest_service,
+            responder=responder,
+            modifier_ids=ordered,
+        )
 
 
 @router.callback_query(TestBuilderCb.filter(F.action == "random"))
@@ -1203,24 +1269,32 @@ async def cb_test_builder_random(
     user: User,
     digest_service: DigestService,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Picks a random valid modifier combination and runs a dry-run test digest."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
 
     random_ids = digest_service.pick_random_test_modifier_ids()
     await state.update_data({_TEST_BUILDER_KEY: sorted(random_ids)})
-    await _run_admin_test_digest(
-        user=user,
-        digest_service=digest_service,
-        responder=responder,
-        modifier_ids=random_ids,
-    )
+    if chat_coordinator is None:
+        await _run_admin_test_digest(
+            user=user,
+            digest_service=digest_service,
+            responder=responder,
+            modifier_ids=random_ids,
+        )
+        return
+    async with chat_coordinator.heavy_guard(user.telegram_id) as acquired:
+        if not acquired:
+            return
+        await _run_admin_test_digest(
+            user=user,
+            digest_service=digest_service,
+            responder=responder,
+            modifier_ids=random_ids,
+        )
 
 
 @router.callback_query(WeatherPickCb.filter())
@@ -1299,21 +1373,7 @@ async def msg_free_location_weather(
 
 
 
-_PET_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[,;\n]+")
-_MAX_PET_WORD_LEN: Final[int] = 64
 
-
-def _parse_pet_words(raw_text: str) -> list[str]:
-    seen: set[str] = set()
-    words: list[str] = []
-    for chunk in _PET_SPLIT_RE.split(raw_text):
-        cleaned = chunk.strip().strip("«»\"\'")
-        lemma = cleaned.lower()
-        if not cleaned or len(cleaned) > _MAX_PET_WORD_LEN or lemma in seen:
-            continue
-        seen.add(lemma)
-        words.append(cleaned)
-    return words
 
 
 def _format_daily_plan_html(
@@ -1385,15 +1445,14 @@ async def cb_daily_plan(
     daily_plan_store: DailyPlanStore,
     digest_service: DigestService,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback opening today's pre-planned digest schedule."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
     await _render_daily_plan(
         settings=settings,
         daily_plan_store=daily_plan_store,
@@ -1411,14 +1470,13 @@ async def cb_daily_plan_reroll(
     reroll_plan_cb: Callable[[], Awaitable[DailyPlan]],
     digest_service: DigestService,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback re-rolling remaining future digests for today."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
+        return
+    if chat_coordinator is not None and chat_coordinator.is_heavy_busy(user.telegram_id):
         return
     plan = await reroll_plan_cb()
     now_local = datetime.now(settings.tz)
@@ -1438,7 +1496,9 @@ async def cb_daily_plan_reroll(
 def _format_pet_names_html(
     *,
     items: Sequence[PetName],
+    total_count: int,
     space_store: NicknameSpaceStore | None,
+    pending_lemmas: frozenset[str],
     l10n: LexiconSchema,
     banner: str = "",
 ) -> str:
@@ -1446,7 +1506,7 @@ def _format_pet_names_html(
     if banner:
         lines.append(banner)
         lines.append("")
-    lines.append(l10n.sunshine.pet_names_title.format(count=len(items)))
+    lines.append(l10n.sunshine.pet_names_title.format(count=total_count))
     if not items:
         lines.append("")
         lines.append(l10n.sunshine.pet_names_empty)
@@ -1454,7 +1514,12 @@ def _format_pet_names_html(
     lines.append("")
     vocab = space_store.space.word_to_index if space_store is not None else {}
     for item in items:
-        vec_badge = "✓" if item.lemma in vocab else "○"
+        if item.lemma in vocab:
+            vec_badge = "✓"
+        elif item.lemma in pending_lemmas:
+            vec_badge = "⏳"
+        else:
+            vec_badge = "○"
         src_badge = " ⭐" if item.source == "favorite" else ""
         lines.append(f"• {vec_badge} <b>{html.escape(item.word)}</b>{src_badge}")
     return "\n".join(lines)
@@ -1464,21 +1529,35 @@ async def _render_pet_names(
     *,
     session: AsyncSession,
     nickname_space_store: NicknameSpaceStore | None,
+    embed_worker: PetNameEmbedWorker | None,
     responder: Responder,
+    page: int = 1,
     banner: str = "",
     force_new: bool = False,
 ) -> None:
     repo = SunshineRepository(session)
     items = await repo.list_active_pet_names()
+    page_slice = paginate_sequence(items, page=page, page_size=_PET_NAMES_PAGE_SIZE)
+    vocab = nickname_space_store.space.word_to_index if nickname_space_store is not None else {}
+    pending = embed_worker.pending_lemmas() if embed_worker is not None else frozenset()
     body = _format_pet_names_html(
-        items=items,
+        items=page_slice.items,
+        total_count=page_slice.total_items,
         space_store=nickname_space_store,
+        pending_lemmas=pending,
         l10n=responder.l10n,
         banner=banner,
     )
     await responder.show_screen(
         body,
-        reply_markup=pet_names_kb(responder.l10n, items),
+        reply_markup=pet_names_kb(
+            responder.l10n,
+            page_slice.items,
+            page=page_slice.page,
+            total_pages=page_slice.total_pages,
+            vocab=vocab,
+            pending_lemmas=pending,
+        ),
         force_new=force_new,
     )
 
@@ -1490,11 +1569,34 @@ async def _save_and_embed_pet_names(
     session: AsyncSession,
     nickname_space_store: NicknameSpaceStore | None,
     embedder_client: EmbedderClient | None,
+    embed_worker: PetNameEmbedWorker | None,
     l10n: LexiconSchema,
 ) -> str:
-    words = _parse_pet_words(raw_text)
+    words = parse_pet_words_text(raw_text)
     if not words:
         return l10n.sunshine.pet_names_add_prompt
+
+    if embed_worker is not None:
+        queued = await save_pet_names_async(
+            words=words,
+            added_by=user.telegram_id,
+            session=session,
+            space_store=nickname_space_store,
+            embed_worker=embed_worker,
+            notify_chat_id=user.telegram_id,
+        )
+        if queued.embed_status == "queued":
+            embed_note = f" (векторы для {len(queued.queued_for_embed)} сл. считаются в фоне)"
+        elif queued.embed_status == "already_in_space":
+            embed_note = " (все слова уже есть в .npz)"
+        elif queued.embed_status == "already_queued":
+            embed_note = " (векторы уже в очереди)"
+        else:
+            embed_note = " (эмбеддер не настроен)"
+        return l10n.sunshine.pet_names_added.format(
+            added=html.escape(", ".join(queued.added)),
+            embed_note=embed_note,
+        )
 
     result = await save_and_embed_pet_names(
         words=words,
@@ -1527,19 +1629,45 @@ async def cb_pet_names(
     user: User,
     nickname_space_store: NicknameSpaceStore | None,
     responder: Responder,
+    embed_worker: PetNameEmbedWorker | None = None,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
-    """Admin callback opening the curated pet names screen."""
+    """Admin callback opening the paginated curated pet names screen."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
+        return
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
+    await _render_pet_names(
+        session=session,
+        nickname_space_store=nickname_space_store,
+        embed_worker=embed_worker,
+        responder=responder,
+        page=1,
+    )
+
+
+@router.callback_query(PageCb.filter(F.scope == PET_NAMES_PAGE_SCOPE))
+async def cb_pet_names_page(
+    callback: CallbackQuery,
+    callback_data: PageCb,
+    *,
+    session: AsyncSession,
+    user: User,
+    nickname_space_store: NicknameSpaceStore | None,
+    responder: Responder,
+    embed_worker: PetNameEmbedWorker | None = None,
+) -> None:
+    """Navigates between pages of curated pet names."""
+    _ = callback
+    if not await _require_admin(user=user, responder=responder):
         return
     await _render_pet_names(
         session=session,
         nickname_space_store=nickname_space_store,
+        embed_worker=embed_worker,
         responder=responder,
+        page=callback_data.page,
     )
 
 
@@ -1550,15 +1678,14 @@ async def cb_pet_name_add(
     *,
     user: User,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Enters FSM to accept one or more new pet names via chat message."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
     await state.set_state(PetNameAddState.waiting_words)
     await responder.show_screen(
         responder.l10n.sunshine.pet_names_add_prompt,
@@ -1576,22 +1703,37 @@ async def msg_pet_name_add(
     nickname_space_store: NicknameSpaceStore | None,
     embedder_client: EmbedderClient | None,
     responder: Responder,
+    embed_worker: PetNameEmbedWorker | None = None,
 ) -> None:
-    """Saves submitted pet names, computes on-demand embeddings for OOV words, and renders list."""
+    """Saves submitted pet names immediately and queues background OOV vectorization."""
     await state.clear()
-    async with _typing_while_busy(message):
+    if embed_worker is not None:
         banner = await _save_and_embed_pet_names(
             raw_text=message.text or "",
             user=user,
             session=session,
             nickname_space_store=nickname_space_store,
             embedder_client=embedder_client,
+            embed_worker=embed_worker,
             l10n=responder.l10n,
         )
+    else:
+        async with _typing_while_busy(message):
+            banner = await _save_and_embed_pet_names(
+                raw_text=message.text or "",
+                user=user,
+                session=session,
+                nickname_space_store=nickname_space_store,
+                embedder_client=embedder_client,
+                embed_worker=None,
+                l10n=responder.l10n,
+            )
     await _render_pet_names(
         session=session,
         nickname_space_store=nickname_space_store,
+        embed_worker=embed_worker,
         responder=responder,
+        page=1,
         banner=banner,
         force_new=True,
     )
@@ -1606,14 +1748,11 @@ async def cb_pet_name_delete(
     user: User,
     nickname_space_store: NicknameSpaceStore | None,
     responder: Responder,
+    embed_worker: PetNameEmbedWorker | None = None,
 ) -> None:
-    """Deletes a curated pet name by ID and refreshes the screen in place."""
+    """Deletes a curated pet name by ID and refreshes the current page in place."""
     _ = callback
-    if not user.is_admin:
-        await responder.show_screen(
-            responder.l10n.errors.admin_only,
-            reply_markup=back_to_main_kb(responder.l10n),
-        )
+    if not await _require_admin(user=user, responder=responder):
         return
     repo = SunshineRepository(session)
     items = await repo.list_active_pet_names()
@@ -1628,26 +1767,25 @@ async def cb_pet_name_delete(
     await _render_pet_names(
         session=session,
         nickname_space_store=nickname_space_store,
+        embed_worker=embed_worker,
         responder=responder,
+        page=callback_data.page,
         banner=banner,
     )
 
 
-@router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
-async def msg_chat_agent(
-    message: Message,
+async def _execute_chat_turn(
     *,
+    message: Message,
+    text: str,
+    turn_epoch: int,
     session: AsyncSession,
     settings: Settings,
     user: User,
     chat_agent: ChatAgentService,
     responder: Responder,
+    chat_coordinator: ChatCoordinator | None,
 ) -> None:
-    """Routes free-text chat messages through the role-scoped LLM assistant."""
-    text = (message.text if message.text is not None else "").strip()
-    if not text:
-        return
-
     try:
         async with _typing_while_busy(message):
             reply = await chat_agent.handle_message(
@@ -1658,11 +1796,21 @@ async def msg_chat_agent(
             )
     except LlmClientError as exc:
         logger.warning("Chat agent LLM call failed: {}", exc)
-        await responder.show_screen(
-            responder.l10n.sunshine.weather_error,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=True,
-        )
+        if chat_coordinator is None or chat_coordinator.is_epoch_current(user.telegram_id, turn_epoch):
+            await responder.show_screen(
+                responder.l10n.sunshine.weather_error,
+                reply_markup=back_to_main_kb(responder.l10n),
+                force_new=True,
+            )
+        return
+
+    stale = chat_coordinator is not None and not chat_coordinator.is_epoch_current(
+        user.telegram_id,
+        turn_epoch,
+    )
+    if stale:
+        if reply.mutated and reply.text:
+            await responder.send_to(chat_id=user.telegram_id, text=html.escape(reply.text))
         return
 
     if reply.city_options:
@@ -1692,3 +1840,53 @@ async def msg_chat_agent(
 
     if reply.text:
         await responder.send_card(html.escape(reply.text))
+
+
+@router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
+async def msg_chat_agent(
+    message: Message,
+    *,
+    session: AsyncSession,
+    settings: Settings,
+    user: User,
+    chat_agent: ChatAgentService,
+    responder: Responder,
+    chat_coordinator: ChatCoordinator | None = None,
+) -> None:
+    """Routes free-text chat messages through the coordinated role-scoped LLM assistant."""
+    text = (message.text if message.text is not None else "").strip()
+    if not text:
+        return
+
+    if chat_coordinator is None:
+        await _execute_chat_turn(
+            message=message,
+            text=text,
+            turn_epoch=0,
+            session=session,
+            settings=settings,
+            user=user,
+            chat_agent=chat_agent,
+            responder=responder,
+            chat_coordinator=None,
+        )
+        return
+
+    async def _run_turn(batched_text: str, turn_epoch: int) -> None:
+        await _execute_chat_turn(
+            message=message,
+            text=batched_text,
+            turn_epoch=turn_epoch,
+            session=session,
+            settings=settings,
+            user=user,
+            chat_agent=chat_agent,
+            responder=responder,
+            chat_coordinator=chat_coordinator,
+        )
+
+    await chat_coordinator.submit_message(
+        chat_id=user.telegram_id,
+        text=text,
+        on_turn=_run_turn,
+    )

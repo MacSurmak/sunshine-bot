@@ -4,7 +4,7 @@ Responsibility:
     Provides a production admin dashboard guarded by `user.is_admin` with:
     - Auth-mode-aware Invites management (create, list active, 1-click revoke;
       visible ONLY when `auth_mode == AuthMode.INVITE_ONLY`).
-    - Paginated user list + instant Search (FSM button + `/user <id|@username>`).
+    - Paginated user list + instant Search (FSM button).
     - Per-user management card with universal hard ban (`is_banned`, works in ALL
       auth modes) and access toggle (`is_authorized`, shown outside `open` mode).
     - Two-step confirmed broadcasts supporting any Telegram message (text, photo,
@@ -26,7 +26,6 @@ Extension Point:
 from __future__ import annotations
 
 import html
-import math
 from typing import Final
 
 from aiogram import Bot, F, Router
@@ -52,6 +51,7 @@ from bot_core.presentation.keyboards.admin_kb import (
     admin_user_search_results_kb,
     admin_users_kb,
 )
+from bot_core.presentation.keyboards.paginator import compute_page_bounds
 from bot_core.presentation.messaging.screen_manager import Responder
 from bot_core.presentation.messaging.timefmt import format_user_dt
 from bot_core.presentation.middlewares.auth import INVITE_PAYLOAD_PREFIX
@@ -107,8 +107,11 @@ async def _render_users_page(
         )
         return
 
-    total_pages = max(1, math.ceil(total / _USERS_PAGE_SIZE))
-    safe_page = min(max(1, page), total_pages)
+    safe_page, total_pages, _ = compute_page_bounds(
+        total,
+        page=page,
+        page_size=_USERS_PAGE_SIZE,
+    )
     header = responder.l10n.admin.users_title.format(
         page=safe_page,
         total_pages=total_pages,

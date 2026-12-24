@@ -1,11 +1,11 @@
-"""Core user commands and navigation handlers (`/start`, `/help`, `/lang`, `/cancel`).
+"""Core user `/start` command and inline navigation handlers (main, help, lang, cancel).
 
 Responsibility:
     Implements the universal MVP user surface:
     - `/start` with deep-link invite redemption (`/start inv_<token>`)
-    - `/help` and main menu navigation
-    - `/lang` interactive language switch with instant screen re-render
-    - `/cancel` safe FSM reset from any state back to the main menu
+    - Inline help and main menu navigation
+    - Interactive language switch with instant screen re-render
+    - Safe inline cancel resetting active FSM back to the main menu
 
 Invariants:
     - Zero hardcoded UI strings (strictly `responder.l10n`).
@@ -32,6 +32,8 @@ from aiogram.types import CallbackQuery, Message
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot_core.application.chat_agent import ChatAgentService
+from bot_core.application.chat_coordinator import ChatCoordinator
 from bot_core.domain.models import User
 from bot_core.infrastructure.db.repos.invite_repo import InviteRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
@@ -60,10 +62,16 @@ async def cmd_start_deep_link(
     user: User,
     responder: Responder,
     state: FSMContext,
+    chat_coordinator: ChatCoordinator | None = None,
+    chat_agent: ChatAgentService | None = None,
 ) -> None:
     """Handles `/start <payload>` including single-use invite redemption."""
     _ = message
     await state.clear()
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
+    if chat_agent is not None:
+        await chat_agent.clear_history(user.telegram_id)
     payload = command.args if command.args is not None else ""
     safe_name = html.escape(user.full_name)
 
@@ -107,10 +115,16 @@ async def cmd_start(
     user: User,
     responder: Responder,
     state: FSMContext,
+    chat_coordinator: ChatCoordinator | None = None,
+    chat_agent: ChatAgentService | None = None,
 ) -> None:
-    """Clears any active FSM state, syncs per-chat command menu, and renders main menu."""
+    """Clears any active FSM state, resets chat context, syncs commands, and renders main menu."""
     _ = message
     await state.clear()
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
+    if chat_agent is not None:
+        await chat_agent.clear_history(user.telegram_id)
     await sync_user_commands(bot, lexicon, chat_id=user.telegram_id, lang=user.lang, is_admin=user.is_admin)
     safe_name = html.escape(user.full_name)
     await responder.show_screen(
@@ -126,10 +140,13 @@ async def cb_main_menu(
     user: User,
     responder: Responder,
     state: FSMContext,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Returns to the main menu screen in place."""
     _ = callback
     await state.clear()
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
     safe_name = html.escape(user.full_name)
     await responder.show_screen(
         responder.l10n.common.main_menu_title.format(name=safe_name),
@@ -163,10 +180,13 @@ async def cb_cancel(
     user: User,
     responder: Responder,
     state: FSMContext,
+    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Cancels an active FSM flow via inline button and returns to main menu."""
     _ = callback
     await state.clear()
+    if chat_coordinator is not None:
+        chat_coordinator.bump_epoch(user.telegram_id)
     await responder.show_screen(
         responder.l10n.common.cancel_done,
         reply_markup=main_menu_kb(responder.l10n, is_admin=user.is_admin),

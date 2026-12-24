@@ -23,7 +23,7 @@ Extension Point:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -44,9 +44,12 @@ from bot_core.presentation.callbacks import (
 from bot_core.presentation.keyboards.paginator import build_pagination_row
 
 COLLECTION_PAGE_SCOPE: Final[str] = "collection"
+NOTES_PAGE_SCOPE: Final[str] = "notes"
+PET_NAMES_PAGE_SCOPE: Final[str] = "pet_names"
+PLACES_PAGE_SCOPE: Final[str] = "places"
 _CITY_BUTTONS_PER_ROW: Final[int] = 2
-_NOTE_BUTTONS_PER_ROW: Final[int] = 3
 _BUILDER_BUTTONS_PER_ROW: Final[int] = 2
+_NOTE_BUTTON_PREVIEW_LEN: Final[int] = 28
 
 
 def weather_menu_kb(
@@ -97,9 +100,12 @@ def weather_menu_kb(
 
 def places_manage_kb(
     l10n: LexiconSchema,
-    places: list[SavedPlace],
+    places: Sequence[SavedPlace],
+    *,
+    page: int = 1,
+    total_pages: int = 1,
 ) -> InlineKeyboardMarkup:
-    """Admin keyboard for switching active current location, adding, or deleting places."""
+    """Paginated admin keyboard for switching active location, adding, or deleting places."""
     rows: list[list[InlineKeyboardButton]] = []
     for place in places:
         marker = "📍" if place.is_current else "⚪"
@@ -107,14 +113,30 @@ def places_manage_kb(
             [
                 InlineKeyboardButton(
                     text=f"{marker} {place.name}",
-                    callback_data=SunshineCb(action="place_set_current", item_id=place.id).pack(),
+                    callback_data=SunshineCb(
+                        action="place_set_current",
+                        item_id=place.id,
+                        page=page,
+                    ).pack(),
                 ),
                 InlineKeyboardButton(
                     text="🗑",
-                    callback_data=SunshineCb(action="place_delete", item_id=place.id).pack(),
+                    callback_data=SunshineCb(
+                        action="place_delete",
+                        item_id=place.id,
+                        page=page,
+                    ).pack(),
                 ),
             ]
         )
+
+    page_row = build_pagination_row(
+        scope=PLACES_PAGE_SCOPE,
+        page=page,
+        total_pages=total_pages,
+    )
+    if page_row:
+        rows.append(page_row)
 
     rows.append(
         [
@@ -354,22 +376,45 @@ def collection_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def notes_kb(l10n: LexiconSchema, notes: list[ContextNote]) -> InlineKeyboardMarkup:
-    """Admin keyboard listing one-tap done buttons for active context notes."""
+def _truncate_label(text: str, max_len: int) -> str:
+    compact = " ".join(text.split())
+    if len(compact) <= max_len:
+        return compact
+    return compact[: max_len - 1].rstrip() + "…"
+
+
+def notes_kb(
+    l10n: LexiconSchema,
+    notes: Sequence[ContextNote],
+    *,
+    page: int = 1,
+    total_pages: int = 1,
+) -> InlineKeyboardMarkup:
+    """Paginated admin keyboard with one clean row per active context note."""
     rows: list[list[InlineKeyboardButton]] = []
-    current_row: list[InlineKeyboardButton] = []
     for note in notes:
-        current_row.append(
-            InlineKeyboardButton(
-                text=l10n.sunshine.btn_note_done.format(id=note.id),
-                callback_data=SunshineCb(action="note_done", item_id=note.id).pack(),
-            )
+        prefix = l10n.sunshine.btn_note_done.format(id=note.id)
+        preview = _truncate_label(note.summary, _NOTE_BUTTON_PREVIEW_LEN)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{prefix} · {preview}",
+                    callback_data=SunshineCb(
+                        action="note_done",
+                        item_id=note.id,
+                        page=page,
+                    ).pack(),
+                )
+            ]
         )
-        if len(current_row) == _NOTE_BUTTONS_PER_ROW:
-            rows.append(current_row)
-            current_row = []
-    if current_row:
-        rows.append(current_row)
+
+    page_row = build_pagination_row(
+        scope=NOTES_PAGE_SCOPE,
+        page=page,
+        total_pages=total_pages,
+    )
+    if page_row:
+        rows.append(page_row)
 
     rows.append(
         [
@@ -557,8 +602,13 @@ def daily_plan_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
 def pet_names_kb(
     l10n: LexiconSchema,
     items: Sequence[PetName],
+    *,
+    page: int = 1,
+    total_pages: int = 1,
+    vocab: Mapping[str, int] | None = None,
+    pending_lemmas: frozenset[str] = frozenset(),
 ) -> InlineKeyboardMarkup:
-    """Admin keyboard listing curated pet names with quick add and per-item delete."""
+    """Paginated admin keyboard with one clean delete row per curated pet name."""
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
@@ -567,19 +617,32 @@ def pet_names_kb(
             )
         ]
     ]
-    del_row: list[InlineKeyboardButton] = []
-    for item in items[:18]:
-        del_row.append(
-            InlineKeyboardButton(
-                text=f"🗑 {item.word}",
-                callback_data=SunshineCb(action="pet_del", item_id=item.id).pack(),
-            )
+    for item in items:
+        if vocab is not None and item.lemma in vocab:
+            badge = " ✓"
+        elif item.lemma in pending_lemmas:
+            badge = " ⏳"
+        else:
+            badge = ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🗑 {item.word}{badge}",
+                    callback_data=SunshineCb(
+                        action="pet_del",
+                        item_id=item.id,
+                        page=page,
+                    ).pack(),
+                )
+            ]
         )
-        if len(del_row) == _CITY_BUTTONS_PER_ROW:
-            rows.append(del_row)
-            del_row = []
-    if del_row:
-        rows.append(del_row)
+    page_row = build_pagination_row(
+        scope=PET_NAMES_PAGE_SCOPE,
+        page=page,
+        total_pages=total_pages,
+    )
+    if page_row:
+        rows.append(page_row)
     rows.append(
         [
             InlineKeyboardButton(
