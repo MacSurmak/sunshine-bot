@@ -177,6 +177,8 @@ def _placement_matches(placement: ModifierPlacement, *, index: int, total: int) 
         return index == 0
     if placement == ModifierPlacement.LAST:
         return index == total - 1
+    if placement == ModifierPlacement.FIRST_AND_LAST:
+        return index in (0, total - 1)
     if placement == ModifierPlacement.AFTER_FIRST:
         return index > 0
     return True
@@ -221,6 +223,12 @@ def _place_required_modifiers(
         elif policy.placement == ModifierPlacement.LAST:
             buckets[count - 1].append(mod_id)
             usage[mod_id] += 1
+        elif policy.placement == ModifierPlacement.FIRST_AND_LAST:
+            buckets[0].append(mod_id)
+            usage[mod_id] += 1
+            if count > 1:
+                buckets[count - 1].append(mod_id)
+                usage[mod_id] += 1
         elif policy.placement == ModifierPlacement.AFTER_FIRST:
             for idx in range(1, count):
                 buckets[idx].append(mod_id)
@@ -353,7 +361,7 @@ def build_daily_plan(
                 for idx in range(count):
                     buckets[idx].append(mod_id)
                     usage[mod_id] += 1
-            elif policy.placement == ModifierPlacement.LAST:
+            elif policy.placement in (ModifierPlacement.LAST, ModifierPlacement.FIRST_AND_LAST):
                 buckets[count - 1].append(mod_id)
                 usage[mod_id] += 1
 

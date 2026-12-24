@@ -135,6 +135,9 @@ _PLACES_PAGE_SIZE: Final[int] = 5
 _PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
 _TEST_BUILDER_KEY: Final[str] = "test_builder_selected"
+_MUTUALLY_EXCLUSIVE_MODIFIER_PAIRS: Final[tuple[tuple[str, str], ...]] = (
+    ("nickname", "pet_name"),
+)
 
 
 async def _require_admin(*, user: User, responder: Responder) -> bool:
@@ -1197,6 +1200,11 @@ async def cb_test_builder_toggle(
             current.remove(mod_id)
         else:
             current.add(mod_id)
+            for left, right in _MUTUALLY_EXCLUSIVE_MODIFIER_PAIRS:
+                if mod_id == left:
+                    current.discard(right)
+                elif mod_id == right:
+                    current.discard(left)
         await state.update_data({_TEST_BUILDER_KEY: sorted(current)})
 
     await _render_test_builder(

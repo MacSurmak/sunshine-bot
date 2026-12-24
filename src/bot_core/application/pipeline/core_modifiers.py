@@ -169,6 +169,34 @@ def _format_notes_brief(notes: list[ContextNote]) -> str:
     return "\n".join(lines)
 
 
+def _publish_nickname_brief(
+    ctx: PipelineContext,
+    *,
+    modifier_id: str,
+    raw_word: str,
+    echo_instruction: str,
+    summary_prefix: str,
+) -> str:
+    """Publishes a normalized lowercase plain-text nickname brief (no bold, no capitalization)."""
+    word = raw_word.strip().lower()
+    ctx.bus.publish(
+        COMPOSER_BRIEFS,
+        ComposerBrief(
+            modifier_id=modifier_id,
+            heading="Прозвище для обращения",
+            body=(
+                f"Выбранное прозвище: «{word}».\n"
+                "Вплети это обращение обычным шрифтом со строчной буквы "
+                "(без жирного выделения <b> и не с заглавной буквы) в первое приветственное "
+                f"{echo_instruction} (не придумывай и не меняй прозвище)."
+            ),
+            summary_label=f"{summary_prefix} «{word}»",
+            priority=_PRIORITY_NICKNAME,
+        ),
+    )
+    return word
+
+
 async def _resolve_and_publish_pinned_nickname(
     ctx: PipelineContext,
     pinned_store: PinnedNicknameStore | None,
@@ -185,19 +213,12 @@ async def _resolve_and_publish_pinned_nickname(
     )
     if pinned_word is None:
         return False
-    ctx.bus.publish(
-        COMPOSER_BRIEFS,
-        ComposerBrief(
-            modifier_id=modifier_id,
-            heading="Прозвище для обращения",
-            body=(
-                f"Выбранное прозвище: «{pinned_word}».\n"
-                f"Вплети обращение через `<b>{pinned_word}</b>` в первое приветственное "
-                f"{echo_instruction} (не придумывай и не меняй прозвище)."
-            ),
-            summary_label=f"закреплённое прозвище «{pinned_word}»",
-            priority=_PRIORITY_NICKNAME,
-        ),
+    _publish_nickname_brief(
+        ctx,
+        modifier_id=modifier_id,
+        raw_word=pinned_word,
+        echo_instruction=echo_instruction,
+        summary_prefix="закреплённое прозвище",
     )
     return True
 
@@ -371,7 +392,7 @@ class NicknameModifier:
             on_llm_call=ctx.on_llm_call,
         )
         base_word = result.base_word.strip()
-        display_word = result.display_word.strip()
+        display_word = result.display_word.strip().lower()
         word_source = offered_sources[base_word]
 
         ctx.bus.publish(
@@ -384,20 +405,12 @@ class NicknameModifier:
                 batches=tuple(batches),
             ),
         )
-        ctx.bus.publish(
-            COMPOSER_BRIEFS,
-            ComposerBrief(
-                modifier_id=self.id,
-                heading="Прозвище для обращения",
-                body=(
-                    f"Выбранное прозвище: «{display_word}».\n"
-                    f"Вплети обращение через `<b>{display_word}</b>` в первое приветственное "
-                    "предложение и один раз естественно перекликнись с ним в тексте "
-                    "(не придумывай и не меняй прозвище)."
-                ),
-                summary_label=f"прозвище «{display_word}»",
-                priority=_PRIORITY_NICKNAME,
-            ),
+        _publish_nickname_brief(
+            ctx,
+            modifier_id=self.id,
+            raw_word=display_word,
+            echo_instruction="предложение и один раз естественно перекликнись с ним в тексте",
+            summary_prefix="прозвище",
         )
 
 
@@ -456,20 +469,12 @@ class PetNameModifier:
         if not chosen_word:
             return
 
-        ctx.bus.publish(
-            COMPOSER_BRIEFS,
-            ComposerBrief(
-                modifier_id=self.id,
-                heading="Прозвище для обращения",
-                body=(
-                    f"Выбранное прозвище: «{chosen_word}».\n"
-                    f"Вплети обращение через `<b>{chosen_word}</b>` в первое приветственное "
-                    "предложение и при желании мягко перекликнись с ним в тексте "
-                    "(не придумывай и не меняй прозвище)."
-                ),
-                summary_label=f"домашнее прозвище «{chosen_word}»",
-                priority=_PRIORITY_NICKNAME,
-            ),
+        _publish_nickname_brief(
+            ctx,
+            modifier_id=self.id,
+            raw_word=chosen_word,
+            echo_instruction="предложение и при желании мягко перекликнись с ним в тексте",
+            summary_prefix="домашнее прозвище",
         )
 
 

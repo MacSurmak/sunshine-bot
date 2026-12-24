@@ -180,6 +180,7 @@ class ModifierPlacement(StrEnum):
     FIRST = "first"
     AFTER_FIRST = "after_first"
     LAST = "last"
+    FIRST_AND_LAST = "first_and_last"
     ANY = "any"
 
 

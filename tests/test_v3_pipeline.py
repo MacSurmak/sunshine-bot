@@ -1311,7 +1311,8 @@ async def test_pet_name_modifier_reuses_liked_morning_or_falls_back_to_curated(
     await PetNameModifier().run(ctx1)
     briefs1 = bus1.get(COMPOSER_BRIEFS)
     assert len(briefs1) == 1
-    assert "Солнышко" in briefs1[0].body
+    assert "«солнышко»" in briefs1[0].body
+    assert "<b>солнышко</b>" not in briefs1[0].body
     assert bus1.get(NICKNAME_SELECTIONS) == ()
 
     # Case 2: morning digest rated 5/5 -> reuses today's morning display_word
@@ -1343,7 +1344,8 @@ async def test_pet_name_modifier_reuses_liked_morning_or_falls_back_to_curated(
     await PetNameModifier().run(ctx2)
     briefs2 = bus2.get(COMPOSER_BRIEFS)
     assert len(briefs2) == 1
-    assert "Мандаринка" in briefs2[0].body
+    assert "«мандаринка»" in briefs2[0].body
+    assert "<b>мандаринка</b>" not in briefs2[0].body
     assert bus2.get(NICKNAME_SELECTIONS) == ()
 
     # Case 3: pet_name_words inject positive taste anchors into SamplerState
@@ -1504,3 +1506,55 @@ def test_embedder_server_command_and_strict_env(monkeypatch: pytest.MonkeyPatch)
         monkeypatch.delenv(key, raising=False)
     with pytest.raises(RuntimeError, match="EMBEDDER_HOST"):
         mod.load_embedder_config()
+
+
+def test_daily_planner_first_and_last_placement_places_notes_in_both_edge_slots() -> None:
+    """FIRST_AND_LAST required modifiers appear in both first and last slots (or last only mid-day)."""
+    settings = DigestSettings(
+        window="09:00-22:00",
+        daily_count="4",
+        min_gap_minutes=90,
+        edge_jitter_minutes=30,
+        modifiers_per_message="1-2",
+        modifiers={
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=0),
+            "pet_name": DigestModifierPolicy(placement=ModifierPlacement.AFTER_FIRST, required=True, slot_cost=0),
+            "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True),
+            "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, required=True),
+            "notes": DigestModifierPolicy(
+                placement=ModifierPlacement.FIRST_AND_LAST,
+                required=True,
+                max_per_day=2,
+            ),
+            "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.0),
+        },
+        space_path="data/nicknames_space.npz",
+        taste_count=15,
+        explore_count=15,
+        history_context_days=12,
+    )
+    reg = frozenset(settings.modifiers.keys())
+    full_plan = build_daily_plan(
+        plan_date=date(2026, 12, 25),
+        tz=ZoneInfo("Europe/Moscow"),
+        settings=settings,
+        registered_ids=reg,
+    )
+    assert len(full_plan.entries) == 4
+    assert "notes" in full_plan.entries[0].modifier_ids
+    assert "notes" in full_plan.entries[-1].modifier_ids
+    assert "notes" not in full_plan.entries[1].modifier_ids
+    assert "notes" not in full_plan.entries[2].modifier_ids
+
+    midday_plan = build_daily_plan(
+        plan_date=date(2026, 12, 25),
+        tz=ZoneInfo("Europe/Moscow"),
+        settings=settings,
+        registered_ids=reg,
+        start_minute_override=14 * 60,
+        count_override=3,
+        allow_first_placement=False,
+    )
+    assert len(midday_plan.entries) == 3
+    assert "notes" not in midday_plan.entries[0].modifier_ids
+    assert "notes" in midday_plan.entries[-1].modifier_ids

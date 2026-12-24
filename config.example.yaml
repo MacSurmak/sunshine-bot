@@ -58,7 +58,7 @@ digest:
     pet_name:            { placement: after_first, required: true,  slot_cost: 0 }
     weather_today:       { placement: first,       required: true }
     weather_tomorrow:    { placement: last,        required: true }
-    notes:               { placement: any,         required: true,  max_per_day: 1 }
+    notes:               { placement: first_and_last, required: true, max_per_day: 2 }
     immich_memory:       { placement: any,         weight: 2.0, max_per_day: 1 }
     world_city:          { placement: any,         weight: 1.5, max_per_day: 1 }
     earth_news:          { placement: any,         weight: 1.0, max_per_day: 1 }
