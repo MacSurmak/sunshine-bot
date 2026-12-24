@@ -3,10 +3,10 @@
 Responsibility:
     Listens on HTTP with ~18 MB idle RAM (no model loaded in memory). On each
     `POST /v1/embeddings` request, invokes `llama-embedding` as a short-lived
-    subprocess under a mutex with `--pooling last --embd-normalize 2`, parses
-    L2-normalized embeddings, and returns a standard OpenAI `/v1/embeddings`
-    JSON payload. When the subprocess exits, the Linux kernel immediately
-    reclaims 100% of model RAM.
+    subprocess under a mutex with `--pooling last --embd-normalize 2
+    --embd-separator <#sep#>`, parses L2-normalized embeddings, and returns a
+    standard OpenAI `/v1/embeddings` JSON payload. When the subprocess exits,
+    the Linux kernel immediately reclaims 100% of model RAM.
 
 Invariants:
     - Pure Python stdlib; zero external dependencies.
@@ -14,6 +14,8 @@ Invariants:
       (zero silent defaults or fallbacks).
     - Serialized execution via a threading lock to prevent concurrent model loads.
     - Explicit `env` and `timeout` passed to `subprocess.run`.
+    - Explicit `--embd-separator` prevents `llama-embedding` from splitting
+      multi-line `Instruct:...\\nQuery:...` prompts on the default `\\n` separator.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ _LOCK: Final[threading.Lock] = threading.Lock()
 _SUBPROCESS_TIMEOUT_SEC: Final[int] = 180
 _MAX_BODY_BYTES: Final[int] = 1024 * 1024
 _POOLING_MODE: Final[str] = "last"
+_EMBD_SEPARATOR: Final[str] = "<#sep#>"
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,9 @@ def build_llama_embedding_cmd(
     text: str,
 ) -> list[str]:
     """Builds the canonical `llama-embedding` command matching offline Q4_K_M space generation."""
+    if _EMBD_SEPARATOR in text:
+        msg = f"Input text must not contain llama-embedding separator {_EMBD_SEPARATOR!r}"
+        raise ValueError(msg)
     return [
         binary,
         "-m",
@@ -96,19 +102,20 @@ def build_llama_embedding_cmd(
         "2",
         "--embd-output-format",
         "json",
-        "--no-display-prompt",
+        "--embd-separator",
+        _EMBD_SEPARATOR,
         "-p",
         text,
     ]
 
 
-def _extract_vectors(raw_stdout: str) -> list[list[float]]:
+def extract_vectors(raw_stdout: str) -> list[list[float]]:
     """Parses JSON embedding arrays from `llama-embedding --embd-output-format json` stdout."""
     start = raw_stdout.find("{")
     if start < 0:
         msg = "llama-embedding produced no JSON payload"
         raise ValueError(msg)
-    payload = json.loads(raw_stdout[start:])
+    payload, _ = json.JSONDecoder().raw_decode(raw_stdout, start)
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         msg = "Unexpected llama-embedding JSON format (missing 'data' list)"
         raise ValueError(msg)
@@ -145,7 +152,10 @@ def _embed_single(*, cfg: EmbedderConfig, text: str) -> list[float]:
         stderr_tail = proc.stderr.strip()[-400:]
         msg = f"llama-embedding exited with code {proc.returncode}: {stderr_tail}"
         raise RuntimeError(msg)
-    vectors = _extract_vectors(proc.stdout)
+    vectors = extract_vectors(proc.stdout)
+    if len(vectors) != 1:
+        msg = f"Expected exactly 1 embedding vector from llama-embedding, got {len(vectors)}"
+        raise ValueError(msg)
     return vectors[0]
 
 

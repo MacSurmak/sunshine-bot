@@ -1360,7 +1360,7 @@ async def test_append_words_to_space_and_embedder_client(tmp_path: Path) -> None
 
 
 def test_embedder_server_command_and_strict_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Embedder sidecar enforces `--pooling last` and fails fast on missing env vars."""
+    """Embedder sidecar uses verified llama-embedding CLI flags, preserves multiline prompts, and fails fast."""
     server_path = Path(__file__).resolve().parents[1] / "embedder" / "server.py"
     spec = importlib.util.spec_from_file_location("embedder_server_mod", server_path)
     assert spec is not None
@@ -1369,16 +1369,54 @@ def test_embedder_server_command_and_strict_env(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setitem(sys.modules, "embedder_server_mod", mod)
     spec.loader.exec_module(mod)
 
+    prompt = "Instruct: test\nQuery: котик"
     cmd = mod.build_llama_embedding_cmd(
         binary="/app/llama-embedding",
         model_path=Path("/models/Qwen3-Embedding-4B-Q4_K_M.gguf"),
         threads=4,
-        text="Instruct: test\nQuery: котик",
+        text=prompt,
     )
-    assert "--pooling" in cmd
-    assert cmd[cmd.index("--pooling") + 1] == "last"
-    assert "--embd-normalize" in cmd
-    assert cmd[cmd.index("--embd-normalize") + 1] == "2"
+    assert cmd == [
+        "/app/llama-embedding",
+        "-m",
+        "/models/Qwen3-Embedding-4B-Q4_K_M.gguf",
+        "-t",
+        "4",
+        "--pooling",
+        "last",
+        "--embd-normalize",
+        "2",
+        "--embd-output-format",
+        "json",
+        "--embd-separator",
+        "<#sep#>",
+        "-p",
+        prompt,
+    ]
+    assert "--no-display-prompt" not in cmd
+
+    with pytest.raises(ValueError, match="separator"):
+        mod.build_llama_embedding_cmd(
+            binary="/app/llama-embedding",
+            model_path=Path("/models/Qwen3-Embedding-4B-Q4_K_M.gguf"),
+            threads=4,
+            text="bad<#sep#>prompt",
+        )
+
+    sample_stdout = (
+        '{\n'
+        '  "object": "list",\n'
+        '  "data": [\n'
+        '    {\n'
+        '      "object": "embedding",\n'
+        '      "index": 0,\n'
+        '      "embedding": [0.6000000,0.8000000]\n'
+        '    }\n'
+        '  ]\n'
+        '}\n'
+        '\nllama_perf_context_print: eval time = 10.0 ms\n'
+    )
+    assert mod.extract_vectors(sample_stdout) == [[0.6, 0.8]]
 
     for key in ("EMBEDDER_HOST", "EMBEDDER_PORT", "EMBEDDER_MODEL_PATH", "EMBEDDER_BIN", "EMBEDDER_THREADS"):
         monkeypatch.delenv(key, raising=False)
