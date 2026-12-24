@@ -58,6 +58,8 @@ from bot_core.application.pipeline import (
     ArtifactKey,
     ArtifactPayload,
     ArtifactTypeError,
+    ComposedBlock,
+    ComposedDigest,
     DagCycleError,
     DigestHistory,
     GeoTarget,
@@ -76,10 +78,10 @@ from bot_core.application.pipeline import (
     build_rich_digest,
     html_to_rich_text,
     parse_digest_history,
+    render_composed_digest_html,
     resolve_dag_layers,
     run_modifier_dag,
     serialize_run_metadata,
-    strip_section_markers,
 )
 from bot_core.application.pipeline.artifacts import NICKNAME_SELECTIONS, HistoryTag
 from bot_core.application.pipeline.core_modifiers import (
@@ -297,35 +299,53 @@ def test_rich_builder_converts_html_expands_inline_sections_and_builds_all_block
         RichSection(section_id="world_city", title="Точка на карте", blocks=(map_block,)),
         RichSection(section_id="unplaced_details", title="Подробнее", blocks=(details,)),
     )
-    composer_text = (
-        "<b>Доброе утро!</b>\n\n"
-        "В другом городе сегодня прохладно.\n\n"
-        "Вспоминал нашу прогулку.\n\n"
-        "[[section:immich_memory]]\n\n"
-        "А теперь перенесёмся в Рейкьявик.\n\n"
-        "[[section:world_city]]\n\n"
-        "[[section:nonexistent_id]]\n\n"
-        "Обнимаю крепко."
+    composed = ComposedDigest(
+        greeting="<b>Доброе утро!</b>",
+        blocks=(
+            ComposedBlock(text="В другом городе сегодня прохладно."),
+            ComposedBlock(text="Вспоминал нашу прогулку.", section_id="immich_memory"),
+            ComposedBlock(text="А теперь перенесёмся в Рейкьявик.", section_id="world_city"),
+        ),
+        closing="Обнимаю крепко.",
     )
-    rich_msg = build_rich_digest(composer_text, sections)
+    rich_msg = build_rich_digest(composed, sections)
     assert rich_msg.blocks is not None
     block_types = [type(b) for b in rich_msg.blocks]
+    # Greeting + blocks[0] share the first paragraph with a blank line (no divider),
+    # each subsequent block is separated by strictly one Divider, unplaced sections
+    # are appended after a Divider, and closing is emitted without a preceding Divider.
     assert block_types == [
         InputRichBlockParagraph,
-        InputRichBlockParagraph,
+        InputRichBlockDivider,
         InputRichBlockParagraph,
         InputRichBlockSlideshow,
         InputRichBlockDivider,
         InputRichBlockParagraph,
         InputRichBlockMap,
         InputRichBlockDivider,
+        InputRichBlockDetails,
+        InputRichBlockParagraph,
+    ]
+    # Verify closing merges with a blank line (no divider) when the last block has no section_id.
+    composed_text_only = ComposedDigest(
+        greeting="Привет!",
+        blocks=(
+            ComposedBlock(text="Сегодня тепло."),
+            ComposedBlock(text="Не забудь про планы."),
+        ),
+        closing="Обнимаю.",
+    )
+    rich_text_only = build_rich_digest(composed_text_only, ())
+    assert rich_text_only.blocks is not None
+    assert [type(b) for b in rich_text_only.blocks] == [
         InputRichBlockParagraph,
         InputRichBlockDivider,
-        InputRichBlockDetails,
+        InputRichBlockParagraph,
     ]
-    plain = strip_section_markers(composer_text)
-    assert "[[section:" not in plain
+    plain = render_composed_digest_html(composed)
+    assert "Доброе утро!" in plain
     assert "Рейкьявик" in plain
+    assert "Обнимаю крепко." in plain
 
 
 class _SampleSubagentOutput(BaseModel):
@@ -1020,22 +1040,78 @@ def test_format_place_from_levels_keeps_area_for_small_village() -> None:
 
 
 def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
-    """submit_digest rejects unambiguous first-person feminine verbs while allowing normal prose."""
-    bad_text = (
-        "Привет! Сегодня у нас мягкая погода. "
-        "Кстати, нашла кое-что невероятно интересное для тебя в свежем журнале."
-    )
-    submitted, err = _validate_submitted_digest(arguments={"html_text": bad_text})
+    """submit_digest validates structured fields, gender slips, and strict section_id attachment."""
+    bad_args = {
+        "greeting": "Привет!",
+        "blocks": [
+            {
+                "text": (
+                    "Сегодня у нас мягкая погода. "
+                    "Кстати, нашла кое-что невероятно интересное для тебя в свежем журнале."
+                ),
+                "section_id": None,
+            }
+        ],
+        "closing": "Обнимаю тебя!",
+    }
+    submitted, err = _validate_submitted_digest(arguments=bad_args)
     assert submitted is None
     assert "gender slip" in err.lower()
 
-    good_text = (
-        "Привет! Ты видела свежее исследование? "
-        "Наша прогулка была такой уютной, и я нашёл кое-что классное для тебя."
+    good_args = {
+        "greeting": "Привет!",
+        "blocks": [
+            {
+                "text": (
+                    "Ты видела свежее исследование? "
+                    "Наша прогулка была такой уютной, и я нашёл кое-что классное для тебя."
+                ),
+                "section_id": "world_city",
+            }
+        ],
+        "closing": "Обнимаю крепко!",
+    }
+    submitted_ok, err_ok = _validate_submitted_digest(
+        arguments=good_args,
+        available_section_ids=frozenset({"world_city"}),
     )
-    submitted_ok, err_ok = _validate_submitted_digest(arguments={"html_text": good_text})
     assert submitted_ok is not None
     assert err_ok == ""
+
+    # Reject missing required section_id
+    missing_sec, err_missing = _validate_submitted_digest(
+        arguments=good_args,
+        available_section_ids=frozenset({"world_city", "immich_memory"}),
+    )
+    assert missing_sec is None
+    assert "missing required section_id" in err_missing.lower()
+
+    # Reject unknown section_id
+    unknown_sec, err_unknown = _validate_submitted_digest(
+        arguments={
+            "greeting": "Привет!",
+            "blocks": [{"text": "Погода сегодня отличная и солнечная для прогулок.", "section_id": "fake_id"}],
+            "closing": "Обнимаю!",
+        },
+        available_section_ids=frozenset({"world_city"}),
+    )
+    assert unknown_sec is None
+    assert "unknown section_id" in err_unknown.lower()
+
+    # Reject duplicate section_id
+    dup_sec, err_dup = _validate_submitted_digest(
+        arguments={
+            "greeting": "Привет!",
+            "blocks": [
+                {"text": "Первый блок с картой мира и погодой.", "section_id": "world_city"},
+                {"text": "Второй блок с тем же самым идентификатором.", "section_id": "world_city"},
+            ],
+            "closing": "Обнимаю!",
+        },
+        available_section_ids=frozenset({"world_city"}),
+    )
+    assert dup_sec is None
+    assert "duplicate section_id" in err_dup.lower()
 
 
 

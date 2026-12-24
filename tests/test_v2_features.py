@@ -355,10 +355,17 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
                     call_id="c1",
                     name="submit_digest",
                     arguments={
-                        "html_text": (
-                            "Добрый вечер! Завтра в Москве обещают мягкую зимнюю погоду "
-                            "до 0°C и лёгкий снег.\n\n[[section:weather_table]]"
-                        ),
+                        "greeting": "Добрый вечер!",
+                        "blocks": [
+                            {
+                                "text": (
+                                    "Завтра в Москве обещают мягкую зимнюю погоду "
+                                    "до 0°C и лёгкий снег."
+                                ),
+                                "section_id": None,
+                            }
+                        ],
+                        "closing": "Уютного вечера!",
                     },
                     raw_arguments="{}",
                 ),

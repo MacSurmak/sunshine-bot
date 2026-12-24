@@ -233,7 +233,7 @@ async def test_prompt_loader_reads_repo_prompts_and_blocks_traversal() -> None:
     agent = await loader.read("composer")
     note = await loader.read("note_parser")
     assert "submit_digest" in agent
-    assert "[[section:" in agent
+    assert "section_id" in agent
     agent_lower = agent.lower()
     for forbidden in ("get_nickname_candidates", "погод", "одежд", "заметк", "прозвищ", "геомагнит"):
         assert forbidden not in agent_lower
@@ -701,10 +701,14 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
                     "c1",
                     "submit_digest",
                     {
-                        "html_text": (
-                            "Доброе утро, <b>солнышко</b>! В Москве сегодня -2°C, "
-                            "воздух чистый и спокойный."
-                        ),
+                        "greeting": "Доброе утро, <b>солнышко</b>!",
+                        "blocks": [
+                            {
+                                "text": "В Москве сегодня -2°C, воздух чистый и спокойный.",
+                                "section_id": "this_day_in_history",
+                            }
+                        ],
+                        "closing": "Хорошего тебе дня!",
                     },
                     "{}",
                 ),
@@ -1155,10 +1159,14 @@ async def test_scheduled_morning_digest_broadcasts_identical_rich_message_with_i
                     "b1",
                     "submit_digest",
                     {
-                        "html_text": (
-                            "Доброе утро, <b>солнышко</b>! В Москве сегодня -1°C, а на фото тёплый август.\n\n"
-                            "[[section:weather_table]]\n\n[[section:immich_memory]]"
-                        ),
+                        "greeting": "Доброе утро, <b>солнышко</b>!",
+                        "blocks": [
+                            {
+                                "text": "В Москве сегодня -1°C, а на фото тёплый август.",
+                                "section_id": "immich_memory",
+                            }
+                        ],
+                        "closing": "Обнимаю тебя!",
                     },
                     "{}",
                 ),
@@ -1399,9 +1407,14 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
                     "nc1",
                     "submit_digest",
                     {
-                        "html_text": (
-                            "Доброе утро! В Ноябрьске сегодня бодрые -13°C и чистый воздух."
-                        ),
+                        "greeting": "Доброе утро!",
+                        "blocks": [
+                            {
+                                "text": "В Ноябрьске сегодня бодрые -13°C и чистый воздух.",
+                                "section_id": None,
+                            }
+                        ],
+                        "closing": "Тёплого дня!",
                     },
                     "{}",
                 ),

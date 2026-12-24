@@ -43,12 +43,14 @@ from bot_core.application.pipeline.bus import (
 from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.registry import ModifierDescriptor, ModifierRegistry
 from bot_core.application.pipeline.rich_builder import (
+    ComposedBlock,
+    ComposedDigest,
     build_details_block,
     build_map_block,
     build_photo_or_slideshow_block,
     build_rich_digest,
     html_to_rich_text,
-    strip_section_markers,
+    render_composed_digest_html,
 )
 from bot_core.application.pipeline.subagent import (
     SubagentError,
@@ -69,6 +71,8 @@ __all__ = [
     "ArtifactKey",
     "ArtifactPayload",
     "ArtifactTypeError",
+    "ComposedBlock",
+    "ComposedDigest",
     "ComposerBrief",
     "DagCycleError",
     "DagExecutionReport",
@@ -94,8 +98,8 @@ __all__ = [
     "build_rich_digest",
     "html_to_rich_text",
     "parse_digest_history",
+    "render_composed_digest_html",
     "resolve_dag_layers",
     "run_modifier_dag",
     "serialize_run_metadata",
-    "strip_section_markers",
 ]

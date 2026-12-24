@@ -74,7 +74,12 @@ from bot_core.application.pipeline.artifacts import (
 from bot_core.application.pipeline.bus import ArtifactBus, run_modifier_dag
 from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.registry import ModifierDescriptor, ModifierRegistry
-from bot_core.application.pipeline.rich_builder import build_rich_digest, strip_section_markers
+from bot_core.application.pipeline.rich_builder import (
+    ComposedBlock,
+    ComposedDigest,
+    build_rich_digest,
+    render_composed_digest_html,
+)
 from bot_core.application.pipeline.subagent import SubagentRunner
 from bot_core.config.settings import ModifierPlacement, Settings
 from bot_core.domain.exceptions import BotCoreError
@@ -112,26 +117,62 @@ _BLOCK_BREAK_TAGS: Final[frozenset[str]] = frozenset({"p", "div"})
 _SUBMIT_DIGEST_TOOL_NAME: Final[str] = "submit_digest"
 
 
-def _build_composer_tools() -> tuple[ToolSchema, ...]:
-    """Builds the single unified `submit_digest` tool schema for the composer LLM loop."""
+def _build_composer_tools(*, available_section_ids: Sequence[str] = ()) -> tuple[ToolSchema, ...]:
+    """Builds the structured `submit_digest` tool schema for the composer LLM loop."""
+    sec_hint = (
+        f" Доступные ID: {', '.join(available_section_ids)}."
+        if available_section_ids
+        else " Сейчас визуальных секций нет — передавай null."
+    )
     submit_schema: ToolSchema = {
         "type": "function",
         "function": {
             "name": _SUBMIT_DIGEST_TOOL_NAME,
-            "description": "Submit the final composed Russian digest.",
+            "description": "Submit the final structured Russian digest.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "html_text": {
+                    "greeting": {
                         "type": "string",
                         "description": (
-                            "Final Russian Telegram digest text with basic inline HTML "
-                            "(<b>, <i>, <u>, <s>, <code>) and standalone [[section:<id>]] "
-                            "markers placed after corresponding paragraphs."
+                            "Короткое тёплое приветствие (первый абзац) с базовой строчной "
+                            "разметкой Telegram HTML (<b>, <i>, <u>, <s>, <code>)."
                         ),
                     },
+                    "blocks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": (
+                            "Упорядоченный список смысловых блоков дайджеста (каждая тема — "
+                            "отдельный элемент массива; разделители между ними ставит система)."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {
+                                    "type": "string",
+                                    "description": (
+                                        "Текст смыслового блока с базовой строчной разметкой "
+                                        "Telegram HTML (<b>, <i>, <u>, <s>, <code>)."
+                                    ),
+                                },
+                                "section_id": {
+                                    "type": ["string", "null"],
+                                    "description": (
+                                        "ID готовой визуальной секции, прикрепляемой сразу под этим "
+                                        f"блоком, либо null.{sec_hint}"
+                                    ),
+                                },
+                            },
+                            "required": ["text"],
+                        },
+                    },
+                    "closing": {
+                        "type": "string",
+                        "description": "Короткая тёплая финальная фраза в конце письма.",
+                    },
                 },
-                "required": ["html_text"],
+                "required": ["greeting", "blocks", "closing"],
             },
         },
     }
@@ -287,9 +328,9 @@ def _format_composer_user_prompt(
         lines.append("")
 
     if sections:
-        lines.append("## Готовые визуальные секции (вставь каждый маркер отдельной строкой ПОСЛЕ соответствующего абзаца)")
+        lines.append("## Готовые визуальные секции (укажи каждый section_id ровно один раз в нужном блоке массива blocks)")
         for sec in sections:
-            lines.append(f"- [[section:{sec.section_id}]] — {sec.title}")
+            lines.append(f"- {sec.section_id} — {sec.title}")
         lines.append("")
 
     lines.append(
@@ -299,11 +340,10 @@ def _format_composer_user_prompt(
     return "\n".join(lines)
 
 
-def _check_digest_body(sanitized: str) -> str | None:
+def _check_digest_body(plain: str) -> str | None:
     """Validates minimum length and masculine first-person consistency of sanitized digest HTML."""
-    plain = strip_section_markers(sanitized)
     if len(plain) < _MIN_DIGEST_TEXT_CHARS:
-        return "html_text is too short; write a complete warm digest covering all active blocks."
+        return "Digest text is too short; write a complete warm digest covering all active blocks."
     plain_no_tags = re.sub(r"<[^>]+>", "", plain)
     gender_match = _FIRST_PERSON_FEMININE_RE.search(plain_no_tags)
     if gender_match is not None:
@@ -315,19 +355,84 @@ def _check_digest_body(sanitized: str) -> str | None:
     return None
 
 
+def _validate_block_section_id(
+    raw_sec: JsonValue,
+    *,
+    idx: int,
+    available_section_ids: frozenset[str],
+    seen_sections: set[str],
+) -> tuple[str | None, str]:
+    if raw_sec is None:
+        return None, ""
+    if not isinstance(raw_sec, str) or not raw_sec.strip():
+        return None, f"blocks[{idx}].section_id must be a string or null."
+    sec_id = raw_sec.strip()
+    if not available_section_ids:
+        return None, f"No visual sections are available for this digest; pass section_id=null (got '{sec_id}')."
+    if sec_id not in available_section_ids:
+        allowed = ", ".join(sorted(available_section_ids))
+        return None, f"Unknown section_id '{sec_id}'. Allowed: {allowed}."
+    if sec_id in seen_sections:
+        return None, f"Duplicate section_id '{sec_id}'; attach each section at most once."
+    seen_sections.add(sec_id)
+    return sec_id, ""
+
+
+def _parse_submitted_blocks(
+    raw_blocks: JsonValue,
+    available_section_ids: frozenset[str],
+) -> tuple[tuple[ComposedBlock, ...] | None, str]:
+    if not isinstance(raw_blocks, list) or not raw_blocks:
+        return None, "blocks must be a non-empty array of {text, section_id} objects."
+    parsed: list[ComposedBlock] = []
+    seen_sections: set[str] = set()
+    for idx, item in enumerate(raw_blocks):
+        if not isinstance(item, dict):
+            return None, f"blocks[{idx}] must be an object with 'text'."
+        raw_text = item.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return None, f"blocks[{idx}].text must be a non-empty string."
+        sec_id, sec_err = _validate_block_section_id(
+            item.get("section_id"),
+            idx=idx,
+            available_section_ids=available_section_ids,
+            seen_sections=seen_sections,
+        )
+        if sec_err:
+            return None, sec_err
+        parsed.append(ComposedBlock(text=sanitize_telegram_html(raw_text), section_id=sec_id))
+
+    missing = sorted(available_section_ids - seen_sections)
+    if missing:
+        return None, f"Missing required section_id(s): {', '.join(missing)}. Attach every provided section_id to its block."
+    return tuple(parsed), ""
+
+
 def _validate_submitted_digest(
     *,
     arguments: dict[str, JsonValue],
-) -> tuple[str | None, str]:
-    html_raw = arguments.get("html_text")
-    if not isinstance(html_raw, str):
-        return None, "html_text must be a non-empty string."
+    available_section_ids: frozenset[str] = frozenset(),
+) -> tuple[ComposedDigest | None, str]:
+    raw_greeting = arguments.get("greeting")
+    raw_closing = arguments.get("closing")
+    if not isinstance(raw_greeting, str) or not raw_greeting.strip():
+        return None, "greeting must be a non-empty string."
+    if not isinstance(raw_closing, str) or not raw_closing.strip():
+        return None, "closing must be a non-empty string."
 
-    sanitized = sanitize_telegram_html(html_raw)
-    body_err = _check_digest_body(sanitized)
+    blocks, block_err = _parse_submitted_blocks(arguments.get("blocks"), available_section_ids)
+    if blocks is None:
+        return None, block_err
+
+    composed = ComposedDigest(
+        greeting=sanitize_telegram_html(raw_greeting),
+        blocks=blocks,
+        closing=sanitize_telegram_html(raw_closing),
+    )
+    body_err = _check_digest_body(render_composed_digest_html(composed))
     if body_err is not None:
         return None, body_err
-    return sanitized, ""
+    return composed, ""
 
 
 class DigestService:
@@ -431,10 +536,12 @@ class DigestService:
         *,
         system_prompt: str,
         user_prompt: str,
+        available_section_ids: tuple[str, ...],
         trace: DigestTraceRecorder,
         on_progress: Callable[[str], Awaitable[None]] | None,
-    ) -> str:
-        tools = _build_composer_tools()
+    ) -> ComposedDigest:
+        tools = _build_composer_tools(available_section_ids=available_section_ids)
+        section_id_set = frozenset(available_section_ids)
         messages: list[ChatMessage] = [
             {"role": "system", "content": system_prompt},
             make_user_message(user_prompt),
@@ -463,10 +570,13 @@ class DigestService:
 
             for tool_call in response.tool_calls:
                 if tool_call.name == _SUBMIT_DIGEST_TOOL_NAME:
-                    html_text, err = _validate_submitted_digest(arguments=tool_call.arguments)
-                    if html_text is not None:
+                    composed, err = _validate_submitted_digest(
+                        arguments=tool_call.arguments,
+                        available_section_ids=section_id_set,
+                    )
+                    if composed is not None:
                         await _notify("Дайджест готов")
-                        return html_text
+                        return composed
                     logger.warning("Composer submit_digest rejected on step {}: {}", step, err)
                     messages.append(
                         make_tool_result_message(tool_call.call_id, {"error": err})
@@ -548,14 +658,15 @@ class DigestService:
             briefs=briefs,
             sections=sections,
         )
-        html_text = await self._run_composer_loop(
+        composed = await self._run_composer_loop(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
+            available_section_ids=tuple(sec.section_id for sec in sections),
             trace=trace,
             on_progress=on_progress,
         )
-        rich_message = build_rich_digest(html_text, sections)
-        preview_html = strip_section_markers(html_text)
+        rich_message = build_rich_digest(composed, sections)
+        preview_html = render_composed_digest_html(composed)
         weather_json = serialize_run_metadata(
             modifier_ids=dag_report.succeeded_ids,
             history_tags=history_tags,

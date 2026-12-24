@@ -876,7 +876,9 @@ async def test_chat_agent_edit_daily_plan_syncs_scheduler(
     async def _on_sync(updated: DailyPlan) -> None:
         synced.append(updated)
 
-    future_hhmm = (datetime.now(test_settings.tz) + timedelta(minutes=30)).strftime("%H:%M")
+    now_local = datetime.now(test_settings.tz)
+    candidate_dt = now_local + timedelta(minutes=30)
+    future_hhmm = "23:59" if candidate_dt.date() != now_local.date() else candidate_dt.strftime("%H:%M")
     step: list[int] = []
 
     async def fake_complete(

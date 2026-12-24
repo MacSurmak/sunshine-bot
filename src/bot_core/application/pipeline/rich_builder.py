@@ -1,20 +1,20 @@
 """Deterministic Telegram Bot API 10+ Rich Message builder (`InputRichMessage`).
 
 Responsibility:
-    Converts composer prose containing basic Telegram inline HTML and standalone
-    `[[section:<id>]]` markers into typed `aiogram` `InputRichMessage` blocks,
-    inserting thin native `InputRichBlockDivider` separators between semantic
-    sections, and constructs native maps, photo/slideshow carousels with captions,
-    and collapsible `<details>` sections without any legacy `sendMessage` fallback.
+    Converts a structured `ComposedDigest` (`greeting`, semantic `blocks` with
+    optional `section_id`, `closing`) into typed `aiogram` `InputRichMessage`
+    blocks with deterministic spacing and native `InputRichBlockDivider`
+    separators strictly between semantic blocks, plus maps, photo/slideshow
+    carousels, and collapsible `<details>` accordions.
 
 Invariants:
     - All `RichText` and `InputRichBlock` nodes are constructed via typed `aiogram`
       Pydantic models (`InputRichBlockParagraph`, `InputRichBlockDivider`,
       `InputRichBlockMap`, `InputRichBlockPhoto`, `InputRichBlockSlideshow`,
       `InputRichBlockDetails`).
-    - Every produced `RichSection` is guaranteed to appear in the output: sections
-      referenced via `[[section:<id>]]` are placed inline; any omitted sections are
-      appended cleanly at the end; unknown markers are stripped.
+    - Zero regex markers and zero layout heuristics: greeting separates from the
+      first block by a blank line, every two semantic blocks separate by exactly
+      one `InputRichBlockDivider`, and closing separates by a blank line.
     - Never emits leading, trailing, or consecutive `InputRichBlockDivider` blocks.
     - Zero `Any`, zero `object`, zero module-level mutable state.
 
@@ -29,8 +29,8 @@ Extension Point:
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Final
 
@@ -59,11 +59,6 @@ from aiogram.types import (
 
 from bot_core.application.pipeline.artifacts import MediaAsset, RichSection
 
-_SECTION_MARKER_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\s*\[\[section:([a-z0-9_]+)\]\]\s*$",
-    re.MULTILINE,
-)
-_INLINE_MARKER_RE: Final[re.Pattern[str]] = re.compile(r"\[\[section:[a-z0-9_]+\]\]")
 _DEFAULT_MAP_ZOOM: Final[int] = 10
 
 
@@ -144,79 +139,83 @@ def html_to_rich_text(raw_html: str) -> RichTextUnion:
     return parser.finish()
 
 
-def _text_chunk_to_paragraphs(chunk: str) -> list[InputRichBlockParagraph]:
-    """Splits a prose chunk on blank lines into non-empty `InputRichBlockParagraph` blocks."""
-    paragraphs: list[InputRichBlockParagraph] = []
-    for raw_para in re.split(r"\n{2,}", chunk.strip()):
-        cleaned = _INLINE_MARKER_RE.sub("", raw_para).strip()
-        if not cleaned:
-            continue
-        paragraphs.append(InputRichBlockParagraph(text=html_to_rich_text(cleaned)))
-    return paragraphs
+@dataclass(frozen=True)
+class ComposedBlock:
+    """Single semantic digest block with optional attached visual `RichSection` ID."""
+
+    text: str
+    section_id: str | None = None
 
 
-def _append_divider_if_needed(blocks: list[InputRichBlockUnion]) -> None:
-    """Appends one `InputRichBlockDivider` unless `blocks` is empty or already ends with one."""
-    if blocks and not isinstance(blocks[-1], InputRichBlockDivider):
-        blocks.append(InputRichBlockDivider())
+@dataclass(frozen=True)
+class ComposedDigest:
+    """Structured digest submitted by the composer (zero regex markers or heuristics)."""
+
+    greeting: str
+    blocks: tuple[ComposedBlock, ...]
+    closing: str
 
 
-def strip_section_markers(composer_text: str) -> str:
-    """Removes `[[section:<id>]]` markers for clean plain/HTML preview persistence in DB."""
-    without_markers = _SECTION_MARKER_RE.sub("", composer_text)
-    without_inline = _INLINE_MARKER_RE.sub("", without_markers)
-    return re.sub(r"\n{3,}", "\n\n", without_inline).strip()
+def render_composed_digest_html(composed: ComposedDigest) -> str:
+    """Renders a clean Telegram HTML preview string from `ComposedDigest` for DB persistence."""
+    parts: list[str] = []
+    if composed.greeting.strip():
+        parts.append(composed.greeting.strip())
+    parts.extend(block.text.strip() for block in composed.blocks if block.text.strip())
+    if composed.closing.strip():
+        parts.append(composed.closing.strip())
+    return "\n\n".join(parts)
 
 
 def build_rich_digest(
-    composer_text: str,
+    composed: ComposedDigest,
     sections: Sequence[RichSection],
 ) -> InputRichMessage:
-    """Assembles composer prose, inline `RichSection`s, and thin dividers into `InputRichMessage`."""
+    """Deterministically assembles `ComposedDigest` and `RichSection`s into `InputRichMessage`."""
     section_map: dict[str, RichSection] = {sec.section_id: sec for sec in sections}
     placed_ids: set[str] = set()
-    blocks: list[InputRichBlockUnion] = []
-    after_section = False
+    out_blocks: list[InputRichBlockUnion] = []
 
-    cursor = 0
-    for match in _SECTION_MARKER_RE.finditer(composer_text):
-        before_paras = _text_chunk_to_paragraphs(composer_text[cursor : match.start()])
-        section_id = match.group(1)
-        section = section_map.get(section_id)
-        is_valid_section = section is not None and section_id not in placed_ids
-
-        if before_paras:
-            if after_section:
-                _append_divider_if_needed(blocks)
-            blocks.extend(before_paras)
-            after_section = False
-
-        if is_valid_section and section is not None:
-            if not before_paras and after_section:
-                _append_divider_if_needed(blocks)
-            blocks.extend(section.blocks)
-            placed_ids.add(section_id)
-            after_section = True
-        cursor = match.end()
-
-    trailing_paras = _text_chunk_to_paragraphs(composer_text[cursor:])
-    if trailing_paras:
-        if after_section:
-            _append_divider_if_needed(blocks)
-        blocks.extend(trailing_paras)
-
-    for section in sections:
-        if section.section_id not in placed_ids:
-            _append_divider_if_needed(blocks)
-            blocks.extend(section.blocks)
-            placed_ids.add(section.section_id)
-
-    if not blocks:
-        msg = "Cannot assemble InputRichMessage with zero blocks"
+    greeting = composed.greeting.strip()
+    closing = composed.closing.strip()
+    non_empty_blocks = [b for b in composed.blocks if b.text.strip()]
+    if not non_empty_blocks:
+        msg = "Cannot assemble InputRichMessage with zero content blocks"
         raise ValueError(msg)
 
-    return InputRichMessage(blocks=blocks)
+    closing_merged = False
+    last_idx = len(non_empty_blocks) - 1
+    for idx, item in enumerate(non_empty_blocks):
+        if idx > 0:
+            out_blocks.append(InputRichBlockDivider())
 
+        para_text = item.text.strip()
+        if idx == 0 and greeting:
+            para_text = f"{greeting}\n\n{para_text}"
+
+        sec = section_map.get(item.section_id) if item.section_id is not None else None
+        has_attached_section = sec is not None and item.section_id not in placed_ids
+
+        if idx == last_idx and closing and not has_attached_section:
+            para_text = f"{para_text}\n\n{closing}"
+            closing_merged = True
+
+        out_blocks.append(InputRichBlockParagraph(text=html_to_rich_text(para_text)))
+
+        if has_attached_section and sec is not None and item.section_id is not None:
+            out_blocks.extend(sec.blocks)
+            placed_ids.add(item.section_id)
+
+    for sec in sections:
+        if sec.section_id not in placed_ids:
+            out_blocks.append(InputRichBlockDivider())
+            out_blocks.extend(sec.blocks)
+            placed_ids.add(sec.section_id)
+
+    if closing and not closing_merged:
+        out_blocks.append(InputRichBlockParagraph(text=html_to_rich_text(closing)))
+
+    return InputRichMessage(blocks=out_blocks)
 
 def build_map_block(
     lat: float,
