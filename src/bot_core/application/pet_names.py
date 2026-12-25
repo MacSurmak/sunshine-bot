@@ -28,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import html
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -38,6 +38,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot_core.infrastructure.clients.embedder import EmbedderClient, EmbedderError
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
+    GENDER_LABELS,
+    NicknameSpace,
     NicknameSpaceStore,
     SamplerError,
     format_embedding_prompts,
@@ -47,6 +49,113 @@ type EmbedNotifyCallback = Callable[[int, str], Awaitable[None]]
 
 _PET_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[,;\n]+")
 _MAX_PET_WORD_LEN: Final[int] = 64
+KNOWN_PET_GENDERS: Final[frozenset[str]] = frozenset({"masc", "femn", "neut"})
+_MASC_SUFFIXES: Final[tuple[str, ...]] = (
+    "ий",
+    "ый",
+    "ой",
+    "чик",
+    "щик",
+    "ёнок",
+    "онок",
+    "енок",
+    "унок",
+    "ок",
+    "ёк",
+    "ик",
+    "ак",
+    "як",
+    "ун",
+    "ан",
+    "ян",
+    "он",
+    "ин",
+    "ец",
+    "ич",
+    "арь",
+    "тель",
+)
+_NEUT_SUFFIXES: Final[tuple[str, ...]] = (
+    "ышко",
+    "ушко",
+    "юшко",
+    "ишко",
+    "ечко",
+    "очко",
+    "ичко",
+    "ко",
+    "це",
+    "цо",
+    "ье",
+    "ие",
+    "мя",
+    "о",
+    "е",
+    "ё",
+)
+_FEMN_SUFFIXES: Final[tuple[str, ...]] = (
+    "ка",
+    "чка",
+    "ша",
+    "ня",
+    "ля",
+    "ся",
+    "тя",
+    "зя",
+    "дя",
+    "а",
+    "я",
+)
+_HARD_CONSONANTS: Final[str] = "бвгджзйклмнпрстфхцчшщ"
+
+
+def infer_russian_gender(word: str) -> str:
+    """Deterministically infers grammatical gender (`masc`, `femn`, `neut`, or `unknown`)."""
+    tokens = word.strip().lower().split()
+    head = tokens[-1].strip("«»\"'.,!?;:-") if tokens else ""
+    if not head:
+        return "unknown"
+    if head.endswith(_MASC_SUFFIXES):
+        return "masc"
+    if head.endswith(_NEUT_SUFFIXES):
+        return "neut"
+    if head.endswith(_FEMN_SUFFIXES):
+        return "femn"
+    return "masc" if head[-1] in _HARD_CONSONANTS else "unknown"
+
+
+def resolve_pet_name_gender(
+    word: str,
+    *,
+    explicit_gender: str | None = None,
+    space: NicknameSpace | None = None,
+) -> str:
+    """Resolves grammatical gender via explicit override -> `.npz` OpenCorpora -> Russian suffix."""
+    if explicit_gender is not None:
+        cleaned = explicit_gender.strip().lower()
+        if cleaned in KNOWN_PET_GENDERS:
+            return cleaned
+    lemma = word.strip().lower()
+    if space is not None:
+        idx = space.word_to_index.get(lemma)
+        if idx is not None:
+            label = GENDER_LABELS.get(int(space.gender[idx]), "none")
+            if label in KNOWN_PET_GENDERS:
+                return label
+    return infer_russian_gender(lemma)
+
+
+def _lookup_explicit_gender(word: str, genders: Mapping[str, str] | None) -> str | None:
+    if not genders:
+        return None
+    direct = genders.get(word)
+    if direct is not None:
+        return direct
+    lemma = word.strip().lower()
+    for key, val in genders.items():
+        if key.strip().lower() == lemma:
+            return val
+    return None
 
 
 def normalize_pet_words(raw_words: Sequence[str]) -> list[str]:
@@ -91,6 +200,7 @@ class PetNameSaveQueuedResult:
 @dataclass(frozen=True)
 class _EmbedJob:
     words: tuple[str, ...]
+    genders: tuple[str, ...]
     notify_chat_id: int | None
 
 
@@ -143,22 +253,38 @@ class PetNameEmbedWorker:
         self,
         words: Sequence[str],
         *,
+        genders: Mapping[str, str] | None = None,
         notify_chat_id: int | None = None,
     ) -> tuple[str, ...]:
         """Queues OOV words not yet in `.npz` or already pending; returns newly queued words."""
         if self._space_store is None or self._embedder is None:
             return ()
-        vocab = self._space_store.space.word_to_index
+        space = self._space_store.space
+        vocab = space.word_to_index
         to_queue: list[str] = []
+        to_queue_genders: list[str] = []
         for word in normalize_pet_words(words):
             lemma = word.lower()
             if lemma in vocab or lemma in self._pending:
                 continue
             self._pending.add(lemma)
             to_queue.append(word)
+            to_queue_genders.append(
+                resolve_pet_name_gender(
+                    word,
+                    explicit_gender=_lookup_explicit_gender(word, genders),
+                    space=space,
+                )
+            )
         if not to_queue:
             return ()
-        self._queue.put_nowait(_EmbedJob(words=tuple(to_queue), notify_chat_id=notify_chat_id))
+        self._queue.put_nowait(
+            _EmbedJob(
+                words=tuple(to_queue),
+                genders=tuple(to_queue_genders),
+                notify_chat_id=notify_chat_id,
+            )
+        )
         return tuple(to_queue)
 
     async def drain_for_tests(self) -> None:
@@ -171,15 +297,25 @@ class PetNameEmbedWorker:
         words = list(job.words)
         try:
             space = self._space_store.space
-            missing = [w for w in words if w.lower() not in space.word_to_index]
-            if not missing:
+            missing_pairs = [
+                (w, g)
+                for w, g in zip(words, job.genders, strict=True)
+                if w.lower() not in space.word_to_index
+            ]
+            if not missing_pairs:
                 return
+            missing = [w for w, _ in missing_pairs]
+            missing_genders = [g for _, g in missing_pairs]
             prompts = format_embedding_prompts(space, missing)
             raw_vectors = await self._embedder.embed_texts(
                 prompts,
                 expected_dim=int(space.mu.shape[0]),
             )
-            embedded_count = await self._space_store.append_words(missing, raw_vectors)
+            embedded_count = await self._space_store.append_words(
+                missing,
+                raw_vectors,
+                genders=missing_genders,
+            )
             logger.info(
                 "Background pet-name embedding finished: words={}, embedded_count={}",
                 missing,
@@ -221,12 +357,21 @@ async def save_pet_names_async(
     embed_worker: PetNameEmbedWorker | None,
     notify_chat_id: int | None = None,
     source: str = "manual",
+    genders: Mapping[str, str] | None = None,
 ) -> PetNameSaveQueuedResult:
     """Persists pet names immediately and schedules OOV vectorization in the background."""
     normalized = normalize_pet_words(words)
+    space = space_store.space if space_store is not None else None
+    resolved_genders: dict[str, str] = {}
     repo = SunshineRepository(session)
     for word in normalized:
-        await repo.add_pet_name(word=word, added_by=added_by, source=source)
+        gender = resolve_pet_name_gender(
+            word,
+            explicit_gender=_lookup_explicit_gender(word, genders),
+            space=space,
+        )
+        resolved_genders[word.lower()] = gender
+        await repo.add_pet_name(word=word, added_by=added_by, source=source, gender=gender)
     await session.commit()
 
     if space_store is None or embed_worker is None or not embed_worker.is_configured:
@@ -239,7 +384,11 @@ async def save_pet_names_async(
 
     vocab = space_store.space.word_to_index
     already = tuple(w for w in normalized if w.lower() in vocab)
-    queued = embed_worker.enqueue(normalized, notify_chat_id=notify_chat_id)
+    queued = embed_worker.enqueue(
+        normalized,
+        genders=resolved_genders,
+        notify_chat_id=notify_chat_id,
+    )
     if queued:
         status = "queued"
     elif len(already) == len(normalized):
@@ -262,12 +411,21 @@ async def save_and_embed_pet_names(
     space_store: NicknameSpaceStore | None,
     embedder: EmbedderClient | None,
     source: str = "manual",
+    genders: Mapping[str, str] | None = None,
 ) -> PetNameAddResult:
     """Persists pet names in DB and synchronously appends exact ABTT+PCA vectors for OOV words."""
     normalized = normalize_pet_words(words)
+    space = space_store.space if space_store is not None else None
+    resolved_genders: dict[str, str] = {}
     repo = SunshineRepository(session)
     for word in normalized:
-        await repo.add_pet_name(word=word, added_by=added_by, source=source)
+        gender = resolve_pet_name_gender(
+            word,
+            explicit_gender=_lookup_explicit_gender(word, genders),
+            space=space,
+        )
+        resolved_genders[word.lower()] = gender
+        await repo.add_pet_name(word=word, added_by=added_by, source=source, gender=gender)
     await session.commit()
 
     if space_store is None or embedder is None:
@@ -278,8 +436,8 @@ async def save_and_embed_pet_names(
             embed_error=None,
         )
 
-    space = space_store.space
-    missing = [w for w in normalized if w.lower() not in space.word_to_index]
+    live_space = space_store.space
+    missing = [w for w in normalized if w.lower() not in live_space.word_to_index]
     if not missing:
         return PetNameAddResult(
             added=tuple(normalized),
@@ -288,13 +446,18 @@ async def save_and_embed_pet_names(
             embed_error=None,
         )
 
+    missing_genders = [resolved_genders[w.lower()] for w in missing]
     try:
-        prompts = format_embedding_prompts(space, missing)
+        prompts = format_embedding_prompts(live_space, missing)
         raw_vectors = await embedder.embed_texts(
             prompts,
-            expected_dim=int(space.mu.shape[0]),
+            expected_dim=int(live_space.mu.shape[0]),
         )
-        embedded_count = await space_store.append_words(missing, raw_vectors)
+        embedded_count = await space_store.append_words(
+            missing,
+            raw_vectors,
+            genders=missing_genders,
+        )
     except (EmbedderError, SamplerError) as exc:
         logger.error("On-demand pet name embedding failed: {}", exc)
         return PetNameAddResult(

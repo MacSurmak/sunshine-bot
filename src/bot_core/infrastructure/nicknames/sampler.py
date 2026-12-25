@@ -59,6 +59,15 @@ GENDER_LABELS: Final[MappingProxyType[int, str]] = MappingProxyType(
         3: "none",
     }
 )
+GENDER_TO_CODE: Final[MappingProxyType[str, int]] = MappingProxyType(
+    {
+        "masc": 0,
+        "femn": 1,
+        "neut": 2,
+        "none": 3,
+        "unknown": 3,
+    }
+)
 NUMBER_LABELS: Final[MappingProxyType[int, str]] = MappingProxyType(
     {
         0: "sing",
@@ -653,6 +662,7 @@ def append_words_to_space_file(
     space: NicknameSpace,
     new_words: Sequence[str],
     raw_vectors: npt.NDArray[np.float32],
+    genders: Sequence[str] | None = None,
 ) -> NicknameSpace:
     """Projects raw OOV embeddings via `(raw - mu) @ w_pca` and appends them atomically to `.npz`."""
     if raw_vectors.ndim != _EXPECTED_VECTOR_NDIM or raw_vectors.shape[0] != len(new_words):
@@ -660,6 +670,9 @@ def append_words_to_space_file(
             f"raw_vectors shape {raw_vectors.shape} does not match "
             f"{len(new_words)} words"
         )
+        raise SamplerError(msg)
+    if genders is not None and len(genders) != len(new_words):
+        msg = f"genders length {len(genders)} does not match {len(new_words)} words"
         raise SamplerError(msg)
     if raw_vectors.shape[1] != space.mu.shape[0]:
         msg = (
@@ -670,6 +683,7 @@ def append_words_to_space_file(
 
     filtered_words: list[str] = []
     filtered_indices: list[int] = []
+    filtered_gender_codes: list[int] = []
     seen_new: set[str] = set()
     for idx, raw_word in enumerate(new_words):
         lemma = raw_word.strip().lower()
@@ -678,6 +692,8 @@ def append_words_to_space_file(
         seen_new.add(lemma)
         filtered_words.append(lemma)
         filtered_indices.append(idx)
+        raw_gender = genders[idx].strip().lower() if genders is not None else "unknown"
+        filtered_gender_codes.append(GENDER_TO_CODE.get(raw_gender, 3))
 
     if not filtered_words:
         return space
@@ -703,7 +719,7 @@ def append_words_to_space_file(
     added_words_arr = np.asarray(filtered_words, dtype=str)
     words = np.concatenate([space.words, added_words_arr])
     lemmas = np.concatenate([space.lemmas, added_words_arr])
-    gender = np.concatenate([space.gender, np.full(n_add, 3, dtype=np.int8)])
+    gender = np.concatenate([space.gender, np.asarray(filtered_gender_codes, dtype=np.int8)])
     number = np.concatenate([space.number, np.zeros(n_add, dtype=np.int8)])
     is_indeclinable = np.concatenate([space.is_indeclinable, np.zeros(n_add, dtype=np.bool_)])
     zipf = np.concatenate([space.zipf, np.full(n_add, _OOV_ZIPF, dtype=np.float32)])
@@ -775,6 +791,8 @@ class NicknameSpaceStore:
         self,
         words: Sequence[str],
         raw_vectors: npt.NDArray[np.float32],
+        *,
+        genders: Sequence[str] | None = None,
     ) -> int:
         """Atomically projects raw vectors, appends new words to `.npz`, and hot-swaps space."""
         async with self._lock:
@@ -785,6 +803,7 @@ class NicknameSpaceStore:
                 space=self._space,
                 new_words=words,
                 raw_vectors=raw_vectors,
+                genders=genders,
             )
             self._space = updated
             return int(updated.words.shape[0]) - before

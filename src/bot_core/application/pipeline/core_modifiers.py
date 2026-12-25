@@ -29,11 +29,13 @@ from __future__ import annotations
 import secrets
 from collections.abc import Sequence
 from datetime import UTC, datetime, time, timedelta
+from types import MappingProxyType
 from typing import Final
 
 from pydantic import BaseModel, Field
 
 from bot_core.application.city_telemetry import collect_unified_weather_context
+from bot_core.application.pet_names import KNOWN_PET_GENDERS, resolve_pet_name_gender
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
@@ -72,6 +74,13 @@ _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _MAX_SHORTLIST_CALLS: Final[int] = 4
 _NICKNAME_PROMPT_NAME: Final[str] = "subagent_nickname"
 _GET_NICKNAME_TOOL_NAME: Final[str] = "get_nickname_candidates"
+_GENDER_RU_LABELS: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "masc": "мужской род",
+        "femn": "женский род",
+        "neut": "средний род",
+    }
+)
 
 
 class _NicknameSubagentOutput(BaseModel):
@@ -176,16 +185,24 @@ def _publish_nickname_brief(
     raw_word: str,
     echo_instruction: str,
     summary_prefix: str,
+    gender: str = "unknown",
 ) -> str:
     """Publishes a normalized lowercase plain-text nickname brief (no bold, no capitalization)."""
     word = raw_word.strip().lower()
+    gender_ru = _GENDER_RU_LABELS.get(gender)
+    gender_clause = (
+        f" (грамматический род: {gender_ru} — обязательно согласуй с ним притяжательные "
+        "местоимения и прилагательные)"
+        if gender_ru is not None
+        else ""
+    )
     ctx.bus.publish(
         COMPOSER_BRIEFS,
         ComposerBrief(
             modifier_id=modifier_id,
             heading="Прозвище для обращения",
             body=(
-                f"Выбранное прозвище: «{word}».\n"
+                f"Выбранное прозвище: «{word}»{gender_clause}.\n"
                 "Вплети это обращение обычным шрифтом со строчной буквы "
                 "(без жирного выделения <b> и не с заглавной буквы) в первое приветственное "
                 f"{echo_instruction} (не придумывай и не меняй прозвище)."
@@ -203,6 +220,7 @@ async def _resolve_and_publish_pinned_nickname(
     *,
     modifier_id: str,
     echo_instruction: str,
+    space: NicknameSpace | None = None,
 ) -> bool:
     """Publishes an active pinned nickname brief without consuming `next` in dry-run mode."""
     if pinned_store is None:
@@ -213,12 +231,23 @@ async def _resolve_and_publish_pinned_nickname(
     )
     if pinned_word is None:
         return False
+    db_gender: str | None = None
+    async with ctx.session_factory() as session:
+        pet_record = await SunshineRepository(session).get_pet_name_by_lemma(pinned_word)
+        if pet_record is not None and pet_record.gender in KNOWN_PET_GENDERS:
+            db_gender = pet_record.gender
+    resolved_gender = resolve_pet_name_gender(
+        pinned_word,
+        explicit_gender=db_gender,
+        space=space,
+    )
     _publish_nickname_brief(
         ctx,
         modifier_id=modifier_id,
         raw_word=pinned_word,
         echo_instruction=echo_instruction,
         summary_prefix="закреплённое прозвище",
+        gender=resolved_gender,
     )
     return True
 
@@ -263,12 +292,17 @@ class NicknameModifier:
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
 
+    @property
+    def auto_provide(self) -> bool:
+        return False
+
     async def run(self, ctx: PipelineContext) -> None:
         if await _resolve_and_publish_pinned_nickname(
             ctx,
             self._pinned_store,
             modifier_id=self.id,
             echo_instruction="предложение и один раз естественно перекликнись с ним в тексте",
+            space=self._space,
         ):
             return
 
@@ -405,12 +439,16 @@ class NicknameModifier:
                 batches=tuple(batches),
             ),
         )
+        resolved_gender = resolve_pet_name_gender(display_word, space=self._space)
+        if resolved_gender == "unknown":
+            resolved_gender = resolve_pet_name_gender(base_word, space=self._space)
         _publish_nickname_brief(
             ctx,
             modifier_id=self.id,
             raw_word=display_word,
             echo_instruction="предложение и один раз естественно перекликнись с ним в тексте",
             summary_prefix="прозвище",
+            gender=resolved_gender,
         )
 
 
@@ -418,8 +456,21 @@ class NicknameModifier:
 class PetNameModifier:
     """Daytime/evening addressing modifier reusing a pinned/liked nickname or curated pet names."""
 
-    def __init__(self, *, pinned_store: PinnedNicknameStore | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        pinned_store: PinnedNicknameStore | None = None,
+        space: NicknameSpace | NicknameSpaceStore | None = None,
+    ) -> None:
         self._pinned_store = pinned_store
+        self._space_source = space
+        self._last_pet_lemma: str | None = None
+
+    @property
+    def _space(self) -> NicknameSpace | None:
+        if isinstance(self._space_source, NicknameSpaceStore):
+            return self._space_source.space
+        return self._space_source
 
     @property
     def id(self) -> str:
@@ -437,12 +488,17 @@ class PetNameModifier:
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
 
+    @property
+    def auto_provide(self) -> bool:
+        return False
+
     async def run(self, ctx: PipelineContext) -> None:
         if await _resolve_and_publish_pinned_nickname(
             ctx,
             self._pinned_store,
             modifier_id=self.id,
             echo_instruction="предложение и при желании мягко перекликнись с ним в тексте",
+            space=self._space,
         ):
             return
 
@@ -461,20 +517,44 @@ class PetNameModifier:
             pet_names = await repo.list_active_pet_names()
 
         chosen_word: str | None = None
+        chosen_gender: str | None = None
         if liked_today is not None and liked_today.display_word.strip():
             chosen_word = liked_today.display_word.strip()
         elif pet_names:
-            chosen_word = pet_names[secrets.randbelow(len(pet_names))].word.strip()
+            last_lemma = (
+                await self._pinned_store.get_last_pet_name()
+                if self._pinned_store is not None
+                else self._last_pet_lemma
+            )
+            pool = (
+                [item for item in pet_names if item.lemma != last_lemma]
+                if len(pet_names) > 1 and last_lemma is not None
+                else pet_names
+            )
+            active_pool = pool if pool else pet_names
+            chosen_item = active_pool[secrets.randbelow(len(active_pool))]
+            chosen_word = chosen_item.word.strip()
+            chosen_gender = chosen_item.gender
+            if not ctx.is_dry_run:
+                self._last_pet_lemma = chosen_item.lemma
+                if self._pinned_store is not None:
+                    await self._pinned_store.set_last_pet_name(chosen_item.lemma)
 
         if not chosen_word:
             return
 
+        resolved_gender = resolve_pet_name_gender(
+            chosen_word,
+            explicit_gender=chosen_gender,
+            space=self._space,
+        )
         _publish_nickname_brief(
             ctx,
             modifier_id=self.id,
             raw_word=chosen_word,
             echo_instruction="предложение и при желании мягко перекликнись с ним в тексте",
             summary_prefix="домашнее прозвище",
+            gender=resolved_gender,
         )
 
 
@@ -496,6 +576,10 @@ class SavedPlacesModifier:
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
+
+    @property
+    def auto_provide(self) -> bool:
+        return True
 
     async def run(self, ctx: PipelineContext) -> None:
         async with ctx.session_factory() as session:
@@ -534,10 +618,18 @@ class NotesModifier:
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
 
+    @property
+    def auto_provide(self) -> bool:
+        return False
+
     async def run(self, ctx: PipelineContext) -> None:
         async with ctx.session_factory() as session:
             repo = SunshineRepository(session)
-            notes = await repo.list_relevant_notes(ref_date=ctx.local_today, horizon_days=2)
+            notes = await repo.list_relevant_notes(
+                ref_date=ctx.local_today,
+                horizon_days=2,
+                now_local_time=ctx.reference_local_dt.time(),
+            )
         if not notes:
             return
         ctx.bus.publish(
@@ -583,6 +675,10 @@ class WeatherModifier:
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return (GEO_TARGETS,)
+
+    @property
+    def auto_provide(self) -> bool:
+        return False
 
     async def run(self, ctx: PipelineContext) -> None:
         targets = ctx.bus.get(GEO_TARGETS)

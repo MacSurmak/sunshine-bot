@@ -1194,7 +1194,7 @@ async def test_scheduled_morning_digest_broadcasts_identical_rich_message_with_i
     planned_morning = PlannedDigest(
         index=0,
         run_at=datetime(2026, 12, 23, 9, 0, tzinfo=test_settings.tz),
-        modifier_ids=("nickname", "weather_today", "notes"),
+        modifier_ids=("nickname", "weather_today", "notes", "immich_memory"),
     )
     await service.run_planned_digest(planned_morning)
 

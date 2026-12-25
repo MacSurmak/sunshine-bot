@@ -225,6 +225,14 @@ def _build_admin_tools() -> list[ToolSchema]:
                     "items": {"type": "string"},
                     "description": "Список прозвищ в начальной форме (именительный падеж).",
                 },
+                "genders": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string", "enum": ["masc", "femn", "neut"]},
+                    "description": (
+                        "Необязательный словарь грамматического рода для слов из words "
+                        "(masc — мужской, femn — женский, neut — средний)."
+                    ),
+                },
             },
             required=["words"],
         ),
@@ -659,6 +667,16 @@ class ChatAgentService:
         words = normalize_pet_words([item for item in raw_words if isinstance(item, str)])
         if not words:
             return {"error": "words list is empty"}
+        raw_genders = args.get("genders")
+        genders: dict[str, str] | None = (
+            {
+                k: v
+                for k, v in raw_genders.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+            if isinstance(raw_genders, dict)
+            else None
+        )
 
         if self._embed_worker is not None:
             queued_result = await save_pet_names_async(
@@ -668,6 +686,7 @@ class ChatAgentService:
                 space_store=self._space_store,
                 embed_worker=self._embed_worker,
                 notify_chat_id=user.telegram_id,
+                genders=genders,
             )
             return {
                 "status": "ok",
@@ -683,6 +702,7 @@ class ChatAgentService:
             session=session,
             space_store=self._space_store,
             embedder=self._embedder,
+            genders=genders,
         )
         payload: dict[str, JsonValue] = {
             "status": "ok",

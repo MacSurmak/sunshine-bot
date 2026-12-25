@@ -142,6 +142,11 @@ class ModifierAdapter[CtxT: PipelineRunContext](Protocol):
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         """Typed channels this modifier reads from upstream producers."""
 
+    @property
+    @abstractmethod
+    def auto_provide(self) -> bool:
+        """Whether `ModifierRegistry.resolve` may auto-pull this foundation provider."""
+
     @abstractmethod
     async def run(self, ctx: CtxT) -> None:
         """Executes modifier logic and publishes resulting artifacts to `ctx.bus`."""

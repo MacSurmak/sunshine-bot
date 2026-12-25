@@ -154,4 +154,5 @@ class PetName(TimestampMixin, Base):
     lemma: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     added_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
     source: Mapped[str] = mapped_column(String(16), default="manual", nullable=False)
+    gender: Mapped[str] = mapped_column(String(8), default="unknown", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)

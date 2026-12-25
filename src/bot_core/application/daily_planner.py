@@ -243,6 +243,36 @@ def _place_required_modifiers(
                 usage[mod_id] += 1
 
 
+def _pick_optional_for_slot(
+    *,
+    idx: int,
+    count: int,
+    remaining_budget: int,
+    active_policies: dict[str, DigestModifierPolicy],
+    buckets: list[list[str]],
+    usage: dict[str, int],
+    recent_set: frozenset[str],
+    require_positive_cost: bool = False,
+) -> int | None:
+    eligible: list[tuple[str, float]] = []
+    for mod_id, policy in active_policies.items():
+        if policy.required or mod_id in buckets[idx] or usage[mod_id] >= policy.max_per_day:
+            continue
+        if not _placement_matches(policy.placement, index=idx, total=count):
+            continue
+        if require_positive_cost and policy.slot_cost <= 0:
+            continue
+        if policy.slot_cost > remaining_budget:
+            continue
+        eligible.append((mod_id, _effective_weight(mod_id, policy, recent_set)))
+    if not eligible:
+        return None
+    chosen = _weighted_pick(eligible)
+    buckets[idx].append(chosen)
+    usage[chosen] += 1
+    return active_policies[chosen].slot_cost
+
+
 def _fill_optional_modifiers(
     *,
     count: int,
@@ -252,32 +282,75 @@ def _fill_optional_modifiers(
     per_msg_bounds: tuple[int, int],
     recent_set: frozenset[str],
 ) -> None:
-    """Fills remaining per-message content budgets using weighted random draw."""
+    """Two-pass weighted allocation: guarantees every empty slot gets 1 topic before filling extras."""
     lo_mods, hi_mods = per_msg_bounds
+    targets = [_rand_inclusive(lo_mods, hi_mods) for _ in range(count)]
+
+    # Pass 1: prevent starvation of later slots by giving every zero-cost slot one content topic first.
     for idx in range(count):
-        target_cost = _rand_inclusive(lo_mods, hi_mods)
         current_cost = sum(active_policies[m].slot_cost for m in buckets[idx])
-        while current_cost < target_cost:
-            remaining_budget = target_cost - current_cost
-            eligible: list[tuple[str, float]] = []
-            for mod_id, policy in active_policies.items():
-                if policy.required:
-                    continue
-                if mod_id in buckets[idx]:
-                    continue
-                if usage[mod_id] >= policy.max_per_day:
-                    continue
-                if not _placement_matches(policy.placement, index=idx, total=count):
-                    continue
-                if policy.slot_cost > remaining_budget:
-                    continue
-                eligible.append((mod_id, _effective_weight(mod_id, policy, recent_set)))
-            if not eligible:
+        if current_cost == 0 and targets[idx] > 0:
+            _pick_optional_for_slot(
+                idx=idx,
+                count=count,
+                remaining_budget=targets[idx],
+                active_policies=active_policies,
+                buckets=buckets,
+                usage=usage,
+                recent_set=recent_set,
+                require_positive_cost=True,
+            )
+
+    # Pass 2: top up remaining per-message budgets in slot order.
+    for idx in range(count):
+        current_cost = sum(active_policies[m].slot_cost for m in buckets[idx])
+        while current_cost < targets[idx]:
+            added_cost = _pick_optional_for_slot(
+                idx=idx,
+                count=count,
+                remaining_budget=targets[idx] - current_cost,
+                active_policies=active_policies,
+                buckets=buckets,
+                usage=usage,
+                recent_set=recent_set,
+            )
+            if added_cost is None:
                 break
-            chosen = _weighted_pick(eligible)
-            buckets[idx].append(chosen)
-            usage[chosen] += 1
-            current_cost += active_policies[chosen].slot_cost
+            current_cost += added_cost
+
+
+def _max_content_slot_capacity(
+    active_policies: dict[str, DigestModifierPolicy],
+    *,
+    allow_first_placement: bool,
+) -> int | None:
+    """Returns max slots that can carry >= 1 positive-cost modifier, or None if all cost 0."""
+    has_positive = any(p.slot_cost > 0 for p in active_policies.values())
+    if not has_positive:
+        return None
+    first_covered = False
+    last_covered = False
+    extra_required_slots = 0
+    optional_slots = 0
+    for policy in active_policies.values():
+        if policy.slot_cost <= 0:
+            continue
+        if not policy.required:
+            optional_slots += policy.max_per_day
+            continue
+        if policy.placement == ModifierPlacement.FIRST and allow_first_placement:
+            first_covered = True
+        elif policy.placement == ModifierPlacement.LAST:
+            last_covered = True
+        elif policy.placement == ModifierPlacement.FIRST_AND_LAST:
+            if allow_first_placement:
+                first_covered = True
+            last_covered = True
+        elif policy.placement == ModifierPlacement.ANY:
+            extra_required_slots += policy.max_per_day
+        elif policy.placement == ModifierPlacement.AFTER_FIRST:
+            return None
+    return int(first_covered) + int(last_covered) + extra_required_slots + optional_slots
 
 
 def _resolve_plan_count(
@@ -286,11 +359,14 @@ def _resolve_plan_count(
     start_min: int,
     end_min: int,
     count_override: int | None,
+    content_capacity: int | None = None,
 ) -> int:
     lo_count, hi_count = settings.daily_count_bounds
     max_feasible = 1 + max(0, (end_min - start_min) // settings.min_gap_minutes)
     if count_override is not None:
         return min(count_override, max_feasible)
+    if content_capacity is not None and content_capacity > 0:
+        max_feasible = min(max_feasible, content_capacity)
     return _rand_inclusive(min(lo_count, max_feasible), min(hi_count, max_feasible))
 
 
@@ -316,11 +392,24 @@ def build_daily_plan(
     if start_min > end_min:
         return DailyPlan(plan_date=plan_date, entries=())
 
+    active_policies: dict[str, DigestModifierPolicy] = {}
+    for mod_id, policy in settings.modifiers.items():
+        if mod_id not in registered_ids:
+            continue
+        if not allow_first_placement and policy.placement == ModifierPlacement.FIRST:
+            continue
+        active_policies[mod_id] = policy
+
+    content_capacity = _max_content_slot_capacity(
+        active_policies,
+        allow_first_placement=allow_first_placement,
+    )
     count = _resolve_plan_count(
         settings=settings,
         start_min=start_min,
         end_min=end_min,
         count_override=count_override,
+        content_capacity=content_capacity,
     )
     if count <= 0:
         return DailyPlan(plan_date=plan_date, entries=())
@@ -334,14 +423,6 @@ def build_daily_plan(
         anchor_end=True,
         edge_jitter=settings.edge_jitter_minutes,
     )
-
-    active_policies: dict[str, DigestModifierPolicy] = {}
-    for mod_id, policy in settings.modifiers.items():
-        if mod_id not in registered_ids:
-            continue
-        if not allow_first_placement and policy.placement == ModifierPlacement.FIRST:
-            continue
-        active_policies[mod_id] = policy
 
     buckets: list[list[str]] = [[] for _ in range(count)]
     usage: dict[str, int] = {mod_id: 0 for mod_id in active_policies}

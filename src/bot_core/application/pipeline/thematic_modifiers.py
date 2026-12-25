@@ -39,6 +39,7 @@ import secrets
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 from typing import Final
 
 from loguru import logger
@@ -106,6 +107,20 @@ _WORLD_CITY_MAP_ZOOM: Final[int] = 10
 _MAX_DAY_CANDIDATES: Final[int] = 12
 _MAX_CAROUSEL_PHOTOS: Final[int] = 5
 _DHASH_MIN_HAMMING: Final[int] = 10
+_SCENE_TYPE_GUIDANCE: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "couple_or_shared": "совместный момент пары",
+        "solo_portrait": (
+            "сольный портрет или селфи (пиши именно об этом кадре и её образе/моменте, "
+            "не выдумывай совместный вечер или прогулку вдвоём)"
+        ),
+        "place_without_people": (
+            "пейзаж или место без людей в кадре (опирайся на атмосферу места и маршрута, "
+            "не выдумывай отсутствующих людей)"
+        ),
+        "mixed": "разнородные кадры дня (ориентируйся строго на описание конкретных кадров)",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -316,6 +331,10 @@ class WorldCityModifier:
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
 
+    @property
+    def auto_provide(self) -> bool:
+        return False
+
     async def run(self, ctx: PipelineContext) -> None:
         history_zones: set[ClimateZone] = set(self._recent_zones)
         for zone_raw in ctx.history.values_for("world_city_zone", limit=_RECENT_ZONES_WINDOW):
@@ -361,7 +380,9 @@ class WorldCityModifier:
             f"Население: ~{city.population:,}\n"
             f"Высота над уровнем моря: {city.elevation_m} м\n"
             f"Климатический пояс: {zone.value}\n"
-            "Собери достоверную географическую и региональную справку и вызови `submit_result`."
+            "Собери достоверную и живую справку о стране, территории, самом населённом пункте, "
+            "его истории, культуре, традициях и жизни людей (природу и климат дай кратко как фон) "
+            "и вызови `submit_result`."
         )
         result = await ctx.subagent.run(
             spec,
@@ -488,6 +509,10 @@ class ImmichMemoryModifier:
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
+
+    @property
+    def auto_provide(self) -> bool:
+        return False
 
     async def _resolve_day_route(
         self,
@@ -779,6 +804,8 @@ class ImmichMemoryModifier:
             meta_lines.append(day_route)
         if hist_weather is not None:
             meta_lines.append(f"Погода в день съёмки: {hist_weather.to_russian_summary()}")
+        scene_note = _SCENE_TYPE_GUIDANCE.get(vision.scene_type, _SCENE_TYPE_GUIDANCE["mixed"])
+        meta_lines.append(f"Тип сцены на фото: {scene_note}")
         meta_lines.append(f"Описание дня и кадров ({len(media_assets)} фото): {vision.day_narrative_brief}")
         if vision.notable_details:
             meta_lines.append("Детали: " + "; ".join(vision.notable_details))
@@ -817,6 +844,10 @@ class EarthNewsModifier:
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
+
+    @property
+    def auto_provide(self) -> bool:
+        return False
 
     async def run(self, ctx: PipelineContext) -> None:
         excluded_dois = ctx.history.values_for(
@@ -927,6 +958,10 @@ class ThisDayInHistoryModifier:
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return ()
+
+    @property
+    def auto_provide(self) -> bool:
+        return False
 
     async def run(self, ctx: PipelineContext) -> None:
         month_ru = MONTHS_GENITIVE_RU[ctx.local_today.month - 1]

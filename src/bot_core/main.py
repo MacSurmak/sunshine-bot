@@ -245,7 +245,7 @@ def _build_modifier_registry(
         [
             SavedPlacesModifier(),
             NotesModifier(),
-            PetNameModifier(pinned_store=pinned_store),
+            PetNameModifier(pinned_store=pinned_store, space=nickname_space_store),
             WeatherModifier(
                 forecast_tomorrow=False,
                 weather_client=openweather_client,

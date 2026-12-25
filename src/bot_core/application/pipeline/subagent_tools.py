@@ -23,7 +23,7 @@ Extension Point:
 from __future__ import annotations
 
 from datetime import date, timedelta
-from typing import Final
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -63,6 +63,9 @@ class ImmichMemorySubagentOutput(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    scene_type: Literal["couple_or_shared", "solo_portrait", "place_without_people", "mixed"] = (
+        Field(default="mixed")
+    )
     place_title: str = Field(min_length=1)
     day_narrative_brief: str = Field(min_length=30)
     photo_captions: tuple[str, ...] = Field(min_length=1, max_length=5)

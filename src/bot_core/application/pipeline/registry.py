@@ -83,19 +83,15 @@ class ModifierRegistry:
                 seen.add(mod_id)
                 resolved.append(adapter)
 
-        produced_keys: set[ArtifactKey[ArtifactPayload]] = {
-            key for adapter in resolved for key in adapter.produces
-        }
         consumed_keys: set[ArtifactKey[ArtifactPayload]] = {
             key for adapter in resolved for key in adapter.consumes
         }
-        missing_keys = consumed_keys - produced_keys
-        if missing_keys:
+        if consumed_keys:
             extras: list[ModifierAdapter[PipelineContext]] = []
             for candidate in self._adapters.values():
-                if candidate.id in seen or candidate.consumes:
+                if candidate.id in seen or candidate.consumes or not candidate.auto_provide:
                     continue
-                if any(key in missing_keys for key in candidate.produces):
+                if any(key in consumed_keys for key in candidate.produces):
                     seen.add(candidate.id)
                     extras.append(candidate)
             resolved = extras + resolved

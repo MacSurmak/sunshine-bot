@@ -222,10 +222,11 @@ class SunshineRepository:
         ref_date: date,
         horizon_days: int = 2,
         now_utc: datetime | None = None,
+        now_local_time: time | None = None,
     ) -> list[ContextNote]:
         """Returns undone, unexpired notes relevant to today or upcoming within `horizon_days`."""
         effective_now = now_utc if now_utc is not None else datetime.now(tz=UTC)
-        min_date = ref_date - timedelta(days=1)
+        min_date = ref_date
         max_date = ref_date + timedelta(days=horizon_days)
         stmt = (
             select(ContextNote)
@@ -243,7 +244,18 @@ class SunshineRepository:
             .order_by(ContextNote.event_date.asc().nulls_last(), ContextNote.id.asc())
         )
         result = await self._session.execute(stmt)
-        return list(result.scalars().all())
+        notes = list(result.scalars().all())
+        if now_local_time is None:
+            return notes
+        return [
+            note
+            for note in notes
+            if not (
+                note.event_date == ref_date
+                and note.event_time is not None
+                and note.event_time < now_local_time
+            )
+        ]
 
     async def list_all_active_notes(self, *, limit: int = 20) -> list[ContextNote]:
         """Returns all active (undone) notes for admin inspection."""
@@ -410,6 +422,7 @@ class SunshineRepository:
         word: str,
         added_by: int,
         source: str = "manual",
+        gender: str = "unknown",
     ) -> tuple[PetName, bool]:
         """Adds or reactivates a pet name idempotently, returning `(record, created)`."""
         cleaned = word.strip()
@@ -419,6 +432,8 @@ class SunshineRepository:
         if existing is not None:
             existing.word = cleaned
             existing.is_active = True
+            if gender != "unknown":
+                existing.gender = gender
             await self._session.flush()
             return existing, False
         record = PetName(
@@ -426,6 +441,7 @@ class SunshineRepository:
             lemma=lemma,
             added_by=added_by,
             source=source,
+            gender=gender,
             is_active=True,
         )
         self._session.add(record)

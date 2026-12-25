@@ -22,6 +22,7 @@ from redis.asyncio import Redis
 
 _NEXT_KEY: Final[str] = "sunshine:pinned_nickname:next"
 _DATE_KEY_PREFIX: Final[str] = "sunshine:pinned_nickname:date:"
+_LAST_PET_NAME_KEY: Final[str] = "sunshine:last_pet_name"
 _NEXT_TTL_SEC: Final[int] = 48 * 3600
 _DATE_TTL_SEC: Final[int] = 14 * 24 * 3600
 _SUMMARY_HORIZON_DAYS: Final[int] = 7
@@ -114,6 +115,18 @@ class PinnedNicknameStore:
             return 0
         deleted = await self._redis.delete(*keys)
         return int(deleted)
+
+    async def get_last_pet_name(self) -> str | None:
+        """Returns the lowercase lemma of the most recently used pet name, or None."""
+        raw = await self._redis.get(_LAST_PET_NAME_KEY)
+        word = _decode_redis_text(raw)
+        return word.lower() if word is not None else None
+
+    async def set_last_pet_name(self, lemma: str) -> None:
+        """Records the most recently used pet name lemma to avoid back-to-back repeats."""
+        cleaned = lemma.strip().lower()
+        if cleaned:
+            await self._redis.set(_LAST_PET_NAME_KEY, cleaned, ex=_NEXT_TTL_SEC)
 
     async def get_summary(self, today: date) -> dict[str, str]:
         """Returns a human-readable map of active pins (`next` and upcoming 7 days)."""

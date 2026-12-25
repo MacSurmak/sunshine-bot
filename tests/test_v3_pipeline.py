@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import itertools
 import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -47,6 +48,7 @@ from bot_core.application.digest_trace import (
     ProgressCallback,
     format_admin_trace_html,
 )
+from bot_core.application.pet_names import infer_russian_gender, resolve_pet_name_gender
 from bot_core.application.pipeline import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
@@ -140,9 +142,11 @@ from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
+    GENDER_LABELS,
     NicknameSpace,
     NicknameSpaceStore,
     SamplerError,
+    append_words_to_space_file,
     format_embedding_prompts,
     load_nickname_space,
     project_raw_embeddings,
@@ -190,6 +194,10 @@ class _ProducerMod:
     @property
     def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
         return self._consumes
+
+    @property
+    def auto_provide(self) -> bool:
+        return False
 
     async def run(self, ctx: PipelineContext) -> None:
         self._log.append(self._id)
@@ -1527,6 +1535,7 @@ def test_daily_planner_first_and_last_placement_places_notes_in_both_edge_slots(
                 max_per_day=2,
             ),
             "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.0),
+            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.0),
         },
         space_path="data/nicknames_space.npz",
         taste_count=15,
@@ -1558,3 +1567,212 @@ def test_daily_planner_first_and_last_placement_places_notes_in_both_edge_slots(
     assert len(midday_plan.entries) == 3
     assert "notes" not in midday_plan.entries[0].modifier_ids
     assert "notes" in midday_plan.entries[-1].modifier_ids
+
+
+def test_registry_resolve_auto_pulls_only_foundation_saved_places() -> None:
+    """ModifierRegistry.resolve auto-pulls only auto_provide foundation providers (never world_city/immich)."""
+    weather = WeatherModifier(forecast_tomorrow=False, weather_client=MagicMock())
+    world = WorldCityModifier(world_cities=MagicMock())
+    immich = ImmichMemoryModifier(immich_client=MagicMock(), album_id="alb-1")
+    saved = SavedPlacesModifier()
+    reg = ModifierRegistry([saved, world, immich, weather])
+
+    resolved_weather_only = [m.id for m in reg.resolve(["weather_today"])]
+    assert resolved_weather_only == ["saved_places", "weather_today"]
+
+    resolved_with_world = [m.id for m in reg.resolve(["weather_today", "world_city"])]
+    assert resolved_with_world == ["saved_places", "weather_today", "world_city"]
+
+    resolved_world_only = [m.id for m in reg.resolve(["world_city"])]
+    assert resolved_world_only == ["world_city"]
+
+
+def test_daily_planner_prevents_empty_slots_and_caps_by_content_capacity() -> None:
+    """Two-pass allocation guarantees every slot has content and caps count when optional pool is small."""
+    full_settings = DigestSettings(
+        window="09:00-22:00",
+        daily_count="6",
+        min_gap_minutes=90,
+        edge_jitter_minutes=30,
+        modifiers_per_message="1-2",
+        modifiers={
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=0),
+            "pet_name": DigestModifierPolicy(placement=ModifierPlacement.AFTER_FIRST, required=True, slot_cost=0),
+            "notes": DigestModifierPolicy(placement=ModifierPlacement.FIRST_AND_LAST, required=True, max_per_day=2, slot_cost=0),
+            "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=1),
+            "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, required=True, slot_cost=1),
+            "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, slot_cost=1),
+            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, slot_cost=1),
+            "earth_news": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, slot_cost=1),
+            "this_day_in_history": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, slot_cost=1),
+        },
+        space_path="data/nicknames_space.npz",
+        taste_count=15,
+        explore_count=15,
+        history_context_days=12,
+    )
+    reg = frozenset(full_settings.modifiers.keys())
+    for _ in range(25):
+        plan = build_daily_plan(
+            plan_date=date(2026, 12, 25),
+            tz=ZoneInfo("Europe/Moscow"),
+            settings=full_settings,
+            registered_ids=reg,
+        )
+        assert len(plan.entries) == 6
+        for entry in plan.entries:
+            slot_cost = sum(full_settings.modifiers[m].slot_cost for m in entry.modifier_ids)
+            assert slot_cost >= 1, f"Empty content slot detected: {entry.modifier_ids}"
+
+    # When only 2 optional modifiers are registered, count is capped at 1 (first) + 1 (last) + 2 = 4.
+    small_reg = frozenset(
+        {"nickname", "pet_name", "notes", "weather_today", "weather_tomorrow", "immich_memory", "world_city"}
+    )
+    capped = build_daily_plan(
+        plan_date=date(2026, 12, 25),
+        tz=ZoneInfo("Europe/Moscow"),
+        settings=full_settings,
+        registered_ids=small_reg,
+    )
+    assert len(capped.entries) == 4
+
+
+def test_pet_name_gender_inference_and_npz_storage(tmp_path: Path) -> None:
+    """Automatic gender resolution classifies Russian OOV pet names and persists real gender codes in .npz."""
+    assert infer_russian_gender("пусяндрий") == "masc"
+    assert infer_russian_gender("котик") == "masc"
+    assert infer_russian_gender("муся") == "femn"
+    assert infer_russian_gender("кнопа") == "femn"
+    assert infer_russian_gender("солнышко") == "neut"
+    assert resolve_pet_name_gender("пусяндрий") == "masc"
+    assert resolve_pet_name_gender("пусяндрий", explicit_gender="femn") == "femn"
+
+    space_path = tmp_path / "space.npz"
+    rng = np.random.default_rng(7)
+    raw_e = rng.standard_normal((12, 4)).astype(np.float32)
+    raw_e /= np.linalg.norm(raw_e, axis=1, keepdims=True)
+    np.savez(
+        space_path,
+        words=np.asarray([f"слово{i}" for i in range(12)], dtype=str),
+        lemmas=np.asarray([f"слово{i}" for i in range(12)], dtype=str),
+        gender=np.full(12, 1, dtype=np.int8),
+        number=np.zeros(12, dtype=np.int8),
+        is_indeclinable=np.zeros(12, dtype=np.bool_),
+        zipf=np.full(12, 4.0, dtype=np.float16),
+        E=raw_e.astype(np.float16),
+        r_k=np.full(12, 0.2, dtype=np.float32),
+        b_init=np.zeros(12, dtype=np.float32),
+        mu=np.zeros(4, dtype=np.float32),
+        w_pca=np.eye(4, dtype=np.float32),
+        meta_json=np.asarray('{"csls_k": 5, "instruction_template": "word: {word}"}'),
+    )
+    space = load_nickname_space(space_path)
+    updated = append_words_to_space_file(
+        path=space_path,
+        space=space,
+        new_words=["пусяндрий", "муся", "солнышко"],
+        raw_vectors=np.eye(4, dtype=np.float32)[:3],
+        genders=["masc", "femn", "neut"],
+    )
+    assert GENDER_LABELS[int(updated.gender[updated.word_to_index["пусяндрий"]])] == "masc"
+    assert GENDER_LABELS[int(updated.gender[updated.word_to_index["муся"]])] == "femn"
+    assert GENDER_LABELS[int(updated.gender[updated.word_to_index["солнышко"]])] == "neut"
+
+
+@pytest.mark.asyncio
+async def test_notes_exclude_past_dates_and_past_today_times(db_manager: DatabaseManager) -> None:
+    """list_relevant_notes excludes yesterday's notes and today's notes whose event_time has already passed."""
+    today = date(2026, 12, 25)
+    async with db_manager.session_factory() as session:
+        repo = SunshineRepository(session)
+        await repo.create_note(
+            author_telegram_id=1,
+            raw_text="вчерашнее",
+            summary="Вчерашняя задача",
+            event_date=date(2026, 12, 24),
+            event_time=time(21, 0),
+            expires_at=None,
+        )
+        await repo.create_note(
+            author_telegram_id=1,
+            raw_text="утреннее сегодня",
+            summary="Утренняя задача",
+            event_date=today,
+            event_time=time(9, 0),
+            expires_at=None,
+        )
+        n_evening = await repo.create_note(
+            author_telegram_id=1,
+            raw_text="вечернее сегодня",
+            summary="Вечерняя задача",
+            event_date=today,
+            event_time=time(19, 30),
+            expires_at=None,
+        )
+        n_tomorrow = await repo.create_note(
+            author_telegram_id=1,
+            raw_text="завтрашнее",
+            summary="Поездка в Абрамцево",
+            event_date=date(2026, 12, 26),
+            event_time=time(10, 0),
+            expires_at=None,
+        )
+        await session.commit()
+
+        relevant = await repo.list_relevant_notes(
+            ref_date=today,
+            horizon_days=2,
+            now_local_time=time(12, 0),
+        )
+        assert [n.id for n in relevant] == [n_evening.id, n_tomorrow.id]
+
+
+@pytest.mark.asyncio
+async def test_pet_name_modifier_avoids_back_to_back_repeats_and_emits_gender(
+    db_manager: DatabaseManager,
+) -> None:
+    """PetNameModifier avoids repeating the previous pet name and passes grammatical gender to composer."""
+    async with db_manager.session_factory() as session:
+        repo = SunshineRepository(session)
+        await repo.add_pet_name(word="пусяндрий", added_by=1, gender="masc")
+        await repo.add_pet_name(word="муся", added_by=1, gender="femn")
+        await session.commit()
+
+    mod = PetNameModifier()
+    chosen_sequence: list[str] = []
+    for _ in range(4):
+        ctx = PipelineContext(
+            slot_id="plan_2",
+            slot_label="Дневной",
+            reference_local_dt=datetime(2026, 12, 25, 13, 0, tzinfo=ZoneInfo("Europe/Moscow")),
+            bus=ArtifactBus(),
+            subagent=MagicMock(spec=SubagentRunner),
+            history=parse_digest_history([]),
+            session_factory=db_manager.session_factory,
+        )
+        await mod.run(ctx)
+        briefs = ctx.bus.get(COMPOSER_BRIEFS)
+        assert len(briefs) == 1
+        body = briefs[0].body
+        if "«пусяндрий»" in body:
+            assert "мужской род" in body
+            chosen_sequence.append("пусяндрий")
+        else:
+            assert "«муся»" in body
+            assert "женский род" in body
+            chosen_sequence.append("муся")
+
+    for prev_w, next_w in itertools.pairwise(chosen_sequence):
+        assert prev_w != next_w
+
+
+def test_immich_subagent_output_accepts_scene_type() -> None:
+    """ImmichMemorySubagentOutput validates explicit scene_type values."""
+    out = ImmichMemorySubagentOutput(
+        scene_type="solo_portrait",
+        place_title="Москва",
+        day_narrative_brief="Один бытовой кадр в помещении с мягким дневным светом.",
+        photo_captions=("Спокойный портрет днём",),
+        notable_details=("Мягкий свет",),
+    )
+    assert out.scene_type == "solo_portrait"
