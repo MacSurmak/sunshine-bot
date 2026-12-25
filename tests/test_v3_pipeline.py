@@ -7,7 +7,7 @@ import io
 import itertools
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -103,6 +103,7 @@ from bot_core.application.pipeline.subagent_tools import (
     HistorySubagentOutput,
     ImmichMemorySubagentOutput,
     WorldCitySubagentOutput,
+    make_searxng_search_tool,
 )
 from bot_core.application.pipeline.thematic_modifiers import (
     EarthNewsModifier,
@@ -1776,3 +1777,81 @@ def test_immich_subagent_output_accepts_scene_type() -> None:
         notable_details=("Мягкий свет",),
     )
     assert out.scene_type == "solo_portrait"
+
+
+@pytest.mark.asyncio
+async def test_subagent_runner_forces_submit_only_on_final_step(tmp_path: Path) -> None:
+    """On the final step (`step == max_steps`), SubagentRunner hides research tools and exposes only submit_result."""
+    prompts_dir = tmp_path / "prompts_final_step"
+    prompts_dir.mkdir()
+    (prompts_dir / "sub_final.md").write_text("System", encoding="utf-8")
+
+    class _Out(BaseModel):
+        value: str = Field(min_length=1)
+
+    seen_tool_names_by_step: list[tuple[str, ...]] = []
+
+    async def fake_complete(
+        messages: Sequence[ChatMessage],
+        *,
+        tools: Sequence[ToolSchema] | None = None,
+    ) -> LlmResponse:
+        del messages
+        step_names: list[str] = []
+        for t in tools or ():
+            fn = t.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                step_names.append(str(fn["name"]))
+        names = tuple(step_names)
+        seen_tool_names_by_step.append(names)
+        if len(seen_tool_names_by_step) == 1:
+            return LlmResponse(
+                content="",
+                tool_calls=(LlmToolCall("c1", "search_web", {"query": "test"}, "{}"),),
+                finish_reason="tool_calls",
+            )
+        return LlmResponse(
+            content="",
+            tool_calls=(LlmToolCall("c2", "submit_result", {"value": "done"}, "{}"),),
+            finish_reason="tool_calls",
+        )
+
+    mock_llm = MagicMock(spec=OpenWebUiClient)
+    mock_llm.complete = AsyncMock(side_effect=fake_complete)
+    runner = SubagentRunner(llm_client=mock_llm, prompt_loader=PromptLoader(prompts_dir))
+    search_tool = SubagentTool(
+        name="search_web",
+        schema={
+            "type": "function",
+            "function": {"name": "search_web", "description": "s", "parameters": {"type": "object"}},
+        },
+        handler=AsyncMock(return_value={"results": []}),
+    )
+    spec = SubagentSpec(
+        name="test_final",
+        prompt_name="sub_final",
+        output_schema=_Out,
+        tools=(search_tool,),
+        max_steps=2,
+    )
+    out = await runner.run(spec, user_prompt="go")
+    assert out.value == "done"
+    assert seen_tool_names_by_step == [("search_web", "submit_result"), ("submit_result",)]
+
+
+@pytest.mark.asyncio
+async def test_searxng_tool_allows_up_to_eight_calls_and_requests_eight_snippets() -> None:
+    """make_searxng_search_tool defaults to 8 calls and requests 8 snippets per query."""
+    mock_searx = MagicMock(spec=SearxngClient)
+    mock_searx.search = AsyncMock(return_value=[])
+    verified: set[str] = set()
+    tool = make_searxng_search_tool(mock_searx, verified_urls=verified)
+
+    for idx in range(8):
+        res = await tool.handler({"query": f"q{idx}"})
+        assert "error" not in res
+    ninth = await tool.handler({"query": "q8"})
+    assert "error" in ninth
+    assert mock_searx.search.await_count == 8
+    assert mock_searx.search.await_args is not None
+    assert mock_searx.search.await_args.kwargs["limit"] == 8

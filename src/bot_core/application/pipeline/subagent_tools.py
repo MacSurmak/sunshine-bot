@@ -37,7 +37,7 @@ from bot_core.infrastructure.clients.openalex import (
 )
 from bot_core.infrastructure.clients.searxng import SearxngClient, SearxngClientError
 
-_DEFAULT_SEARCH_LIMIT: Final[int] = 5
+_DEFAULT_SEARCH_LIMIT: Final[int] = 8
 _DEFAULT_OPENALEX_DAYS_BACK: Final[int] = 365
 _MIN_OPENALEX_DAYS_BACK: Final[int] = 30
 _MAX_OPENALEX_DAYS_BACK: Final[int] = 730
@@ -107,7 +107,7 @@ def make_searxng_search_tool(
     searxng: SearxngClient,
     *,
     verified_urls: set[str],
-    max_calls: int = 3,
+    max_calls: int = 8,
 ) -> SubagentTool:
     """Creates a bounded `search_web` subagent tool that records all retrieved URLs."""
     call_counter: list[int] = [0]
@@ -177,7 +177,7 @@ def make_openalex_tools(
     reference_today: date,
     excluded_dois: frozenset[str],
     seen_papers: dict[str, OpenAlexPaper],
-    max_search_calls: int = 3,
+    max_search_calls: int = 6,
 ) -> tuple[SubagentTool, SubagentTool]:
     """Creates `search_papers` and `get_paper` subagent tools with strict DOI tracking."""
     search_counter: list[int] = [0]

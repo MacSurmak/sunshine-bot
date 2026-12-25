@@ -362,7 +362,7 @@ class WorldCityModifier:
         )
         verified_urls: set[str] = set()
         tools = (
-            (make_searxng_search_tool(self._searxng, verified_urls=verified_urls),)
+            (make_searxng_search_tool(self._searxng, verified_urls=verified_urls, max_calls=8),)
             if self._searxng is not None
             else ()
         )
@@ -371,7 +371,7 @@ class WorldCityModifier:
             prompt_name="subagent_world_city",
             output_schema=WorldCitySubagentOutput,
             tools=tools,
-            max_steps=5,
+            max_steps=12,
         )
         user_prompt = (
             f"Населённый пункт: {city.name}\n"
@@ -859,13 +859,14 @@ class EarthNewsModifier:
             reference_today=ctx.local_today,
             excluded_dois=excluded_dois,
             seen_papers=seen_papers,
+            max_search_calls=6,
         )
         spec = SubagentSpec(
             name="earth_science",
             prompt_name="subagent_earth_science",
             output_schema=EarthScienceSubagentOutput,
             tools=(search_tool, get_tool),
-            max_steps=6,
+            max_steps=10,
         )
         month_ru = MONTHS_GENITIVE_RU[ctx.local_today.month - 1]
         excluded_line = (
@@ -972,7 +973,7 @@ class ThisDayInHistoryModifier:
 
         verified_urls: set[str] = set()
         tools = (
-            (make_searxng_search_tool(self._searxng, verified_urls=verified_urls),)
+            (make_searxng_search_tool(self._searxng, verified_urls=verified_urls, max_calls=6),)
             if self._searxng is not None
             else ()
         )
@@ -981,7 +982,7 @@ class ThisDayInHistoryModifier:
             prompt_name="subagent_history",
             output_schema=HistorySubagentOutput,
             tools=tools,
-            max_steps=5,
+            max_steps=10,
         )
         excluded_line = (
             "Исключить уже показанные события: " + ", ".join(sorted(excluded)[:10])

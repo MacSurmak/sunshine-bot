@@ -130,11 +130,7 @@ def resolve_pet_name_gender(
     explicit_gender: str | None = None,
     space: NicknameSpace | None = None,
 ) -> str:
-    """Resolves grammatical gender via explicit override -> `.npz` OpenCorpora -> Russian suffix."""
-    if explicit_gender is not None:
-        cleaned = explicit_gender.strip().lower()
-        if cleaned in KNOWN_PET_GENDERS:
-            return cleaned
+    """Resolves grammatical gender via `.npz` OpenCorpora -> explicit OOV override -> Russian suffix."""
     lemma = word.strip().lower()
     if space is not None:
         idx = space.word_to_index.get(lemma)
@@ -142,6 +138,10 @@ def resolve_pet_name_gender(
             label = GENDER_LABELS.get(int(space.gender[idx]), "none")
             if label in KNOWN_PET_GENDERS:
                 return label
+    if explicit_gender is not None:
+        cleaned = explicit_gender.strip().lower()
+        if cleaned in KNOWN_PET_GENDERS:
+            return cleaned
     return infer_russian_gender(lemma)
 
 

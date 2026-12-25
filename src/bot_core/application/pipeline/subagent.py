@@ -120,9 +120,10 @@ class SubagentRunner:
             raise SubagentError(msg) from exc
 
         tool_map: dict[str, SubagentTool] = {tool.name: tool for tool in spec.tools}
+        submit_schema = _build_submit_schema(spec.output_schema)
         all_schemas: tuple[ToolSchema, ...] = (
             *(tool.schema for tool in spec.tools),
-            _build_submit_schema(spec.output_schema),
+            submit_schema,
         )
         messages: list[ChatMessage] = [
             {"role": "system", "content": system_prompt},
@@ -135,6 +136,7 @@ class SubagentRunner:
                 messages=messages,
                 tool_map=tool_map,
                 all_schemas=all_schemas,
+                submit_schema=submit_schema,
                 on_step=on_step,
                 on_llm_call=on_llm_call,
             )
@@ -188,6 +190,7 @@ class SubagentRunner:
         messages: list[ChatMessage],
         tool_map: dict[str, SubagentTool],
         all_schemas: tuple[ToolSchema, ...],
+        submit_schema: ToolSchema,
         on_step: Callable[[str], Awaitable[None]] | None,
         on_llm_call: Callable[[], None] | None,
     ) -> OutputT:
@@ -196,8 +199,10 @@ class SubagentRunner:
                 await on_step(f"Субагент {spec.name} (шаг {step}): запрос к LLM…")
             if on_llm_call is not None:
                 on_llm_call()
+            # Force submit_result on the final step so gathered research is never wasted.
+            step_schemas = (submit_schema,) if step == spec.max_steps else all_schemas
             try:
-                response = await self._llm.complete(messages, tools=all_schemas)
+                response = await self._llm.complete(messages, tools=step_schemas)
             except LlmClientError as exc:
                 msg = f"Subagent '{spec.name}' LLM call failed on step {step}: {exc}"
                 raise SubagentError(msg) from exc
