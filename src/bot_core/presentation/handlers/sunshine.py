@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import html
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Final
@@ -40,7 +40,6 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
-from aiogram.utils.chat_action import ChatActionSender
 from loguru import logger
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,6 +59,7 @@ from bot_core.application.word_ratings import (
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import (
+    JsonValue,
     format_russian_date,
     format_signed_int,
     markdown_to_telegram_html,
@@ -115,6 +115,7 @@ from bot_core.presentation.keyboards.sunshine_kb import (
     word_ratings_kb,
 )
 from bot_core.presentation.messaging.screen_manager import Responder
+from bot_core.presentation.messaging.typing import typing_indicator
 from bot_core.presentation.states import NoteAddState, PlaceAddState, WordRatingAddState
 
 router: Final[Router] = Router(name="sunshine")
@@ -125,13 +126,13 @@ router.include_router(admin_router)
 
 
 @asynccontextmanager
-async def _typing_while_busy(message: Message) -> AsyncIterator[None]:
+async def _typing_while_busy(message: Message) -> AsyncGenerator[None]:
     """Keeps native Telegram `typing` status alive while LLM or embedder work runs."""
     bot = message.bot
     if bot is None:
         yield
         return
-    async with ChatActionSender.typing(bot=bot, chat_id=message.chat.id):
+    async with typing_indicator(bot=bot, chat_id=message.chat.id):
         yield
 _COLLECTION_PAGE_SIZE: Final[int] = 4
 _NOTES_PAGE_SIZE: Final[int] = 5
@@ -362,7 +363,7 @@ async def _report_test_digest_failure(
     )
 
 
-async def _run_admin_test_digest(
+async def run_admin_test_digest(
     *,
     user: User,
     digest_service: DigestService,
@@ -519,9 +520,7 @@ async def cb_places_manage(
     callback: CallbackQuery,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
-    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback opening the saved-places management screen in place."""
     _ = callback
@@ -534,7 +533,6 @@ async def cb_places_page(
     callback_data: PageCb,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
 ) -> None:
     """Navigates between pages of the admin saved-places list."""
@@ -548,7 +546,6 @@ async def cb_place_set_current(
     callback_data: SunshineCb,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
 ) -> None:
     """Admin 1-click switch of the active `is_current=True` focus location."""
@@ -577,7 +574,6 @@ async def cb_place_delete(
     callback_data: SunshineCb,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
 ) -> None:
     """Admin callback removing a saved place."""
@@ -603,9 +599,7 @@ async def cb_place_add(
     callback: CallbackQuery,
     state: FSMContext,
     *,
-    user: User,
     responder: Responder,
-    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback starting the unified pin-only FSM to add a new saved place."""
     _ = callback
@@ -622,7 +616,6 @@ async def msg_place_add_location(
     message: Message,
     state: FSMContext,
     *,
-    user: User,
     openweather_client: OpenWeatherClient,
     reverse_geocoder_client: ReverseGeocoderClient,
     responder: Responder,
@@ -676,7 +669,6 @@ async def msg_place_add_non_location(
     message: Message,
     state: FSMContext,
     *,
-    user: User,
     responder: Responder,
 ) -> None:
     """Guides the admin to attach a Telegram location pin instead of plain text."""
@@ -694,13 +686,12 @@ async def cb_place_pick_level(
     callback_data: PlaceLevelCb,
     state: FSMContext,
     *,
-    user: User,
     responder: Responder,
 ) -> None:
     """Records the chosen scale level and prompts for optional custom alias confirmation."""
     _ = callback
     data = await state.get_data()
-    raw_levels = data.get("place_levels")
+    raw_levels: JsonValue = data.get("place_levels")
     if not isinstance(raw_levels, list) or not (0 <= callback_data.idx < len(raw_levels)):
         await state.clear()
         await responder.show_screen(
@@ -773,7 +764,6 @@ async def cb_place_confirm_alias(
     state: FSMContext,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
 ) -> None:
     """Persists the pinned place with the selected reverse-geocoded scale name."""
@@ -798,7 +788,6 @@ async def msg_place_custom_alias(
     state: FSMContext,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
 ) -> None:
     """Persists the pinned place using the admin's custom alias text."""
@@ -951,9 +940,7 @@ async def cb_notes_open(
     callback: CallbackQuery,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
-    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback opening the active context notes screen in place."""
     _ = callback
@@ -967,7 +954,6 @@ async def cb_notes_page(
     callback_data: PageCb,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
 ) -> None:
     """Navigates between pages of active admin context notes."""
@@ -980,9 +966,7 @@ async def cb_note_add(
     callback: CallbackQuery,
     state: FSMContext,
     *,
-    user: User,
     responder: Responder,
-    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback starting the button-driven FSM to add a context note."""
     _ = callback
@@ -1047,7 +1031,6 @@ async def cb_note_done(
     callback_data: SunshineCb,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
 ) -> None:
     """Admin callback marking a context note as done and refreshing the current page."""
@@ -1077,7 +1060,7 @@ async def _load_builder_selection(
     descriptors = digest_service.registered_modifiers()
     valid_ids = {desc.id for desc in descriptors}
     data = await state.get_data()
-    raw = data.get(_TEST_BUILDER_KEY)
+    raw: JsonValue = data.get(_TEST_BUILDER_KEY)
     if isinstance(raw, list):
         selected = frozenset(item for item in raw if isinstance(item, str) and item in valid_ids)
         return selected
@@ -1115,10 +1098,8 @@ async def cb_test_digest_builder(
     callback: CallbackQuery,
     state: FSMContext,
     *,
-    user: User,
     digest_service: DigestService,
     responder: Responder,
-    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback opening the dynamic modifier checklist in place."""
     _ = callback
@@ -1135,7 +1116,6 @@ async def cb_test_builder_toggle(
     callback_data: TestBuilderCb,
     state: FSMContext,
     *,
-    user: User,
     digest_service: DigestService,
     responder: Responder,
 ) -> None:
@@ -1188,7 +1168,7 @@ async def cb_test_builder_run(
         if desc.id in selected
     )
     if chat_coordinator is None:
-        await _run_admin_test_digest(
+        await run_admin_test_digest(
             user=user,
             digest_service=digest_service,
             responder=responder,
@@ -1198,7 +1178,7 @@ async def cb_test_builder_run(
     async with chat_coordinator.heavy_guard(user.telegram_id) as acquired:
         if not acquired:
             return
-        await _run_admin_test_digest(
+        await run_admin_test_digest(
             user=user,
             digest_service=digest_service,
             responder=responder,
@@ -1222,7 +1202,7 @@ async def cb_test_builder_random(
     random_ids = digest_service.pick_random_test_modifier_ids()
     await state.update_data({_TEST_BUILDER_KEY: sorted(random_ids)})
     if chat_coordinator is None:
-        await _run_admin_test_digest(
+        await run_admin_test_digest(
             user=user,
             digest_service=digest_service,
             responder=responder,
@@ -1232,7 +1212,7 @@ async def cb_test_builder_random(
     async with chat_coordinator.heavy_guard(user.telegram_id) as acquired:
         if not acquired:
             return
-        await _run_admin_test_digest(
+        await run_admin_test_digest(
             user=user,
             digest_service=digest_service,
             responder=responder,
@@ -1383,12 +1363,10 @@ async def _render_daily_plan(
 async def cb_daily_plan(
     callback: CallbackQuery,
     *,
-    user: User,
     settings: Settings,
     daily_plan_store: DailyPlanStore,
     digest_service: DigestService,
     responder: Responder,
-    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback opening today's pre-planned digest schedule."""
     _ = callback
@@ -1449,7 +1427,7 @@ def _format_word_ratings_html(
         lines.append(l10n.sunshine.word_ratings_empty)
         return "\n".join(lines)
     lines.append("")
-    vocab = space_store.space.word_to_index if space_store is not None else {}
+    vocab: Mapping[str, int] = space_store.space.word_to_index if space_store is not None else {}
     for item in items:
         if item.lemma in vocab:
             vec_badge = "✓"
@@ -1474,8 +1452,12 @@ async def _render_word_ratings(
     repo = SunshineRepository(session)
     items = await repo.list_word_ratings()
     page_slice = paginate_sequence(items, page=page, page_size=_WORD_RATINGS_PAGE_SIZE)
-    vocab = nickname_space_store.space.word_to_index if nickname_space_store is not None else {}
-    pending = embed_worker.pending_lemmas() if embed_worker is not None else frozenset()
+    vocab: Mapping[str, int] = (
+        nickname_space_store.space.word_to_index if nickname_space_store is not None else {}
+    )
+    pending: frozenset[str] = (
+        embed_worker.pending_lemmas() if embed_worker is not None else frozenset()
+    )
     body = _format_word_ratings_html(
         items=page_slice.items,
         total_count=page_slice.total_items,
@@ -1546,11 +1528,9 @@ async def cb_word_ratings(
     callback: CallbackQuery,
     *,
     session: AsyncSession,
-    user: User,
     nickname_space_store: NicknameSpaceStore | None,
     responder: Responder,
     embed_worker: WordEmbedWorker | None = None,
-    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Admin callback opening the paginated unified word ratings screen."""
     _ = callback
@@ -1569,7 +1549,6 @@ async def cb_word_ratings_page(
     callback_data: PageCb,
     *,
     session: AsyncSession,
-    user: User,
     nickname_space_store: NicknameSpaceStore | None,
     responder: Responder,
     embed_worker: WordEmbedWorker | None = None,
@@ -1590,9 +1569,7 @@ async def cb_word_rating_add(
     callback: CallbackQuery,
     state: FSMContext,
     *,
-    user: User,
     responder: Responder,
-    chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
     """Enters FSM to accept one or more new words (auto-rated 5) via chat message."""
     _ = callback
@@ -1618,7 +1595,7 @@ async def msg_word_rating_add(
     """Saves submitted words (rating 5) immediately and schedules/runs OOV vectorization."""
     await state.clear()
     banner = await _save_and_embed_words(
-        raw_text=message.text or "",
+        raw_text=message.text if message.text is not None else "",
         user=user,
         session=session,
         nickname_space_store=nickname_space_store,
@@ -1643,7 +1620,6 @@ async def cb_word_rating_delete(
     callback_data: SunshineCb,
     *,
     session: AsyncSession,
-    user: User,
     nickname_space_store: NicknameSpaceStore | None,
     responder: Responder,
     embed_worker: WordEmbedWorker | None = None,

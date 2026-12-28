@@ -450,8 +450,9 @@ def build_daily_plan(
                 buckets[count - 1].append(mod_id)
                 usage[mod_id] += 1
 
+    empty_set: frozenset[str] = frozenset()
     recent_union: frozenset[str] = (
-        frozenset().union(*recent_sets[:2]) if recent_sets else frozenset()
+        empty_set.union(*recent_sets[:2]) if recent_sets else empty_set
     )
     _fill_optional_modifiers(
         count=count,
@@ -519,7 +520,7 @@ def _parse_plan_entry(item: JsonValue, *, tz: ZoneInfo) -> PlannedDigest | None:
 def deserialize_daily_plan(raw: str, *, tz: ZoneInfo) -> DailyPlan | None:
     """Parses a Redis-stored JSON string back into a `DailyPlan`, returning None if invalid."""
     try:
-        parsed = json.loads(raw)
+        parsed: JsonValue = json.loads(raw)
         if not isinstance(parsed, dict):
             return None
         raw_date = parsed.get("plan_date")

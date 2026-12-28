@@ -22,7 +22,7 @@ Invariants:
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Final
@@ -120,7 +120,7 @@ class ChatHistoryStore:
             return []
         text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
         try:
-            parsed = json.loads(text)
+            parsed: JsonValue = json.loads(text)
         except json.JSONDecodeError:
             return []
         if not isinstance(parsed, list):
@@ -683,7 +683,7 @@ class ChatAgentService:
             {
                 k: v
                 for k, v in raw_genders.items()
-                if isinstance(k, str) and isinstance(v, str)
+                if isinstance(v, str)
             }
             if isinstance(raw_genders, dict)
             else None
@@ -727,8 +727,10 @@ class ChatAgentService:
 
     async def _tool_list_word_ratings(self, *, session: AsyncSession) -> dict[str, JsonValue]:
         items = await SunshineRepository(session).list_word_ratings()
-        vocab = self._space_store.space.word_to_index if self._space_store is not None else {}
-        pending = (
+        vocab: Mapping[str, int] = (
+            self._space_store.space.word_to_index if self._space_store is not None else {}
+        )
+        pending: frozenset[str] = (
             self._embed_worker.pending_lemmas()
             if self._embed_worker is not None
             else frozenset()

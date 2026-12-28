@@ -201,7 +201,6 @@ async def cb_admin_panel(
     *,
     session: AsyncSession,
     settings: Settings,
-    user: User,
     responder: Responder,
     state: FSMContext,
 ) -> None:
@@ -217,7 +216,6 @@ async def cb_admin_users(
     *,
     session: AsyncSession,
     settings: Settings,
-    user: User,
     responder: Responder,
 ) -> None:
     """Displays the first/requested page of users."""
@@ -236,7 +234,6 @@ async def cb_admin_users_page(
     *,
     session: AsyncSession,
     settings: Settings,
-    user: User,
     responder: Responder,
 ) -> None:
     """Handles Paginator arrows for the admin users list."""
@@ -252,7 +249,6 @@ async def cb_admin_users_page(
 async def cb_admin_search_user(
     callback: CallbackQuery,
     *,
-    user: User,
     responder: Responder,
     state: FSMContext,
 ) -> None:
@@ -439,7 +435,6 @@ async def cb_admin_invites(
     *,
     session: AsyncSession,
     settings: Settings,
-    user: User,
     responder: Responder,
 ) -> None:
     """Displays active unused invites when `auth_mode == INVITE_ONLY`."""
@@ -470,7 +465,10 @@ async def cb_create_invite(
     logger.info("Admin {} created invite #{}", user.telegram_id, invite.id)
 
     me = await bot.get_me()
-    bot_username = me.username if me.username is not None else "bot"
+    if me.username is None:
+        msg = "Bot account must have a public username to generate deep-link invite URLs"
+        raise RuntimeError(msg)
+    bot_username = me.username
     invite_url = f"https://t.me/{bot_username}?start={INVITE_PAYLOAD_PREFIX}{invite.token}"
     notice = responder.l10n.admin.invite_created.format(invite_url=invite_url)
     await _render_invites_screen(session=session, responder=responder, notice=notice)
@@ -504,7 +502,6 @@ async def cb_revoke_invite(
 async def cb_start_broadcast(
     callback: CallbackQuery,
     *,
-    user: User,
     responder: Responder,
     state: FSMContext,
 ) -> None:
@@ -521,7 +518,6 @@ async def msg_broadcast_content(
     message: Message,
     *,
     session: AsyncSession,
-    user: User,
     responder: Responder,
     state: FSMContext,
 ) -> None:

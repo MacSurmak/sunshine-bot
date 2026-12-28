@@ -106,7 +106,7 @@ def _make_mock_openalex() -> OpenAlexClient:
 
 def _make_stub_subagent() -> SubagentRunner:
     async def _fake_run(
-        spec: SubagentSpec,
+        spec: SubagentSpec[BaseModel],
         *,
         user_prompt: str,
         images: tuple[bytes, ...] = (),

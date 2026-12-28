@@ -116,22 +116,39 @@ def build_llama_embedding_cmd(
     ]
 
 
+type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
+
+
 def extract_vectors(raw_stdout: str) -> list[list[float]]:
     """Parses JSON embedding arrays from `llama-embedding --embd-output-format json` stdout."""
     start = raw_stdout.find("{")
     if start < 0:
         msg = "llama-embedding produced no JSON payload"
         raise ValueError(msg)
+    payload: JsonValue
     payload, _ = json.JSONDecoder().raw_decode(raw_stdout, start)
-    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+    if not isinstance(payload, dict):
+        msg = "Unexpected llama-embedding JSON format (missing 'data' list)"
+        raise ValueError(msg)
+    data_items = payload.get("data")
+    if not isinstance(data_items, list):
         msg = "Unexpected llama-embedding JSON format (missing 'data' list)"
         raise ValueError(msg)
     vectors: list[list[float]] = []
-    for item in payload["data"]:
-        if not isinstance(item, dict) or not isinstance(item.get("embedding"), list):
+    for item in data_items:
+        if not isinstance(item, dict):
             msg = "Malformed item in llama-embedding 'data' list"
             raise ValueError(msg)
-        vec = [float(val) for val in item["embedding"]]
+        raw_embedding = item.get("embedding")
+        if not isinstance(raw_embedding, list):
+            msg = "Malformed item in llama-embedding 'data' list"
+            raise ValueError(msg)
+        vec: list[float] = []
+        for val in raw_embedding:
+            if not isinstance(val, (int, float)) or isinstance(val, bool):
+                msg = "Non-numeric value in llama-embedding vector"
+                raise ValueError(msg)
+            vec.append(float(val))
         if not vec:
             msg = "Empty embedding vector returned by llama-embedding"
             raise ValueError(msg)
@@ -219,25 +236,38 @@ class _EmbedderHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
-    def _parse_texts(self) -> tuple[list[str] | None, str]:
-        content_length = int(self.headers.get("Content-Length", "0"))
-        if content_length <= 0 or content_length > _MAX_BODY_BYTES:
-            return None, "invalid content length"
-        raw_body = self.rfile.read(content_length)
-        try:
-            body = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return None, f"invalid json: {exc}"
-        raw_input = body.get("input") if isinstance(body, dict) else None
+    @staticmethod
+    def _extract_input_texts(raw_input: JsonValue) -> tuple[list[str] | None, str]:
         if isinstance(raw_input, str):
             texts = [raw_input.strip()] if raw_input.strip() else []
-        elif isinstance(raw_input, list) and all(isinstance(x, str) for x in raw_input):
-            texts = [x.strip() for x in raw_input if x.strip()]
+        elif isinstance(raw_input, list):
+            texts = []
+            for item in raw_input:
+                if not isinstance(item, str):
+                    return None, "'input' must be string or list[str]"
+                stripped = item.strip()
+                if stripped:
+                    texts.append(stripped)
         else:
             return None, "'input' must be string or list[str]"
         if not texts:
             return None, "'input' must not be empty"
         return texts, ""
+
+    def _parse_texts(self) -> tuple[list[str] | None, str]:
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return None, "invalid content length"
+        if content_length <= 0 or content_length > _MAX_BODY_BYTES:
+            return None, "invalid content length"
+        raw_body = self.rfile.read(content_length)
+        try:
+            body: JsonValue = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, f"invalid json: {exc}"
+        raw_input: JsonValue = body.get("input") if isinstance(body, dict) else None
+        return self._extract_input_texts(raw_input)
 
     def do_POST(self) -> None:
         if self.path != "/v1/embeddings":

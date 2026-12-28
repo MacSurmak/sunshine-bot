@@ -9,6 +9,8 @@ Responsibility:
 
 from __future__ import annotations
 
+from typing import Final
+
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
@@ -59,7 +61,7 @@ from bot_core.application.pipeline.subagent import (
     SubagentTool,
 )
 
-__all__ = [
+__all__: Final[tuple[str, ...]] = (
     "COMPOSER_BRIEFS",
     "GEO_TARGETS",
     "HISTORY_TAGS",
@@ -102,4 +104,4 @@ __all__ = [
     "resolve_dag_layers",
     "run_modifier_dag",
     "serialize_run_metadata",
-]
+)

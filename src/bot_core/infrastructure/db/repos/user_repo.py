@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.domain.enums import UserRole
 from bot_core.domain.models import User
+from bot_core.domain.pagination import compute_page_bounds
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,12 +143,13 @@ class UserRepository:
         )
 
     async def list_page(self, *, page: int, page_size: int) -> tuple[list[User], int]:
-        """Returns a 1-indexed page of users ordered by ID and the total user count."""
-        offset = (page - 1) * page_size
-        total = await self._session.scalar(select(func.count(User.id)))
+        """Returns a clamped 1-indexed page of users ordered by ID and the total user count."""
+        raw_total = await self._session.scalar(select(func.count(User.id)))
+        total = 0 if raw_total is None else int(raw_total)
+        _, _, offset = compute_page_bounds(total, page=page, page_size=page_size)
         stmt = select(User).order_by(User.id.asc()).offset(offset).limit(page_size)
         rows = list((await self._session.scalars(stmt)).all())
-        return rows, 0 if total is None else int(total)
+        return rows, total
 
     async def list_active_recipients(self) -> list[User]:
         """Returns all active, authorized, non-banned users for scheduled digests."""

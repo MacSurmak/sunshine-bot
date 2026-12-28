@@ -310,7 +310,7 @@ def _extract_historical_day(
 def _index_year_buckets(response: httpx.Response) -> list[list[float]] | None:
     """Parses Open-Meteo Archive JSON into 365 calendar-day temperature buckets."""
     try:
-        payload = response.json()
+        payload: JsonValue = response.json()
     except ValueError as exc:
         logger.warning("Open-Meteo climate archive JSON parse failed: {}", exc)
         return None

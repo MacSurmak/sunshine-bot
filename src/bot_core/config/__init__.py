@@ -13,6 +13,8 @@ Extension Point:
     Export additional domain config sections here when extending Settings.
 """
 
+from typing import Final
+
 from bot_core.config.settings import (
     AppSettings,
     DatabaseSettings,
@@ -27,7 +29,7 @@ from bot_core.config.settings import (
     load_settings,
 )
 
-__all__ = [
+__all__: Final[tuple[str, ...]] = (
     "AppSettings",
     "DatabaseSettings",
     "HealthSettings",
@@ -39,4 +41,4 @@ __all__ = [
     "ThrottlingSettings",
     "WebhookSettings",
     "load_settings",
-]
+)

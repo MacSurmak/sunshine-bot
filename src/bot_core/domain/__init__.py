@@ -14,6 +14,8 @@ Extension Point:
     Re-export new domain models and enums here as business features are added.
 """
 
+from typing import Final
+
 from bot_core.domain.enums import AuthMode, UserRole
 from bot_core.domain.exceptions import (
     AccessDeniedError,
@@ -22,14 +24,18 @@ from bot_core.domain.exceptions import (
     StartupValidationError,
 )
 from bot_core.domain.models import Invite, User
+from bot_core.domain.pagination import PageSlice, compute_page_bounds, paginate_sequence
 
-__all__ = [
+__all__: Final[tuple[str, ...]] = (
     "AccessDeniedError",
     "AuthMode",
     "BotCoreError",
     "Invite",
     "LexiconValidationError",
+    "PageSlice",
     "StartupValidationError",
     "User",
     "UserRole",
-]
+    "compute_page_bounds",
+    "paginate_sequence",
+)

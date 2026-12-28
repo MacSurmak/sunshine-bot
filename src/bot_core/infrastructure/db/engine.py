@@ -18,7 +18,7 @@ Extension Point:
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from sqlalchemy import text
@@ -77,7 +77,7 @@ class DatabaseManager:
         return self._session_factory
 
     @asynccontextmanager
-    async def session(self) -> AsyncIterator[AsyncSession]:
+    async def session(self) -> AsyncGenerator[AsyncSession]:
         """Yields a managed AsyncSession context."""
         async with self._session_factory() as db_session:
             yield db_session

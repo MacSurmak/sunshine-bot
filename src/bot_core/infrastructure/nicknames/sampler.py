@@ -33,6 +33,7 @@ import numpy as np
 import numpy.typing as npt
 
 from bot_core.domain.exceptions import BotCoreError
+from bot_core.domain.formatting import JsonValue
 
 REQUIRED_SPACE_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -254,7 +255,7 @@ def _compute_form_penalty(words: npt.NDArray[np.str_]) -> npt.NDArray[np.float32
     return penalties
 
 
-def _compute_familiarity(zipf: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+def compute_familiarity(zipf: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     """Gaussian bell curve peaking at vivid rare-but-known Zipf values and penalizing clichés."""
     z = (zipf - _FAMILIARITY_CENTER_ZIPF) / _FAMILIARITY_SIGMA_ZIPF
     bell = 2.0 * np.exp(-0.5 * z * z) - 1.0
@@ -304,10 +305,15 @@ def load_nickname_space(path: Path) -> NicknameSpace:
         w_pca = np.asarray(data["w_pca"], dtype=np.float32)
         meta_raw = str(data["meta_json"].item())
 
-    parsed_meta = json.loads(meta_raw)
+    parsed_meta: JsonValue = json.loads(meta_raw)
     if not isinstance(parsed_meta, dict):
         msg = "meta_json inside nicknames_space.npz must decode to a JSON object"
         raise SamplerError(msg)
+    meta_scalars: dict[str, str | int | float] = {
+        k: v
+        for k, v in parsed_meta.items()
+        if isinstance(v, (str, int, float)) and not isinstance(v, bool)
+    }
     n_words = words.shape[0]
     if semantic.shape[0] != n_words or r_k.shape[0] != n_words or b_init.shape[0] != n_words:
         msg = "Mismatched array lengths inside nicknames_space.npz"
@@ -328,8 +334,8 @@ def load_nickname_space(path: Path) -> NicknameSpace:
         mu=mu,
         w_pca=w_pca,
         form_penalty=_compute_form_penalty(words),
-        familiarity=_compute_familiarity(zipf),
-        meta=MappingProxyType(parsed_meta),
+        familiarity=compute_familiarity(zipf),
+        meta=MappingProxyType(meta_scalars),
         word_to_index=word_to_index,
     )
 
@@ -763,7 +769,7 @@ def append_words_to_space_file(
         mu=space.mu,
         w_pca=space.w_pca,
         form_penalty=_compute_form_penalty(words),
-        familiarity=_compute_familiarity(zipf),
+        familiarity=compute_familiarity(zipf),
         meta=MappingProxyType(meta_dict),
         word_to_index=word_to_index,
     )

@@ -36,7 +36,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, SecretStr
 
 from bot_core.domain.exceptions import BotCoreError
-from bot_core.domain.formatting import format_temp_c
+from bot_core.domain.formatting import JsonValue, format_temp_c
 
 _OWM_CURRENT_URL: Final[str] = "https://api.openweathermap.org/data/2.5/weather"
 _OWM_FORECAST_URL: Final[str] = "https://api.openweathermap.org/data/2.5/forecast"
@@ -105,7 +105,7 @@ def resolve_city_candidates(
     return None, candidates[:_MAX_DISAMBIGUATION_OPTIONS]
 
 
-def _parse_geo_candidates(raw_items: list[dict[str, str | float | dict[str, str]]], *, lang: str) -> list[GeoCandidate]:
+def _parse_geo_candidates(raw_items: list[dict[str, JsonValue]], *, lang: str) -> list[GeoCandidate]:
     results: list[GeoCandidate] = []
     for item in raw_items:
         raw_lat = item.get("lat")
@@ -515,7 +515,7 @@ class OpenWeatherClient:
             )
             return []
         try:
-            data = response.json()
+            data: JsonValue = response.json()
         except ValueError as exc:
             logger.warning("OpenWeatherMap direct geocoding JSON parse failed: {}", exc)
             return []
@@ -546,7 +546,7 @@ class OpenWeatherClient:
             return None
 
         try:
-            data = response.json()
+            data: JsonValue = response.json()
         except ValueError as exc:
             logger.warning("OpenWeatherMap AQI JSON parse failed: {}", exc)
             return None

@@ -163,7 +163,7 @@ class UserContextMiddleware(BaseMiddleware):
         raw_session = data.get("session")
         if not isinstance(raw_session, AsyncSession):
             msg = "DbSessionMiddleware must be registered before UserContextMiddleware"
-            raise RuntimeError(msg)
+            raise TypeError(msg)
 
         tg_user, chat_id, callback = _extract_event_context(event, data)
         if tg_user is None or tg_user.is_bot:

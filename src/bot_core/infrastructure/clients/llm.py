@@ -189,7 +189,7 @@ def _parse_tool_args(raw: str) -> dict[str, JsonValue]:
     if not raw.strip():
         return {}
     try:
-        parsed = json.loads(raw)
+        parsed: JsonValue = json.loads(raw)
     except json.JSONDecodeError as exc:
         msg = f"Invalid JSON in tool arguments: {exc}"
         raise LlmClientError(msg) from exc

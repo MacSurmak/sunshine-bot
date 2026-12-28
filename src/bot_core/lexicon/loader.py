@@ -25,12 +25,13 @@ from string import Formatter
 from typing import Final
 
 import yaml
-from pydantic import ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from bot_core.domain.exceptions import LexiconValidationError
 from bot_core.lexicon.schema import LexiconSchema
 
 _LOCALE_SECTIONS: Final[tuple[str, ...]] = ("common", "admin", "errors", "sunshine")
+_LOCALE_MAPPING_ADAPTER: Final[TypeAdapter[dict[str, str]]] = TypeAdapter(dict[str, str])
 
 
 def _extract_placeholders(template: str) -> frozenset[str]:
@@ -45,11 +46,17 @@ def _extract_placeholders(template: str) -> frozenset[str]:
 def _flatten_templates(schema: LexiconSchema) -> dict[str, str]:
     """Flattens a validated LexiconSchema into `section.key -> template` mapping."""
     flat: dict[str, str] = {}
-    dumped = schema.model_dump()
-    for section_name, section_map in dumped.items():
-        if isinstance(section_map, dict):
-            for key, value in section_map.items():
-                flat[f"{section_name}.{key}"] = str(value)
+    sections: tuple[tuple[str, BaseModel], ...] = (
+        ("common", schema.common),
+        ("admin", schema.admin),
+        ("errors", schema.errors),
+        ("sunshine", schema.sunshine),
+    )
+    for section_name, section_model in sections:
+        for field_name in type(section_model).model_fields:
+            value = getattr(section_model, field_name)
+            if isinstance(value, str):
+                flat[f"{section_name}.{field_name}"] = value
     return flat
 
 
@@ -102,10 +109,11 @@ def load_lexicon(
                 msg = f"Missing locale file: '{file_path}'"
                 raise LexiconValidationError(msg)
             raw = yaml.safe_load(file_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                msg = f"Locale file '{file_path}' must contain a YAML mapping"
-                raise LexiconValidationError(msg)
-            sections[section] = {str(k): str(v) for k, v in raw.items()}
+            try:
+                sections[section] = _LOCALE_MAPPING_ADAPTER.validate_python(raw)
+            except ValidationError as exc:
+                msg = f"Locale file '{file_path}' must contain a string-to-string YAML mapping"
+                raise LexiconValidationError(msg) from exc
 
         try:
             bundles[lang] = LexiconSchema.model_validate(sections)

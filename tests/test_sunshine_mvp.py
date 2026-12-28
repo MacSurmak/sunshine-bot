@@ -112,9 +112,8 @@ from bot_core.infrastructure.nicknames.sampler import (
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
 from bot_core.lexicon.loader import LexiconRegistry
-from bot_core.presentation.callbacks import PlaceLevelCb
+from bot_core.presentation.callbacks import DigestReactCb, PlaceLevelCb
 from bot_core.presentation.handlers.sunshine import (
-    _run_admin_test_digest,
     cb_digest_reaction,
     cb_note_add,
     cb_place_confirm_alias,
@@ -122,9 +121,10 @@ from bot_core.presentation.handlers.sunshine import (
     msg_free_location_weather,
     msg_note_add_input,
     msg_place_add_location,
+    run_admin_test_digest,
 )
 from bot_core.presentation.keyboards.common_kb import main_menu_kb
-from bot_core.presentation.keyboards.sunshine_kb import DigestReactCb, notes_kb, weather_menu_kb
+from bot_core.presentation.keyboards.sunshine_kb import notes_kb, weather_menu_kb
 from bot_core.presentation.messaging.screen_manager import Responder, ScreenManager
 from bot_core.presentation.middlewares.callback_ack import InstantCallbackAckMiddleware
 from bot_core.presentation.middlewares.db import HandlerResult, MiddlewareData
@@ -322,7 +322,7 @@ def _make_mvp_openalex() -> OpenAlexClient:
 
 def _make_mvp_subagent() -> SubagentRunner:
     async def _fake_run(
-        spec: SubagentSpec,
+        spec: SubagentSpec[BaseModel],
         *,
         user_prompt: str,
         images: tuple[bytes, ...] = (),
@@ -751,7 +751,7 @@ async def test_place_add_via_telegram_location_pin(
     """Verifies admin can add a saved place by sending a Telegram location pin."""
     async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
-        admin = await user_repo.create(
+        await user_repo.create(
             telegram_id=1001,
             username="admin_loc",
             full_name="Admin Loc",
@@ -815,7 +815,6 @@ async def test_place_add_via_telegram_location_pin(
         await msg_place_add_location(
             mock_message,
             mock_state,
-            user=admin,
             openweather_client=mock_weather,
             reverse_geocoder_client=mock_geocoder,
             responder=mock_responder,
@@ -824,14 +823,12 @@ async def test_place_add_via_telegram_location_pin(
             MagicMock(),
             PlaceLevelCb(idx=1),
             mock_state,
-            user=admin,
             responder=mock_responder,
         )
         await cb_place_confirm_alias(
             MagicMock(),
             mock_state,
             session=session,
-            user=admin,
             responder=mock_responder,
         )
 
@@ -880,7 +877,6 @@ async def test_button_driven_note_add_flow(
         await cb_note_add(
             MagicMock(spec=CallbackQuery),
             mock_state,
-            user=admin,
             responder=mock_responder,
         )
         mock_state.set_state.assert_awaited_once_with(NoteAddState.waiting_text)
@@ -1020,7 +1016,7 @@ async def test_free_location_pin_renders_weather_card(
 
 
 @pytest.mark.asyncio
-async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in_place(
+async def testrun_admin_test_digest_preserves_profiling_via_notice_and_edits_in_place(
     test_lexicon: LexiconRegistry,
 ) -> None:
     """Profiling log is created via send_to (never show_screen) and finalized in place."""
@@ -1074,7 +1070,7 @@ async def test_run_admin_test_digest_preserves_profiling_via_notice_and_edits_in
     digest_service = MagicMock(spec=DigestService)
     digest_service.generate_test_digest = AsyncMock(side_effect=fake_generate)
 
-    await _run_admin_test_digest(
+    await run_admin_test_digest(
         user=admin_user,
         modifier_ids=("weather_today",),
         digest_service=digest_service,

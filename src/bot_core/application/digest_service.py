@@ -117,7 +117,7 @@ _BLOCK_BREAK_TAGS: Final[frozenset[str]] = frozenset({"p", "div"})
 _SUBMIT_DIGEST_TOOL_NAME: Final[str] = "submit_digest"
 
 
-def _build_composer_tools(*, available_section_ids: Sequence[str] = ()) -> tuple[ToolSchema, ...]:
+def build_composer_tools(*, available_section_ids: Sequence[str] = ()) -> tuple[ToolSchema, ...]:
     """Builds the structured `submit_digest` tool schema for the composer LLM loop."""
     sec_hint = (
         f" Доступные ID: {', '.join(available_section_ids)}."
@@ -407,7 +407,7 @@ def _parse_submitted_blocks(
     return tuple(parsed), ""
 
 
-def _validate_submitted_digest(
+def validate_submitted_digest(
     *,
     arguments: dict[str, JsonValue],
     available_section_ids: frozenset[str] = frozenset(),
@@ -539,7 +539,7 @@ class DigestService:
         trace: DigestTraceRecorder,
         on_progress: Callable[[str], Awaitable[None]] | None,
     ) -> ComposedDigest:
-        tools = _build_composer_tools(available_section_ids=available_section_ids)
+        tools = build_composer_tools(available_section_ids=available_section_ids)
         section_id_set = frozenset(available_section_ids)
         messages: list[ChatMessage] = [
             {"role": "system", "content": system_prompt},
@@ -569,7 +569,7 @@ class DigestService:
 
             for tool_call in response.tool_calls:
                 if tool_call.name == _SUBMIT_DIGEST_TOOL_NAME:
-                    composed, err = _validate_submitted_digest(
+                    composed, err = validate_submitted_digest(
                         arguments=tool_call.arguments,
                         available_section_ids=section_id_set,
                     )

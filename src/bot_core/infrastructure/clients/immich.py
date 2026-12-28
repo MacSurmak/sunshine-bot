@@ -42,16 +42,16 @@ from typing import Final
 from urllib.parse import quote
 
 import httpx
+import pillow_heif
 from loguru import logger
 from PIL import Image, ImageOps
-from pillow_heif import register_heif_opener
 from pillow_jxl import JpegXLImagePlugin
 from pydantic import SecretStr
 
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import JsonValue
 
-register_heif_opener()
+pillow_heif.register_heif_opener()
 
 _REGISTERED_JXL_PLUGIN: Final[str] = JpegXLImagePlugin.__name__
 _MAX_ORIGINAL_DOWNLOAD_BYTES: Final[int] = 50 * 1024 * 1024
@@ -227,8 +227,7 @@ def transcode_to_jpeg(raw_bytes: bytes) -> bytes:
         raise ImmichClientError(msg)
     try:
         with Image.open(io.BytesIO(raw_bytes)) as opened:
-            transposed = ImageOps.exif_transpose(opened)
-            oriented = transposed if transposed is not None else opened
+            oriented = ImageOps.exif_transpose(opened)
             oriented.thumbnail((_MAX_JPEG_EDGE_PX, _MAX_JPEG_EDGE_PX), Image.Resampling.LANCZOS)
             rgb = oriented.convert("RGB")
             output = io.BytesIO()

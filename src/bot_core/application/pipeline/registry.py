@@ -42,11 +42,10 @@ class ModifierDescriptor:
 class ModifierRegistry:
     """Ordered registry of all active `ModifierAdapter` plugins."""
 
-    def __init__(self, adapters: Sequence[ModifierAdapter[PipelineContext]] | None = None) -> None:
+    def __init__(self, adapters: Sequence[ModifierAdapter[PipelineContext]]) -> None:
         self._adapters: dict[str, ModifierAdapter[PipelineContext]] = {}
-        if adapters is not None:
-            for adapter in adapters:
-                self.register(adapter)
+        for adapter in adapters:
+            self.register(adapter)
 
     def register(self, adapter: ModifierAdapter[PipelineContext]) -> None:
         """Registers a modifier adapter, failing fast on duplicate IDs."""

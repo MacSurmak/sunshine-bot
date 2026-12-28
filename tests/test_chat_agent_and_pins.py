@@ -26,8 +26,8 @@ from bot_core.application.pipeline.core_modifiers import NicknameModifier
 from bot_core.application.pipeline.subagent import SubagentRunner
 from bot_core.application.word_ratings import WordEmbedWorker, add_rated_words
 from bot_core.config.settings import Settings
+from bot_core.domain.enums import UserRole
 from bot_core.domain.formatting import JsonValue, markdown_to_telegram_html
-from bot_core.domain.models import UserRole
 from bot_core.domain.sunshine import ContextNote, WordRating
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import (
@@ -91,7 +91,7 @@ def test_no_non_start_slash_commands_in_handlers() -> None:
 async def test_pinned_nickname_store_next_and_date_lifecycle() -> None:
     """`next` is one-shot and takes precedence over date-scoped pins; `date` persists all day."""
     fake_redis = FakeRedis(decode_responses=False)
-    store = PinnedNicknameStore(fake_redis)  # type: ignore[arg-type]
+    store = PinnedNicknameStore(fake_redis)
     today = date(2026, 12, 23)
     tomorrow = date(2026, 12, 24)
 
@@ -122,7 +122,7 @@ async def test_nickname_and_pet_modifiers_honor_pinned_store_without_llm(
 ) -> None:
     """Active pinned nickname bypasses LLM subagent in NicknameModifier and random draw in PetNameModifier."""
     fake_redis = FakeRedis(decode_responses=False)
-    store = PinnedNicknameStore(fake_redis)  # type: ignore[arg-type]
+    store = PinnedNicknameStore(fake_redis)
     today = date(2026, 12, 23)
     await store.pin_for_date(today, "пусяндрий")
 
@@ -178,7 +178,7 @@ async def test_chat_agent_admin_adds_pet_name_embeds_and_pins_tomorrow(
     _write_minimal_space(space_path, ["солнышко"], [[1.0, 0.0]])
     space_store = NicknameSpaceStore(path=space_path, space=load_nickname_space(space_path))
     fake_redis = FakeRedis(decode_responses=False)
-    pinned_store = PinnedNicknameStore(fake_redis)  # type: ignore[arg-type]
+    pinned_store = PinnedNicknameStore(fake_redis)
 
     embedder = MagicMock(spec=EmbedderClient)
     embedder.embed_texts = AsyncMock(return_value=np.array([[0.0, 1.0]], dtype=np.float32))
@@ -408,7 +408,7 @@ async def test_dry_run_nickname_modifier_preserves_next_pin(
 ) -> None:
     """Dry-run tests peek `_NEXT_KEY` without deleting it; real runs consume it once."""
     fake_redis = FakeRedis(decode_responses=False)
-    store = PinnedNicknameStore(fake_redis)  # type: ignore[arg-type]
+    store = PinnedNicknameStore(fake_redis)
     await store.pin_next("пусяндрий")
 
     space_path = tmp_path / "space.npz"
@@ -515,7 +515,7 @@ async def test_chat_agent_pin_accepts_any_word_without_pet_names_gate(
     (prompts_dir / "chat_agent.md").write_text("Chat agent system prompt", encoding="utf-8")
 
     fake_redis = FakeRedis(decode_responses=False)
-    pinned_store = PinnedNicknameStore(fake_redis)  # type: ignore[arg-type]
+    pinned_store = PinnedNicknameStore(fake_redis)
     tool_outputs: list[dict[str, JsonValue]] = []
     step: list[int] = []
 
@@ -602,7 +602,7 @@ async def test_note_ssot_past_time_guard_update_note_and_redis_history(
     assert undated_exp > ref_now.astimezone(UTC)
 
     fake_redis = FakeRedis(decode_responses=False)
-    history_store = ChatHistoryStore(fake_redis)  # type: ignore[arg-type]
+    history_store = ChatHistoryStore(fake_redis)
     await history_store.append_turn(
         user_id=9004,
         user_text="Забрать стаканы до 9",
@@ -664,7 +664,7 @@ async def test_note_ssot_past_time_guard_update_note_and_redis_history(
         prompt_loader=PromptLoader(prompts_dir),
         openweather_client=MagicMock(spec=OpenWeatherClient),
         settings=test_settings,
-        redis_client=fake_redis,  # type: ignore[arg-type]
+        redis_client=fake_redis,
     )
 
     async with db_manager.session_factory() as session:
@@ -791,7 +791,7 @@ async def test_daily_planner_edge_jitter_and_targeted_edits(test_settings: Setti
             assert gap_min >= test_settings.digest.min_gap_minutes
 
     fake_redis = FakeRedis(decode_responses=False)
-    store = DailyPlanStore(fake_redis, tz=test_settings.tz)  # type: ignore[arg-type]
+    store = DailyPlanStore(fake_redis, tz=test_settings.tz)
     now_local = datetime(2026, 12, 25, 10, 0, tzinfo=test_settings.tz)
 
     added, err1 = await store.edit_plan(
@@ -847,7 +847,7 @@ async def test_chat_agent_edit_daily_plan_syncs_scheduler(
     (prompts_dir / "chat_agent.md").write_text("Chat agent system prompt", encoding="utf-8")
 
     fake_redis = FakeRedis(decode_responses=False)
-    plan_store = DailyPlanStore(fake_redis, tz=test_settings.tz)  # type: ignore[arg-type]
+    plan_store = DailyPlanStore(fake_redis, tz=test_settings.tz)
     synced: list[DailyPlan] = []
 
     async def _on_sync(updated: DailyPlan) -> None:

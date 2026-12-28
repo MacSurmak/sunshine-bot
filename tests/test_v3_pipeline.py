@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import fakeredis.aioredis
@@ -40,8 +40,8 @@ from bot_core.application.daily_planner import (
 )
 from bot_core.application.digest_service import (
     DigestService,
-    _build_composer_tools,
-    _validate_submitted_digest,
+    build_composer_tools,
+    validate_submitted_digest,
 )
 from bot_core.application.digest_trace import (
     DigestTraceRecorder,
@@ -91,8 +91,8 @@ from bot_core.application.pipeline.core_modifiers import (
     NicknameModifier,
     SavedPlacesModifier,
     WeatherModifier,
-    _pick_weighted_favorite,
     build_sampler_state,
+    pick_weighted_favorite,
 )
 from bot_core.application.pipeline.photo_selection import (
     compute_dhash,
@@ -113,7 +113,7 @@ from bot_core.application.pipeline.thematic_modifiers import (
     ImmichMemoryModifier,
     ThisDayInHistoryModifier,
     WorldCityModifier,
-    _format_place_from_levels,
+    format_place_from_levels,
 )
 from bot_core.application.word_ratings import infer_russian_gender, resolve_word_gender
 from bot_core.config.settings import (
@@ -122,6 +122,7 @@ from bot_core.config.settings import (
     ModifierPlacement,
 )
 from bot_core.domain.exceptions import BotCoreError
+from bot_core.domain.formatting import JsonValue
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import DigestReaction, WordRating
 from bot_core.infrastructure.clients.embedder import EmbedderClient
@@ -129,7 +130,6 @@ from bot_core.infrastructure.clients.geo import WorldCity, WorldCityCatalog
 from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
-    JsonValue,
     LlmResponse,
     LlmToolCall,
     OpenWebUiClient,
@@ -526,7 +526,6 @@ async def test_test_builder_checklist_toggle_empty_guard_and_random(
         MagicMock(),
         BuilderCb(action="toggle", value="saved_places"),
         state,
-        user=admin_user,
         digest_service=digest_service,
         responder=responder,
     )
@@ -731,7 +730,7 @@ async def test_earth_news_modifier_verifies_doi_and_rejects_hallucinated_doi() -
     mock_oa.fetch_paper_by_doi = AsyncMock(return_value=paper)
 
     async def run_verified(
-        spec: SubagentSpec,
+        spec: SubagentSpec[EarthScienceSubagentOutput],
         *,
         user_prompt: str,
         on_step: ProgressCallback | None = None,
@@ -752,9 +751,9 @@ async def test_earth_news_modifier_verifies_doi_and_rejects_hallucinated_doi() -
         )
 
     ctx_ok = _make_pipeline_ctx()
-    ctx_ok.subagent.run = AsyncMock(side_effect=run_verified)
     mod = EarthNewsModifier(openalex_client=mock_oa)
-    await mod.run(ctx_ok)
+    with patch.object(ctx_ok.subagent, "run", AsyncMock(side_effect=run_verified)):
+        await mod.run(ctx_ok)
 
     sections = ctx_ok.bus.get(RICH_SECTIONS)
     assert len(sections) == 1
@@ -762,7 +761,7 @@ async def test_earth_news_modifier_verifies_doi_and_rejects_hallucinated_doi() -
     assert any(t.key == "earth_science_doi" and t.value == paper.doi for t in ctx_ok.bus.get(HISTORY_TAGS))
 
     async def run_hallucinated(
-        spec: SubagentSpec,
+        spec: SubagentSpec[EarthScienceSubagentOutput],
         *,
         user_prompt: str,
         on_step: ProgressCallback | None = None,
@@ -782,8 +781,10 @@ async def test_earth_news_modifier_verifies_doi_and_rejects_hallucinated_doi() -
         )
 
     ctx_bad = _make_pipeline_ctx()
-    ctx_bad.subagent.run = AsyncMock(side_effect=run_hallucinated)
-    with pytest.raises(SubagentError, match="unverified DOI"):
+    with (
+        patch.object(ctx_bad.subagent, "run", AsyncMock(side_effect=run_hallucinated)),
+        pytest.raises(SubagentError, match="unverified DOI"),
+    ):
         await mod.run(ctx_bad)
     assert ctx_bad.bus.get(RICH_SECTIONS) == ()
 
@@ -804,12 +805,15 @@ async def test_immich_memory_modifier_builds_slideshow_for_diverse_same_day_phot
     }
     mock_immich = MagicMock(spec=ImmichClient)
     mock_immich.list_album_images = AsyncMock(return_value=assets)
-    mock_immich.download_photo = AsyncMock(side_effect=lambda asset_id: img_map[asset_id])
+    def _get_photo(asset_id: str) -> bytes:
+        return img_map[asset_id]
+
+    mock_immich.download_photo = AsyncMock(side_effect=_get_photo)
 
     received_images: list[int] = []
 
     async def run_vision(
-        spec: SubagentSpec,
+        spec: SubagentSpec[ImmichMemorySubagentOutput],
         *,
         user_prompt: str,
         images: tuple[bytes, ...] = (),
@@ -827,13 +831,13 @@ async def test_immich_memory_modifier_builds_slideshow_for_diverse_same_day_phot
         )
 
     ctx = _make_pipeline_ctx()
-    ctx.subagent.run = AsyncMock(side_effect=run_vision)
     mod = ImmichMemoryModifier(
         immich_client=mock_immich,
         album_id="alb-1",
         geocode_delay_sec=0.0,
     )
-    await mod.run(ctx)
+    with patch.object(ctx.subagent, "run", AsyncMock(side_effect=run_vision)):
+        await mod.run(ctx)
 
     assert received_images == [2]
     assert len(ctx.bus.get(MEDIA_ASSETS)) == 2
@@ -858,7 +862,7 @@ async def test_world_city_and_history_verify_footer_urls_against_searxng() -> No
     )
 
     async def run_wc(
-        spec: SubagentSpec,
+        spec: SubagentSpec[WorldCitySubagentOutput],
         *,
         user_prompt: str,
         on_step: ProgressCallback | None = None,
@@ -877,8 +881,8 @@ async def test_world_city_and_history_verify_footer_urls_against_searxng() -> No
         )
 
     ctx_wc = _make_pipeline_ctx()
-    ctx_wc.subagent.run = AsyncMock(side_effect=run_wc)
-    await wc_mod.run(ctx_wc)
+    with patch.object(ctx_wc.subagent, "run", AsyncMock(side_effect=run_wc)):
+        await wc_mod.run(ctx_wc)
 
     wc_sec = ctx_wc.bus.get(RICH_SECTIONS)[0]
     assert isinstance(wc_sec.blocks[0], InputRichBlockMap)
@@ -887,7 +891,7 @@ async def test_world_city_and_history_verify_footer_urls_against_searxng() -> No
     hist_mod = ThisDayInHistoryModifier(searxng_client=mock_sx)
 
     async def run_hist(
-        spec: SubagentSpec,
+        spec: SubagentSpec[HistorySubagentOutput],
         *,
         user_prompt: str,
         on_step: ProgressCallback | None = None,
@@ -906,8 +910,8 @@ async def test_world_city_and_history_verify_footer_urls_against_searxng() -> No
         )
 
     ctx_hist = _make_pipeline_ctx()
-    ctx_hist.subagent.run = AsyncMock(side_effect=run_hist)
-    await hist_mod.run(ctx_hist)
+    with patch.object(ctx_hist.subagent, "run", AsyncMock(side_effect=run_hist)):
+        await hist_mod.run(ctx_hist)
 
     hist_sec = ctx_hist.bus.get(RICH_SECTIONS)[0]
     assert isinstance(hist_sec.blocks[0], InputRichBlockDetails)
@@ -915,8 +919,8 @@ async def test_world_city_and_history_verify_footer_urls_against_searxng() -> No
 
 
 def test_format_place_from_levels_joins_all_deduplicated_levels() -> None:
-    """_format_place_from_levels preserves the complete deduplicated address chain for the vision subagent."""
-    kostroma = _format_place_from_levels(
+    """format_place_from_levels preserves the complete deduplicated address chain for the vision subagent."""
+    kostroma = format_place_from_levels(
         levels=[
             PlaceLevel(kind="spot", label="Советская улица"),
             PlaceLevel(kind="district", label="Центральный район"),
@@ -927,7 +931,7 @@ def test_format_place_from_levels_joins_all_deduplicated_levels() -> None:
     )
     assert kostroma == "Советская улица, Центральный район, Кострома"
 
-    tula = _format_place_from_levels(
+    tula = format_place_from_levels(
         levels=[
             PlaceLevel(kind="district", label="Советский территориальный округ"),
             PlaceLevel(kind="city", label="Тула"),
@@ -1044,9 +1048,9 @@ async def test_subagent_runner_reports_detailed_tool_trace_and_llm_call_count(
     assert "LLM: 2" in trace_html
 
 
-def test_format_place_from_levels_keeps_area_for_small_village() -> None:
+def testformat_place_from_levels_keeps_area_for_small_village() -> None:
     """Small village place labels retain their enclosing municipality/county area."""
-    label = _format_place_from_levels(
+    label = format_place_from_levels(
         levels=[
             PlaceLevel(kind="city", label="Толстоухово"),
             PlaceLevel(kind="area", label="Калязинский муниципальный округ"),
@@ -1057,9 +1061,9 @@ def test_format_place_from_levels_keeps_area_for_small_village() -> None:
     assert label == "Толстоухово, Калязинский муниципальный округ"
 
 
-def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
+def testvalidate_submitted_digest_rejects_first_person_feminine_slip() -> None:
     """submit_digest validates structured fields, gender slips, and strict section_id attachment."""
-    bad_args = {
+    bad_args: dict[str, JsonValue] = {
         "greeting": "Привет!",
         "blocks": [
             {
@@ -1072,11 +1076,11 @@ def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
         ],
         "closing": "Обнимаю тебя!",
     }
-    submitted, err = _validate_submitted_digest(arguments=bad_args)
+    submitted, err = validate_submitted_digest(arguments=bad_args)
     assert submitted is None
     assert "gender slip" in err.lower()
 
-    good_args = {
+    good_args: dict[str, JsonValue] = {
         "greeting": "Привет!",
         "blocks": [
             {
@@ -1089,7 +1093,7 @@ def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
         ],
         "closing": "Обнимаю крепко!",
     }
-    submitted_ok, err_ok = _validate_submitted_digest(
+    submitted_ok, err_ok = validate_submitted_digest(
         arguments=good_args,
         available_section_ids=frozenset({"world_city"}),
     )
@@ -1097,7 +1101,7 @@ def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
     assert err_ok == ""
 
     # Reject missing required section_id
-    missing_sec, err_missing = _validate_submitted_digest(
+    missing_sec, err_missing = validate_submitted_digest(
         arguments=good_args,
         available_section_ids=frozenset({"world_city", "immich_memory"}),
     )
@@ -1105,7 +1109,7 @@ def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
     assert "missing required section_id" in err_missing.lower()
 
     # Reject unknown section_id
-    unknown_sec, err_unknown = _validate_submitted_digest(
+    unknown_sec, err_unknown = validate_submitted_digest(
         arguments={
             "greeting": "Привет!",
             "blocks": [{"text": "Погода сегодня отличная и солнечная для прогулок.", "section_id": "fake_id"}],
@@ -1117,7 +1121,7 @@ def test_validate_submitted_digest_rejects_first_person_feminine_slip() -> None:
     assert "unknown section_id" in err_unknown.lower()
 
     # Reject duplicate section_id
-    dup_sec, err_dup = _validate_submitted_digest(
+    dup_sec, err_dup = validate_submitted_digest(
         arguments={
             "greeting": "Привет!",
             "blocks": [
@@ -1186,7 +1190,7 @@ def _make_tiny_space(npz_path: Path | None = None) -> NicknameSpace:
 
 def test_slotless_daily_planner_guarantees_and_spacing() -> None:
     """Slotless daily planner guarantees first-message required modifiers, spacing, and slot_cost."""
-    tools = _build_composer_tools()
+    tools = build_composer_tools()
     assert len(tools) == 1
     fn = tools[0]["function"]
     assert isinstance(fn, dict)
@@ -1419,7 +1423,8 @@ async def test_append_words_to_space_and_embedder_client(tmp_path: Path) -> None
         raw_vectors = await embedder.embed_texts(prompts, expected_dim=raw_dim)
 
     assert raw_vectors.shape == (1, raw_dim)
-    assert abs(float(np.linalg.norm(raw_vectors[0])) - 1.0) < 1e-5
+    norm_val = float(np.sqrt(float(np.dot(raw_vectors[0], raw_vectors[0]))))
+    assert abs(norm_val - 1.0) < 1e-5
 
     # Exact mathematical parity with offline build_nickname_space.py formula
     expected_proj = (raw_vectors.astype(np.float64) - space.mu.astype(np.float64)) @ space.w_pca.astype(
@@ -1921,8 +1926,10 @@ def test_make_user_message_interleaves_labeled_images_strictly() -> None:
     assert len(content) == 5
     assert content[0] == {"type": "text", "text": "Context header"}
     assert content[1] == {"type": "text", "text": "Фото 1 (15:05, Тула):"}
+    assert isinstance(content[2], dict)
     assert content[2]["type"] == "image_url"
     assert content[3] == {"type": "text", "text": "Фото 2 (15:08, Тула):"}
+    assert isinstance(content[4], dict)
     assert content[4]["type"] == "image_url"
 
 
@@ -1940,13 +1947,16 @@ async def test_immich_memory_maps_captions_by_explicit_photo_index_and_validates
     }
     mock_immich = MagicMock(spec=ImmichClient)
     mock_immich.list_album_images = AsyncMock(return_value=assets)
-    mock_immich.download_photo = AsyncMock(side_effect=lambda asset_id: img_map[asset_id])
+    def _get_photo(asset_id: str) -> bytes:
+        return img_map[asset_id]
 
-    captured_spec: list[SubagentSpec] = []
+    mock_immich.download_photo = AsyncMock(side_effect=_get_photo)
+
+    captured_spec: list[SubagentSpec[ImmichMemorySubagentOutput]] = []
     captured_labels: list[tuple[str, ...]] = []
 
     async def run_reversed(
-        spec: SubagentSpec,
+        spec: SubagentSpec[ImmichMemorySubagentOutput],
         *,
         user_prompt: str,
         images: tuple[bytes, ...] = (),
@@ -1968,9 +1978,9 @@ async def test_immich_memory_maps_captions_by_explicit_photo_index_and_validates
         )
 
     ctx = _make_pipeline_ctx()
-    ctx.subagent.run = AsyncMock(side_effect=run_reversed)
     mod = ImmichMemoryModifier(immich_client=mock_immich, album_id="alb-tula", geocode_delay_sec=0.0)
-    await mod.run(ctx)
+    with patch.object(ctx.subagent, "run", AsyncMock(side_effect=run_reversed)):
+        await mod.run(ctx)
 
     assert len(captured_labels) == 1
     assert len(captured_labels[0]) == 2
@@ -1983,10 +1993,13 @@ async def test_immich_memory_maps_captions_by_explicit_photo_index_and_validates
     assert isinstance(slideshow, InputRichBlockSlideshow)
     assert len(slideshow.blocks) == 2
     # Photo 1 (15:05) must get caption for photo_index=1, Photo 2 (15:08) must get caption for photo_index=2
-    assert slideshow.blocks[0].caption is not None
-    assert slideshow.blocks[1].caption is not None
-    cap1_text = str(slideshow.blocks[0].caption.text)
-    cap2_text = str(slideshow.blocks[1].caption.text)
+    block0, block1 = slideshow.blocks[0], slideshow.blocks[1]
+    assert isinstance(block0, InputRichBlockPhoto)
+    assert isinstance(block1, InputRichBlockPhoto)
+    assert block0.caption is not None
+    assert block1.caption is not None
+    cap1_text = str(block0.caption)
+    cap2_text = str(block1.caption)
     assert "Пара керамических котов" in cap1_text
     assert "Портрет на фоне собора" in cap2_text
 
@@ -2016,24 +2029,27 @@ async def test_immich_memory_maps_captions_by_explicit_photo_index_and_validates
 
 
 def test_weighted_favorite_sampling_prefers_rating_5_over_rating_4(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_pick_weighted_favorite gives rating=5 exactly 3x weight over rating=4 and excludes last lemma."""
+    """pick_weighted_favorite gives rating=5 exactly 3x weight over rating=4 and excludes last lemma."""
     w5 = WordRating(word="пусяндрий", lemma="пусяндрий", rating=5, gender="masc")
     w4 = WordRating(word="кнопа", lemma="кнопа", rating=4, gender="femn")
 
     tickets = itertools.cycle([0, 1, 2, 3])
+    def _fake_randbelow(n: int) -> int:
+        return next(tickets) % n
+
     monkeypatch.setattr(
         "bot_core.application.pipeline.core_modifiers.secrets.randbelow",
-        lambda n: next(tickets) % n,
+        _fake_randbelow,
     )
-    picks = [_pick_weighted_favorite((w5, w4)).word for _ in range(4)]
+    picks = [pick_weighted_favorite((w5, w4)).word for _ in range(4)]
     assert picks == ["пусяндрий", "пусяндрий", "пусяндрий", "кнопа"]
 
     # When exclude_lemma matches w5 and len > 1, only w4 remains
-    picked_excl = _pick_weighted_favorite((w5, w4), exclude_lemma="пусяндрий")
+    picked_excl = pick_weighted_favorite((w5, w4), exclude_lemma="пусяндрий")
     assert picked_excl.word == "кнопа"
 
     # When only 1 favorite exists, exclude_lemma still returns it instead of failing
-    picked_single = _pick_weighted_favorite((w5,), exclude_lemma="пусяндрий")
+    picked_single = pick_weighted_favorite((w5,), exclude_lemma="пусяндрий")
     assert picked_single.word == "пусяндрий"
 
 

@@ -13,11 +13,13 @@ Extension Point:
     Extend section models in `schema.py` when adding new feature locale files.
 """
 
+from typing import Final
+
 from bot_core.lexicon.loader import LexiconRegistry, load_lexicon
 from bot_core.lexicon.plural import plural_ru
 from bot_core.lexicon.schema import AdminLexicon, CommonLexicon, ErrorsLexicon, LexiconSchema
 
-__all__ = [
+__all__: Final[tuple[str, ...]] = (
     "AdminLexicon",
     "CommonLexicon",
     "ErrorsLexicon",
@@ -25,4 +27,4 @@ __all__ = [
     "LexiconSchema",
     "load_lexicon",
     "plural_ru",
-]
+)

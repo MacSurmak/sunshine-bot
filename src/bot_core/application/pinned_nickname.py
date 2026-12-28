@@ -17,8 +17,9 @@ Invariants:
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
-from typing import Final
+from typing import Final, cast
 
 from redis.asyncio import Redis
 
@@ -105,8 +106,12 @@ class PinnedNicknameStore:
 
     async def _scan_date_keys(self) -> list[str]:
         keys: list[str] = []
-        async for raw_key in self._redis.scan_iter(match=f"{_DATE_KEY_PREFIX}*"):
-            key_str = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
+        key_iter = cast(
+            AsyncIterator[str | bytes],
+            self._redis.scan_iter(match=f"{_DATE_KEY_PREFIX}*"),
+        )
+        async for raw_key in key_iter:
+            key_str = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else raw_key
             keys.append(key_str)
         return keys
 

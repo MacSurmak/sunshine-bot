@@ -271,7 +271,7 @@ class ScreenManager:
                 chat_id=chat_id,
                 photo=photo,
                 document=document,
-                caption=text if text else None,
+                caption=text or None,
                 reply_markup=reply_markup,
             )
         media_msg = await self._send_media_once(
@@ -350,6 +350,40 @@ class ScreenManager:
             reply_markup=reply_markup,
         )
 
+    @staticmethod
+    def _editable_target_id(
+        *,
+        prev: ActiveScreen | None,
+        source_callback: CallbackQuery | None,
+        force_new: bool,
+        has_media: bool,
+    ) -> int | None:
+        if force_new or has_media or prev is None or not prev.editable:
+            return None
+        if source_callback is None or not isinstance(source_callback.message, Message):
+            return None
+        if _is_media_message(source_callback.message):
+            return None
+        if source_callback.message.message_id != prev.message_id:
+            return None
+        return source_callback.message.message_id
+
+    async def _retire_active_and_source(
+        self,
+        *,
+        chat_id: int,
+        prev: ActiveScreen | None,
+        source_callback: CallbackQuery | None,
+    ) -> None:
+        prev_id = prev.message_id if prev is not None else None
+        await self._retire_previous(chat_id, prev_id)
+        if (
+            source_callback is not None
+            and isinstance(source_callback.message, Message)
+            and source_callback.message.message_id != prev_id
+        ):
+            await self._retire_previous(chat_id, source_callback.message.message_id)
+
     async def show_screen(
         self,
         *,
@@ -370,38 +404,25 @@ class ScreenManager:
 
         async with self._get_lock(chat_id):
             prev = await self._load_active_screen(chat_id)
-            prev_id = prev.message_id if prev is not None else None
-
-            can_edit = (
-                not force_new
-                and not has_media
-                and prev is not None
-                and prev.editable
-                and source_callback is not None
-                and isinstance(source_callback.message, Message)
-                and not _is_media_message(source_callback.message)
-                and source_callback.message.message_id == prev.message_id
+            target_msg_id = self._editable_target_id(
+                prev=prev,
+                source_callback=source_callback,
+                force_new=force_new,
+                has_media=has_media,
             )
-
-            if can_edit and source_callback is not None and isinstance(source_callback.message, Message):
-                target_msg_id = source_callback.message.message_id
-                edited = await self._try_edit_in_place(
-                    chat_id=chat_id,
-                    message_id=target_msg_id,
-                    text=text,
-                    reply_markup=reply_markup,
-                )
-                if edited:
-                    return None
-
-            await self._retire_previous(chat_id, prev_id)
-            if (
-                source_callback is not None
-                and isinstance(source_callback.message, Message)
-                and source_callback.message.message_id != prev_id
+            if target_msg_id is not None and await self._try_edit_in_place(
+                chat_id=chat_id,
+                message_id=target_msg_id,
+                text=text,
+                reply_markup=reply_markup,
             ):
-                await self._retire_previous(chat_id, source_callback.message.message_id)
+                return None
 
+            await self._retire_active_and_source(
+                chat_id=chat_id,
+                prev=prev,
+                source_callback=source_callback,
+            )
             sent = await self._send_payload(
                 chat_id=chat_id,
                 text=text,
@@ -409,13 +430,8 @@ class ScreenManager:
                 photo=photo,
                 document=document,
             )
-            if sent is not None:
-                await self._save_active_screen(
-                    chat_id,
-                    ActiveScreen(message_id=sent.message_id, editable=not has_media),
-                )
-            else:
-                await self._save_active_screen(chat_id, None)
+            active = ActiveScreen(message_id=sent.message_id, editable=not has_media) if sent is not None else None
+            await self._save_active_screen(chat_id, active)
             return sent
 
     async def push_screen(
@@ -507,7 +523,7 @@ class ScreenManager:
                 await self._save_active_screen(chat_id, None)
                 return None
 
-            if sent is not None and reply_markup is not None:
+            if reply_markup is not None:
                 await self._save_active_screen(
                     chat_id,
                     ActiveScreen(message_id=sent.message_id, editable=False),
@@ -696,4 +712,17 @@ class Responder:
             message_id=message_id,
             reply_markup=reply_markup,
             only_if_active=only_if_active,
+        )
+
+    async def send_rich_notice(
+        self,
+        *,
+        rich_message: InputRichMessage,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> Message | None:
+        """Sends a Bot API 10+ Rich Message in the current chat, retiring prior screen buttons."""
+        return await self._screen_manager.send_rich_notice(
+            chat_id=self._chat_id,
+            rich_message=rich_message,
+            reply_markup=reply_markup,
         )

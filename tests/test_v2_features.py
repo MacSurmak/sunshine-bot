@@ -3,7 +3,6 @@ unified city telemetry, Zipf rarity bell curve, dry-run slot time, and admin tra
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, date, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -65,54 +64,11 @@ from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
 from bot_core.infrastructure.nicknames.sampler import (
-    NicknameSpace,
-    _compute_familiarity,
-    load_nickname_space,
+    compute_familiarity,
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import LexiconRegistry
 from bot_core.presentation.messaging.screen_manager import ScreenManager
-
-
-def _build_synthetic_space(tmp_path: Path, count: int = 60) -> NicknameSpace:
-    """Builds a minimal valid `.npz` nickname space for offline tests."""
-    rng = np.random.default_rng(7)
-    words = np.array([f"word{i:03d}" for i in range(count)], dtype="<U16")
-    lemmas = words.copy()
-    gender = np.zeros(count, dtype=np.int8)
-    number = np.zeros(count, dtype=np.int8)
-    is_indecl = np.zeros(count, dtype=np.bool_)
-    zipf = np.full(count, 2.7, dtype=np.float32)
-    raw_e = rng.standard_normal((count, 16)).astype(np.float32)
-    norms = np.linalg.norm(raw_e, axis=1, keepdims=True)
-    semantic = (raw_e / np.maximum(norms, 1e-8)).astype(np.float32)
-    r_k = np.full(count, 0.1, dtype=np.float32)
-    b_init = rng.standard_normal(count).astype(np.float32)
-    npz_path = tmp_path / "test_space.npz"
-    np.savez(
-        npz_path,
-        words=words,
-        lemmas=lemmas,
-        gender=gender,
-        number=number,
-        is_indeclinable=is_indecl,
-        zipf=zipf,
-        E=semantic.astype(np.float16),
-        r_k=r_k,
-        b_init=b_init,
-        mu=np.zeros(16, dtype=np.float32),
-        w_pca=np.eye(16, dtype=np.float32),
-        meta_json=np.array(
-            json.dumps(
-                {
-                    "version": "test",
-                    "instruction_template": "Instruct: test\nQuery: {word}",
-                    "csls_k": 5,
-                }
-            )
-        ),
-    )
-    return load_nickname_space(npz_path)
 
 
 def test_formatting_never_emits_signed_zero() -> None:
@@ -132,7 +88,7 @@ def test_formatting_never_emits_signed_zero() -> None:
 
 def test_zipf_familiarity_bell_curve_prefers_vivid_rare_words() -> None:
     """Gaussian familiarity peaks at rare-but-known Zipf (~2.65) and penalizes clichés."""
-    scores = _compute_familiarity(np.array([0.8, 2.65, 4.8], dtype=np.float32))
+    scores = compute_familiarity(np.array([0.8, 2.65, 4.8], dtype=np.float32))
     assert float(scores[1]) > 0.95
     assert float(scores[1]) > float(scores[2])
     assert float(scores[1]) > float(scores[0])

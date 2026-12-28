@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 from pydantic import SecretStr
 
+from bot_core.domain.formatting import JsonValue
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import DigestReaction
 from bot_core.infrastructure.clients.geo import (
@@ -30,7 +31,7 @@ from bot_core.infrastructure.clients.geo import (
     WorldCityCatalog,
     classify_climate_zone,
 )
-from bot_core.infrastructure.clients.llm import JsonValue, OpenWebUiClient, make_tool_result_message
+from bot_core.infrastructure.clients.llm import OpenWebUiClient, make_tool_result_message
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
     WeatherNotFoundError,

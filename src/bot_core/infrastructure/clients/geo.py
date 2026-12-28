@@ -36,6 +36,8 @@ from typing import Final
 import httpx
 from loguru import logger
 
+from bot_core.domain.formatting import JsonValue
+
 _NOAA_KP_URL: Final[str] = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json"
 _SOLAR_ZENITH_RAD: Final[float] = math.radians(90.833)
 _MINUTES_PER_DAY: Final[float] = 1440.0
@@ -275,7 +277,7 @@ class GeoTelemetryClient:
             return None
 
         try:
-            payload = response.json()
+            payload: JsonValue = response.json()
         except ValueError as exc:
             logger.warning("NOAA Kp-index JSON parse failed: {}", exc)
             return None

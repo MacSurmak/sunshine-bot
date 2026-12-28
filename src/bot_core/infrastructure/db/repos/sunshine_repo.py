@@ -25,6 +25,7 @@ from typing import Final
 from sqlalchemy import desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot_core.domain.formatting import JsonValue
 from bot_core.domain.sunshine import (
     ContextNote,
     DailyDigest,
@@ -186,7 +187,7 @@ class SunshineRepository:
         rows = (await self._session.execute(stmt)).scalars().all()
         words: set[str] = set()
         for raw_json in rows:
-            parsed = json.loads(raw_json)
+            parsed: JsonValue = json.loads(raw_json)
             if isinstance(parsed, list):
                 for item in parsed:
                     if isinstance(item, str):

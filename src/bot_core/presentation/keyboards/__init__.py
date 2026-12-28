@@ -15,6 +15,8 @@ Extension Point:
     Add feature-specific keyboard modules alongside `common_kb` and `admin_kb`.
 """
 
+from typing import Final
+
 from bot_core.presentation.keyboards.admin_kb import (
     admin_broadcast_confirm_kb,
     admin_cancel_kb,
@@ -29,7 +31,7 @@ from bot_core.presentation.keyboards.common_kb import (
 )
 from bot_core.presentation.keyboards.paginator import build_pagination_row
 
-__all__ = [
+__all__: Final[tuple[str, ...]] = (
     "admin_broadcast_confirm_kb",
     "admin_cancel_kb",
     "admin_panel_kb",
@@ -40,4 +42,4 @@ __all__ = [
     "main_menu_kb",
     "set_bot_commands",
     "sync_user_commands",
-]
+)

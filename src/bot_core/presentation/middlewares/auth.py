@@ -86,7 +86,7 @@ async def _notify_denied(
         return
     if isinstance(inner, CallbackQuery):
         await inner.answer(alert_text, show_alert=True)
-    elif isinstance(inner, Message):
+    else:
         await responder.send_to(chat_id=user.telegram_id, text=notice_text)
 
 

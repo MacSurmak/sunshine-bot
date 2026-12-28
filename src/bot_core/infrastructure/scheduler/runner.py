@@ -21,10 +21,17 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from typing import Protocol, cast
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from loguru import logger
+
+
+class _ScheduledJob(Protocol):
+    """Minimal structural type for untyped APScheduler Job objects."""
+
+    id: str
 
 
 class SchedulerManager:
@@ -81,8 +88,9 @@ class SchedulerManager:
     def remove_jobs_with_prefix(self, prefix: str) -> int:
         """Removes all scheduled jobs whose ID starts with `prefix`."""
         removed = 0
-        for job in self._scheduler.get_jobs():
-            if isinstance(job.id, str) and job.id.startswith(prefix):
+        jobs = cast(list[_ScheduledJob], self._scheduler.get_jobs())
+        for job in jobs:
+            if job.id.startswith(prefix):
                 self._scheduler.remove_job(job.id)
                 removed += 1
         return removed

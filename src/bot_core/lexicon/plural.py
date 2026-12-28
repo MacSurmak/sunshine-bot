@@ -17,10 +17,12 @@ Extension Point:
 
 from __future__ import annotations
 
-_ELEVEN: int = 11
-_FOURTEEN: int = 14
-_TWO: int = 2
-_FOUR: int = 4
+from typing import Final
+
+_ELEVEN: Final[int] = 11
+_FOURTEEN: Final[int] = 14
+_TWO: Final[int] = 2
+_FOUR: Final[int] = 4
 
 
 def plural_ru(count: int, forms: tuple[str, str, str]) -> str:

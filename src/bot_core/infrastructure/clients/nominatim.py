@@ -27,6 +27,8 @@ from typing import Final
 import httpx
 from loguru import logger
 
+from bot_core.domain.formatting import JsonValue
+
 _NOMINATIM_REVERSE_URL: Final[str] = "https://nominatim.openstreetmap.org/reverse"
 _NOMINATIM_USER_AGENT: Final[str] = "sunshine-bot/1.0 (+https://github.com/MacSurmak/sunshine-bot)"
 _MAX_LABEL_LEN: Final[int] = 64
@@ -101,12 +103,12 @@ def _is_meaningful_spot_name(name: str) -> bool:
     return any(ch.isalpha() for ch in stripped)
 
 
-def _extract_levels_from_payload(payload: dict[str, str | dict[str, str]]) -> list[PlaceLevel]:
+def _extract_levels_from_payload(payload: dict[str, JsonValue]) -> list[PlaceLevel]:
     raw_address = payload.get("address")
     address: dict[str, str] = {}
     if isinstance(raw_address, dict):
         for k, v in raw_address.items():
-            if isinstance(k, str) and isinstance(v, str):
+            if isinstance(v, str):
                 address[k] = v
 
     raw_name = payload.get("name")
@@ -193,7 +195,7 @@ class ReverseGeocoderClient:
             )
             return []
         try:
-            payload = response.json()
+            payload: JsonValue = response.json()
         except ValueError as exc:
             logger.warning("Nominatim reverse geocoding JSON parse failed: {}", exc)
             return []

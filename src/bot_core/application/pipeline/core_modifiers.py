@@ -92,7 +92,7 @@ _FAVORITE_RATING_WEIGHTS: Final[MappingProxyType[int, int]] = MappingProxyType({
 _LIKED_MIN_RATING: Final[int] = 4
 
 
-def _pick_weighted_favorite(
+def pick_weighted_favorite(
     favorites: Sequence[WordRating],
     *,
     exclude_lemma: str | None = None,
@@ -135,7 +135,7 @@ def build_sampler_state(
         if idx is None or idx in rated_indices:
             continue
         rated_indices.add(idx)
-        updated = record.updated_at if record.updated_at is not None else now_utc
+        updated = record.updated_at
         if updated.tzinfo is None:
             updated = updated.replace(tzinfo=UTC)
         age_days = max(0.0, (now_utc - updated).total_seconds() / 86400.0)
@@ -349,6 +349,67 @@ class NicknameModifier:
     def auto_provide(self) -> bool:
         return False
 
+    async def _try_publish_followup_nickname(
+        self,
+        ctx: PipelineContext,
+        repo: SunshineRepository,
+        *,
+        day_start_utc: datetime,
+        day_end_utc: datetime,
+    ) -> bool:
+        """Handles follow-up daily digests via liked today's word or weighted favorites."""
+        if ctx.is_dry_run and ctx.slot_id == "plan_1":
+            return False
+        primary_today = await repo.get_today_primary_digest(
+            start_utc=day_start_utc,
+            end_utc=day_end_utc,
+        )
+        if primary_today is None:
+            return False
+
+        primary_record = await repo.get_word_rating(primary_today.base_word)
+        primary_rating = (
+            primary_record.rating
+            if primary_record is not None
+            else (
+                int(primary_today.reaction)
+                if primary_today.reaction in ("1", "2", "3", "4", "5")
+                else 0
+            )
+        )
+        if primary_rating >= _LIKED_MIN_RATING:
+            base_word = primary_today.base_word.strip().lower()
+            stripped_display = primary_today.display_word.strip()
+            display_word = (stripped_display if stripped_display else base_word).lower()
+            explicit_gender = (
+                primary_record.gender
+                if primary_record is not None and primary_record.gender in KNOWN_WORD_GENDERS
+                else None
+            )
+            self._publish_selected(
+                ctx,
+                base_word=base_word,
+                display_word=display_word,
+                word_source="today_liked",
+                explicit_gender=explicit_gender,
+            )
+            return True
+
+        favorites = await repo.list_word_ratings(min_rating=4)
+        if not favorites:
+            return False
+        last_word = await repo.get_last_digest_word()
+        chosen = pick_weighted_favorite(favorites, exclude_lemma=last_word)
+        explicit_gender = chosen.gender if chosen.gender in KNOWN_WORD_GENDERS else None
+        self._publish_selected(
+            ctx,
+            base_word=chosen.lemma,
+            display_word=chosen.word.strip().lower(),
+            word_source="favorite",
+            explicit_gender=explicit_gender,
+        )
+        return True
+
     async def run(self, ctx: PipelineContext) -> None:
         if await _resolve_and_publish_pinned_nickname(
             ctx,
@@ -367,53 +428,13 @@ class NicknameModifier:
 
         async with ctx.session_factory() as session:
             repo = SunshineRepository(session)
-            primary_today = await repo.get_today_primary_digest(
-                start_utc=day_start_utc,
-                end_utc=day_end_utc,
-            )
-            if primary_today is not None and not (ctx.is_dry_run and ctx.slot_id == "plan_1"):
-                primary_record = await repo.get_word_rating(primary_today.base_word)
-                primary_rating = (
-                    primary_record.rating
-                    if primary_record is not None
-                    else (
-                        int(primary_today.reaction)
-                        if primary_today.reaction in ("1", "2", "3", "4", "5")
-                        else 0
-                    )
-                )
-                if primary_rating >= _LIKED_MIN_RATING:
-                    base_word = primary_today.base_word.strip().lower()
-                    display_word = (primary_today.display_word.strip() or base_word).lower()
-                    explicit_gender = (
-                        primary_record.gender
-                        if primary_record is not None and primary_record.gender in KNOWN_WORD_GENDERS
-                        else None
-                    )
-                    self._publish_selected(
-                        ctx,
-                        base_word=base_word,
-                        display_word=display_word,
-                        word_source="today_liked",
-                        explicit_gender=explicit_gender,
-                    )
-                    return
-
-                favorites = await repo.list_word_ratings(min_rating=4)
-                if favorites:
-                    last_word = await repo.get_last_digest_word()
-                    chosen = _pick_weighted_favorite(favorites, exclude_lemma=last_word)
-                    explicit_gender = (
-                        chosen.gender if chosen.gender in KNOWN_WORD_GENDERS else None
-                    )
-                    self._publish_selected(
-                        ctx,
-                        base_word=chosen.lemma,
-                        display_word=chosen.word.strip().lower(),
-                        word_source="favorite",
-                        explicit_gender=explicit_gender,
-                    )
-                    return
+            if await self._try_publish_followup_nickname(
+                ctx,
+                repo,
+                day_start_utc=day_start_utc,
+                day_end_utc=day_end_utc,
+            ):
+                return
 
             since_utc = now_utc - timedelta(days=self._history_context_days)
             recent_digests = await repo.list_digests_since(since_utc)

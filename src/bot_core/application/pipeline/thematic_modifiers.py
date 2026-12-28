@@ -145,7 +145,7 @@ class _ResolvedStop:
     photo_count: int
 
 
-def _format_place_from_levels(
+def format_place_from_levels(
     *,
     levels: list[PlaceLevel],
     exif_city: str,
@@ -526,13 +526,13 @@ class ImmichMemoryModifier:
                     lat=stop.centroid_lat,
                     lon=stop.centroid_lon,
                 )
-                label = _format_place_from_levels(
+                label = format_place_from_levels(
                     levels=levels,
                     exif_city=stop.exif_city,
                     exif_country=stop.exif_country,
                 )
             else:
-                label = _format_place_from_levels(
+                label = format_place_from_levels(
                     levels=[],
                     exif_city=stop.exif_city,
                     exif_country=stop.exif_country,

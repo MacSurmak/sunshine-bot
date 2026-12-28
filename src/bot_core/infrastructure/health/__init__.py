@@ -13,6 +13,8 @@ Extension Point:
     Add extra dependency checks inside `HealthServer._handle_ready`.
 """
 
+from typing import Final
+
 from bot_core.infrastructure.health.server import HealthServer
 
-__all__ = ["HealthServer"]
+__all__: Final[tuple[str, ...]] = ("HealthServer",)
