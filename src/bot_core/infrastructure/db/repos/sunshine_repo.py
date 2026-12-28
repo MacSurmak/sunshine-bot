@@ -30,11 +30,13 @@ from bot_core.domain.sunshine import (
     DailyDigest,
     DigestDelivery,
     DigestReaction,
-    PetName,
     SavedPlace,
     ShortlistLog,
+    WordRating,
 )
 
+_MIN_WORD_RATING: Final[int] = 1
+_MAX_WORD_RATING: Final[int] = 5
 _FAVORITE_REACTIONS: Final[tuple[str, ...]] = (
     DigestReaction.RATE_5.value,
     DigestReaction.RATE_4.value,
@@ -374,84 +376,101 @@ class SunshineRepository:
         return True
 
 
-    async def get_today_rated_nickname(
+    async def get_today_primary_digest(
         self,
         *,
         start_utc: datetime,
         end_utc: datetime,
     ) -> DailyDigest | None:
-        """Returns today's morning nickname digest if rated 4 or 5, else None."""
+        """Returns today's first delivered digest that carried a nickname, or None."""
         stmt = (
             select(DailyDigest)
             .where(
                 DailyDigest.created_at >= start_utc,
                 DailyDigest.created_at < end_utc,
                 DailyDigest.base_word != "",
-                DailyDigest.reaction.in_(_FAVORITE_REACTIONS),
             )
+            .order_by(DailyDigest.created_at.asc(), DailyDigest.id.asc())
+            .limit(1)
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_last_digest_word(self) -> str | None:
+        """Returns the lowercase `base_word` of the most recent digest with a word, or None."""
+        stmt = (
+            select(DailyDigest.base_word)
+            .where(DailyDigest.base_word != "")
             .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
             .limit(1)
         )
         result = await self._session.execute(stmt)
-        return result.scalar_one_or_none()
+        raw = result.scalar_one_or_none()
+        if raw is None:
+            return None
+        cleaned = raw.strip().lower()
+        return cleaned if cleaned else None
 
-    async def get_pet_name_by_lemma(self, word: str) -> PetName | None:
-        """Fetches an active pet name by case-insensitive lemma."""
+    async def get_word_rating(self, word: str) -> WordRating | None:
+        """Fetches a unified `WordRating` record by case-insensitive lemma."""
         lemma = word.strip().lower()
-        stmt = (
-            select(PetName)
-            .where(PetName.lemma == lemma, PetName.is_active.is_(True))
-            .limit(1)
-        )
+        stmt = select(WordRating).where(WordRating.lemma == lemma).limit(1)
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def list_active_pet_names(self) -> list[PetName]:
-        """Returns all active user-curated pet names ordered alphabetically."""
-        stmt = (
-            select(PetName)
-            .where(PetName.is_active.is_(True))
-            .order_by(PetName.lemma.asc(), PetName.id.asc())
-        )
+    async def list_word_ratings(
+        self,
+        *,
+        min_rating: int | None = None,
+        max_rating: int | None = None,
+    ) -> list[WordRating]:
+        """Returns unified `WordRating` records ordered by rating DESC, lemma ASC."""
+        stmt = select(WordRating)
+        if min_rating is not None:
+            stmt = stmt.where(WordRating.rating >= min_rating)
+        if max_rating is not None:
+            stmt = stmt.where(WordRating.rating <= max_rating)
+        stmt = stmt.order_by(desc(WordRating.rating), WordRating.lemma.asc(), WordRating.id.asc())
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def add_pet_name(
+    async def upsert_word_rating(
         self,
         *,
         word: str,
-        added_by: int,
-        source: str = "manual",
+        rating: int,
         gender: str = "unknown",
-    ) -> tuple[PetName, bool]:
-        """Adds or reactivates a pet name idempotently, returning `(record, created)`."""
+        lemma: str | None = None,
+    ) -> tuple[WordRating, bool]:
+        """Inserts or updates a unified `WordRating` (1..5), returning `(record, created)`."""
+        if rating < _MIN_WORD_RATING or rating > _MAX_WORD_RATING:
+            msg = f"Word rating must be between 1 and 5, got {rating}"
+            raise ValueError(msg)
         cleaned = word.strip()
-        lemma = cleaned.lower()
-        stmt = select(PetName).where(PetName.lemma == lemma).limit(1)
+        resolved_lemma = (lemma.strip().lower() if lemma is not None and lemma.strip() else cleaned.lower())
+        stmt = select(WordRating).where(WordRating.lemma == resolved_lemma).limit(1)
         existing = (await self._session.execute(stmt)).scalar_one_or_none()
         if existing is not None:
             existing.word = cleaned
-            existing.is_active = True
+            existing.rating = rating
             if gender != "unknown":
                 existing.gender = gender
             await self._session.flush()
             return existing, False
-        record = PetName(
+        record = WordRating(
             word=cleaned,
-            lemma=lemma,
-            added_by=added_by,
-            source=source,
+            lemma=resolved_lemma,
+            rating=rating,
             gender=gender,
-            is_active=True,
         )
         self._session.add(record)
         await self._session.flush()
         return record, True
 
-    async def delete_pet_name(self, word: str) -> bool:
-        """Deletes a pet name by case-insensitive lemma; returns False if not found."""
+    async def delete_word_rating(self, word: str) -> bool:
+        """Deletes a `WordRating` by case-insensitive lemma; returns False if not found."""
         lemma = word.strip().lower()
-        stmt = select(PetName).where(PetName.lemma == lemma).limit(1)
+        stmt = select(WordRating).where(WordRating.lemma == lemma).limit(1)
         existing = (await self._session.execute(stmt)).scalar_one_or_none()
         if existing is None:
             return False

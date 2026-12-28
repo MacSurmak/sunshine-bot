@@ -58,6 +58,15 @@ class WorldCitySubagentOutput(BaseModel):
     source_url: str = ""
 
 
+class PhotoCaption(BaseModel):
+    """Single explicitly indexed caption bound to a 1-based labeled image frame."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    photo_index: int = Field(ge=1, le=5)
+    caption: str = Field(min_length=1)
+
+
 class ImmichMemorySubagentOutput(BaseModel):
     """Structured output returned by the multimodal `immich_memory` subagent."""
 
@@ -68,7 +77,7 @@ class ImmichMemorySubagentOutput(BaseModel):
     )
     place_title: str = Field(min_length=1)
     day_narrative_brief: str = Field(min_length=30)
-    photo_captions: tuple[str, ...] = Field(min_length=1, max_length=5)
+    photo_captions: tuple[PhotoCaption, ...] = Field(min_length=1, max_length=5)
     notable_details: tuple[str, ...] = Field(min_length=1, max_length=5)
 
 

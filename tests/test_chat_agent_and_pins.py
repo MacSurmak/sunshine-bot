@@ -18,17 +18,17 @@ from bot_core.application.chat_agent import ChatAgentReply, ChatAgentService, Ch
 from bot_core.application.chat_coordinator import ChatCoordinator
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore, build_daily_plan
 from bot_core.application.note_service import compute_note_expires_at, validate_note_not_in_past
-from bot_core.application.pet_names import PetNameEmbedWorker, save_pet_names_async
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import COMPOSER_BRIEFS, NICKNAME_SELECTIONS
 from bot_core.application.pipeline.bus import ArtifactBus
 from bot_core.application.pipeline.context import PipelineContext
-from bot_core.application.pipeline.core_modifiers import NicknameModifier, PetNameModifier
+from bot_core.application.pipeline.core_modifiers import NicknameModifier
 from bot_core.application.pipeline.subagent import SubagentRunner
+from bot_core.application.word_ratings import WordEmbedWorker, add_rated_words
 from bot_core.config.settings import Settings
 from bot_core.domain.formatting import JsonValue, markdown_to_telegram_html
 from bot_core.domain.models import UserRole
-from bot_core.domain.sunshine import ContextNote, PetName
+from bot_core.domain.sunshine import ContextNote, WordRating
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
@@ -49,7 +49,7 @@ from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import load_lexicon
 from bot_core.presentation.handlers.sunshine import msg_chat_agent
 from bot_core.presentation.keyboards.paginator import paginate_sequence
-from bot_core.presentation.keyboards.sunshine_kb import notes_kb, pet_names_kb
+from bot_core.presentation.keyboards.sunshine_kb import notes_kb, word_ratings_kb
 
 _TEST_TEMPLATE: Final[str] = "Instruct: Represent noun\nQuery: {word}"
 
@@ -152,17 +152,13 @@ async def test_nickname_and_pet_modifiers_honor_pinned_store_without_llm(
         pinned_store=store,
     )
     await nick_mod.run(ctx1)
-    assert ctx1.bus.get(NICKNAME_SELECTIONS) == ()
+    sels1 = ctx1.bus.get(NICKNAME_SELECTIONS)
+    assert len(sels1) == 1
+    assert sels1[0].base_word == "пусяндрий"
+    assert sels1[0].word_source == "pinned"
     briefs1 = ctx1.bus.get(COMPOSER_BRIEFS)
     assert len(briefs1) == 1
     assert "пусяндрий" in briefs1[0].body
-
-    ctx2 = _ctx()
-    pet_mod = PetNameModifier(pinned_store=store)
-    await pet_mod.run(ctx2)
-    briefs2 = ctx2.bus.get(COMPOSER_BRIEFS)
-    assert len(briefs2) == 1
-    assert "пусяндрий" in briefs2[0].body
     subagent.run.assert_not_awaited()
     await fake_redis.aclose()
 
@@ -203,7 +199,7 @@ async def test_chat_agent_admin_adds_pet_name_embeds_and_pins_tomorrow(
                 tool_calls=(
                     LlmToolCall(
                         call_id="c1",
-                        name="add_pet_names",
+                        name="add_words",
                         arguments={"words": ["пусяндрий"]},
                         raw_arguments=json.dumps({"words": ["пусяндрий"]}, ensure_ascii=False),
                     ),
@@ -256,8 +252,8 @@ async def test_chat_agent_admin_adds_pet_name_embeds_and_pins_tomorrow(
             lang="ru",
         )
         assert "пусяндрий" in reply.text
-        pet_items = await SunshineRepository(session).list_active_pet_names()
-        assert [p.word for p in pet_items] == ["пусяндрий"]
+        rated_items = await SunshineRepository(session).list_word_ratings()
+        assert [(p.word, p.rating) for p in rated_items] == [("пусяндрий", 5)]
 
     assert "пусяндрий" in space_store.space.word_to_index
     embedder.embed_texts.assert_awaited_once_with([_TEST_TEMPLATE.format(word="пусяндрий")], expected_dim=2)
@@ -358,7 +354,7 @@ async def test_chat_agent_non_admin_isolated_and_weather_works(
             lang="ru",
         )
 
-    assert "add_pet_names" not in seen_tool_names
+    assert "add_words" not in seen_tool_names
     assert "pin_nickname" not in seen_tool_names
     assert "get_weather" in seen_tool_names
     assert reply.weather_snapshot is snap
@@ -477,7 +473,7 @@ async def test_pet_name_embed_worker_saves_immediately_and_embeds_async(
     async def _on_notify(chat_id: int, text: str) -> None:
         notices.append((chat_id, text))
 
-    worker = PetNameEmbedWorker(
+    worker = WordEmbedWorker(
         space_store=space_store,
         embedder=embedder,
         notify_cb=_on_notify,
@@ -485,9 +481,9 @@ async def test_pet_name_embed_worker_saves_immediately_and_embeds_async(
     worker.start()
     try:
         async with db_manager.session_factory() as session:
-            result = await save_pet_names_async(
+            result = await add_rated_words(
                 words=["пусяндрий", "солнышко"],
-                added_by=9001,
+                rating=5,
                 session=session,
                 space_store=space_store,
                 embed_worker=worker,
@@ -508,12 +504,12 @@ async def test_pet_name_embed_worker_saves_immediately_and_embeds_async(
 
 
 @pytest.mark.asyncio
-async def test_chat_agent_pin_rejects_declined_word_and_accepts_canonical_pet_name(
+async def test_chat_agent_pin_accepts_any_word_without_pet_names_gate(
     tmp_path: Path,
     db_manager: DatabaseManager,
     test_settings: Settings,
 ) -> None:
-    """`pin_nickname` rejects inflected/unlisted words with `not_in_pet_names` and accepts canonical `pet_names`."""
+    """`pin_nickname` pins any normalized word directly without an artificial pet_names restriction."""
     prompts_dir = tmp_path / "prompts"
     prompts_dir.mkdir()
     (prompts_dir / "chat_agent.md").write_text("Chat agent system prompt", encoding="utf-8")
@@ -538,24 +534,8 @@ async def test_chat_agent_pin_rejects_declined_word_and_accepts_canonical_pet_na
                     LlmToolCall(
                         call_id="c1",
                         name="pin_nickname",
-                        arguments={"word": "пусяндрию", "scope": "next"},
-                        raw_arguments=json.dumps({"word": "пусяндрию", "scope": "next"}, ensure_ascii=False),
-                    ),
-                ),
-            )
-        if len(step) == 2:
-            last_tool_msg = messages[-1]["content"]
-            assert isinstance(last_tool_msg, str)
-            tool_outputs.append(json.loads(last_tool_msg))
-            return LlmResponse(
-                content="",
-                finish_reason="tool_calls",
-                tool_calls=(
-                    LlmToolCall(
-                        call_id="c2",
-                        name="pin_nickname",
-                        arguments={"word": "пусяндрий", "scope": "next"},
-                        raw_arguments=json.dumps({"word": "пусяндрий", "scope": "next"}, ensure_ascii=False),
+                        arguments={"word": "Пусяндрий", "scope": "next"},
+                        raw_arguments=json.dumps({"word": "Пусяндрий", "scope": "next"}, ensure_ascii=False),
                     ),
                 ),
             )
@@ -583,11 +563,10 @@ async def test_chat_agent_pin_rejects_declined_word_and_accepts_canonical_pet_na
             role=UserRole.ADMIN,
             is_authorized=True,
         )
-        await SunshineRepository(session).add_pet_name(word="пусяндрий", added_by=admin.id)
         await session.commit()
 
         reply = await agent.handle_message(
-            text="Поставь пусяндрия на следующий дайджест",
+            text="Поставь пусяндрий на следующий дайджест",
             user=admin,
             session=session,
             lang="ru",
@@ -595,10 +574,8 @@ async def test_chat_agent_pin_rejects_declined_word_and_accepts_canonical_pet_na
         assert "пусяндрий" in reply.text
         assert reply.mutated is True
 
-    assert tool_outputs[0]["error"] == "not_in_pet_names"
-    assert tool_outputs[0]["available_pet_names"] == ["пусяндрий"]
-    assert tool_outputs[1]["status"] == "ok"
-    assert tool_outputs[1]["word"] == "пусяндрий"
+    assert tool_outputs[0]["status"] == "ok"
+    assert tool_outputs[0]["word"] == "пусяндрий"
     assert (await pinned_store.get_summary(datetime.now(test_settings.tz).date())).get("next") == "пусяндрий"
     await fake_redis.aclose()
 
@@ -762,13 +739,13 @@ def test_ssot_paginator_and_list_keyboards_are_uniform() -> None:
     assert len(n_kb.inline_keyboard) == 6
     assert all(len(row) == 1 for row in n_kb.inline_keyboard[:3])
 
-    pets = [
-        PetName(id=1, word="пусяндрий", lemma="пусяндрий", source="manual", added_by=1, is_active=True, created_at=now_utc),
-        PetName(id=2, word="муся", lemma="муся", source="manual", added_by=1, is_active=True, created_at=now_utc),
+    ratings = [
+        WordRating(id=1, word="пусяндрий", lemma="пусяндрий", rating=5, gender="masc", created_at=now_utc),
+        WordRating(id=2, word="муся", lemma="муся", rating=4, gender="femn", created_at=now_utc),
     ]
-    p_kb = pet_names_kb(
+    p_kb = word_ratings_kb(
         l10n,
-        pets,
+        ratings,
         page=1,
         total_pages=2,
         vocab={"муся": 0},
@@ -823,7 +800,7 @@ async def test_daily_planner_edge_jitter_and_targeted_edits(test_settings: Setti
         now_local=now_local,
         registered_ids=registered,
         time_hhmm="20:30",
-        modifier_ids=["pet_name", "weather_tomorrow"],
+        modifier_ids=["nickname", "weather_tomorrow"],
     )
     assert err1 is None and added is not None and len(added.entries) == 1
 
@@ -899,7 +876,7 @@ async def test_chat_agent_edit_daily_plan_syncs_scheduler(
                         arguments={
                             "action": "add",
                             "time_hhmm": future_hhmm,
-                            "modifier_ids": ["pet_name", "notes"],
+                            "modifier_ids": ["nickname", "notes"],
                         },
                         raw_arguments="{}",
                     ),

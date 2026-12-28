@@ -181,16 +181,16 @@ class SunshineLexicon(_LexiconSection):
     progress_line: str = Field(min_length=1)
     btn_daily_plan: str = Field(min_length=1)
     btn_daily_plan_reroll: str = Field(min_length=1)
-    btn_pet_names: str = Field(min_length=1)
-    btn_pet_name_add: str = Field(min_length=1)
+    btn_word_ratings: str = Field(min_length=1)
+    btn_word_rating_add: str = Field(min_length=1)
     daily_plan_title: str = Field(min_length=1)
     daily_plan_empty: str = Field(min_length=1)
     daily_plan_rerolled: str = Field(min_length=1)
-    pet_names_title: str = Field(min_length=1)
-    pet_names_empty: str = Field(min_length=1)
-    pet_names_add_prompt: str = Field(min_length=1)
-    pet_names_added: str = Field(min_length=1)
-    pet_names_deleted: str = Field(min_length=1)
+    word_ratings_title: str = Field(min_length=1)
+    word_ratings_empty: str = Field(min_length=1)
+    word_ratings_add_prompt: str = Field(min_length=1)
+    word_ratings_added: str = Field(min_length=1)
+    word_ratings_deleted: str = Field(min_length=1)
 
 
 class LexiconSchema(_LexiconSection):

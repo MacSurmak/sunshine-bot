@@ -51,11 +51,11 @@ from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.digest_trace import build_progress_body, format_admin_trace_html
 from bot_core.application.note_service import NoteService
-from bot_core.application.pet_names import (
-    PetNameEmbedWorker,
-    parse_pet_words_text,
-    save_and_embed_pet_names,
-    save_pet_names_async,
+from bot_core.application.word_ratings import (
+    WordEmbedWorker,
+    add_rated_words,
+    parse_words_text,
+    resolve_word_gender,
 )
 from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import BotCoreError
@@ -65,7 +65,7 @@ from bot_core.domain.formatting import (
     markdown_to_telegram_html,
 )
 from bot_core.domain.models import User
-from bot_core.domain.sunshine import ContextNote, DigestReaction, PetName, SavedPlace
+from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace, WordRating
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import LlmClientError
 from bot_core.infrastructure.clients.nominatim import PlaceLevel, ReverseGeocoderClient
@@ -96,13 +96,12 @@ from bot_core.presentation.keyboards.paginator import (
 from bot_core.presentation.keyboards.sunshine_kb import (
     COLLECTION_PAGE_SCOPE,
     NOTES_PAGE_SCOPE,
-    PET_NAMES_PAGE_SCOPE,
     PLACES_PAGE_SCOPE,
+    WORD_RATINGS_PAGE_SCOPE,
     collection_kb,
     daily_plan_kb,
     note_saved_kb,
     notes_kb,
-    pet_names_kb,
     place_alias_kb,
     place_cancel_kb,
     place_levels_kb,
@@ -112,9 +111,10 @@ from bot_core.presentation.keyboards.sunshine_kb import (
     weather_card_kb,
     weather_menu_kb,
     weather_pick_kb,
+    word_ratings_kb,
 )
 from bot_core.presentation.messaging.screen_manager import Responder
-from bot_core.presentation.states import NoteAddState, PetNameAddState, PlaceAddState
+from bot_core.presentation.states import NoteAddState, PlaceAddState, WordRatingAddState
 
 router: Final[Router] = Router(name="sunshine")
 
@@ -130,14 +130,11 @@ async def _typing_while_busy(message: Message) -> AsyncIterator[None]:
         yield
 _COLLECTION_PAGE_SIZE: Final[int] = 4
 _NOTES_PAGE_SIZE: Final[int] = 5
-_PET_NAMES_PAGE_SIZE: Final[int] = 6
+_WORD_RATINGS_PAGE_SIZE: Final[int] = 6
 _PLACES_PAGE_SIZE: Final[int] = 5
 _PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
 _TEST_BUILDER_KEY: Final[str] = "test_builder_selected"
-_MUTUALLY_EXCLUSIVE_MODIFIER_PAIRS: Final[tuple[tuple[str, str], ...]] = (
-    ("nickname", "pet_name"),
-)
 
 
 async def _require_admin(*, user: User, responder: Responder) -> bool:
@@ -912,6 +909,7 @@ async def cb_digest_reaction(
     session: AsyncSession,
     user: User,
     responder: Responder,
+    nickname_space_store: NicknameSpaceStore | None = None,
 ) -> None:
     """Persists a 5-point digest rating and updates only reply_markup to preserve Rich Message blocks."""
     reaction_map: dict[str, tuple[DigestReaction, float]] = {
@@ -935,11 +933,15 @@ async def cb_digest_reaction(
         )
         return
 
-    if reaction_enum == DigestReaction.RATE_5 and digest.display_word.strip():
-        await repo.add_pet_name(
-            word=digest.display_word.strip(),
-            added_by=user.telegram_id,
-            source="favorite",
+    if digest.base_word.strip():
+        word_label = digest.display_word.strip() or digest.base_word.strip()
+        space = nickname_space_store.space if nickname_space_store is not None else None
+        gender = resolve_word_gender(digest.base_word, space=space)
+        await repo.upsert_word_rating(
+            word=word_label,
+            rating=int(reaction_enum.value),
+            gender=gender,
+            lemma=digest.base_word,
         )
     deliveries = await repo.list_deliveries(digest.id)
     await session.commit()
@@ -1200,11 +1202,6 @@ async def cb_test_builder_toggle(
             current.remove(mod_id)
         else:
             current.add(mod_id)
-            for left, right in _MUTUALLY_EXCLUSIVE_MODIFIER_PAIRS:
-                if mod_id == left:
-                    current.discard(right)
-                elif mod_id == right:
-                    current.discard(left)
         await state.update_data({_TEST_BUILDER_KEY: sorted(current)})
 
     await _render_test_builder(
@@ -1493,9 +1490,9 @@ async def cb_daily_plan_reroll(
     )
 
 
-def _format_pet_names_html(
+def _format_word_ratings_html(
     *,
-    items: Sequence[PetName],
+    items: Sequence[WordRating],
     total_count: int,
     space_store: NicknameSpaceStore | None,
     pending_lemmas: frozenset[str],
@@ -1506,10 +1503,10 @@ def _format_pet_names_html(
     if banner:
         lines.append(banner)
         lines.append("")
-    lines.append(l10n.sunshine.pet_names_title.format(count=total_count))
+    lines.append(l10n.sunshine.word_ratings_title.format(count=total_count))
     if not items:
         lines.append("")
-        lines.append(l10n.sunshine.pet_names_empty)
+        lines.append(l10n.sunshine.word_ratings_empty)
         return "\n".join(lines)
     lines.append("")
     vocab = space_store.space.word_to_index if space_store is not None else {}
@@ -1520,27 +1517,26 @@ def _format_pet_names_html(
             vec_badge = "⏳"
         else:
             vec_badge = "○"
-        src_badge = " ⭐" if item.source == "favorite" else ""
-        lines.append(f"• {vec_badge} <b>{html.escape(item.word)}</b>{src_badge}")
+        lines.append(f"• {vec_badge} <b>{html.escape(item.word)}</b> — {item.rating}★")
     return "\n".join(lines)
 
 
-async def _render_pet_names(
+async def _render_word_ratings(
     *,
     session: AsyncSession,
     nickname_space_store: NicknameSpaceStore | None,
-    embed_worker: PetNameEmbedWorker | None,
+    embed_worker: WordEmbedWorker | None,
     responder: Responder,
     page: int = 1,
     banner: str = "",
     force_new: bool = False,
 ) -> None:
     repo = SunshineRepository(session)
-    items = await repo.list_active_pet_names()
-    page_slice = paginate_sequence(items, page=page, page_size=_PET_NAMES_PAGE_SIZE)
+    items = await repo.list_word_ratings()
+    page_slice = paginate_sequence(items, page=page, page_size=_WORD_RATINGS_PAGE_SIZE)
     vocab = nickname_space_store.space.word_to_index if nickname_space_store is not None else {}
     pending = embed_worker.pending_lemmas() if embed_worker is not None else frozenset()
-    body = _format_pet_names_html(
+    body = _format_word_ratings_html(
         items=page_slice.items,
         total_count=page_slice.total_items,
         space_store=nickname_space_store,
@@ -1550,7 +1546,7 @@ async def _render_pet_names(
     )
     await responder.show_screen(
         body,
-        reply_markup=pet_names_kb(
+        reply_markup=word_ratings_kb(
             responder.l10n,
             page_slice.items,
             page=page_slice.page,
@@ -1562,81 +1558,65 @@ async def _render_pet_names(
     )
 
 
-async def _save_and_embed_pet_names(
+async def _save_and_embed_words(
     *,
     raw_text: str,
     user: User,
     session: AsyncSession,
     nickname_space_store: NicknameSpaceStore | None,
     embedder_client: EmbedderClient | None,
-    embed_worker: PetNameEmbedWorker | None,
+    embed_worker: WordEmbedWorker | None,
     l10n: LexiconSchema,
 ) -> str:
-    words = parse_pet_words_text(raw_text)
+    words = parse_words_text(raw_text)
     if not words:
-        return l10n.sunshine.pet_names_add_prompt
+        return l10n.sunshine.word_ratings_add_prompt
 
-    if embed_worker is not None:
-        queued = await save_pet_names_async(
-            words=words,
-            added_by=user.telegram_id,
-            session=session,
-            space_store=nickname_space_store,
-            embed_worker=embed_worker,
-            notify_chat_id=user.telegram_id,
-        )
-        if queued.embed_status == "queued":
-            embed_note = f" (векторы для {len(queued.queued_for_embed)} сл. считаются в фоне)"
-        elif queued.embed_status == "already_in_space":
-            embed_note = " (все слова уже есть в .npz)"
-        elif queued.embed_status == "already_queued":
-            embed_note = " (векторы уже в очереди)"
-        else:
-            embed_note = " (эмбеддер не настроен)"
-        return l10n.sunshine.pet_names_added.format(
-            added=html.escape(", ".join(queued.added)),
-            embed_note=embed_note,
-        )
-
-    result = await save_and_embed_pet_names(
+    result = await add_rated_words(
         words=words,
-        added_by=user.telegram_id,
+        rating=5,
         session=session,
         space_store=nickname_space_store,
+        embed_worker=embed_worker,
         embedder=embedder_client,
+        notify_chat_id=user.telegram_id,
     )
-    if result.embed_status == "embedded":
+    if result.embed_status == "queued":
+        embed_note = f" (векторы для {len(result.queued_for_embed)} сл. считаются в фоне)"
+    elif result.embed_status == "embedded":
         embed_note = f" (векторов добавлено в .npz: {result.embedded_count})"
     elif result.embed_status == "already_in_space":
         embed_note = " (все слова уже есть в .npz)"
+    elif result.embed_status == "already_queued":
+        embed_note = " (векторы уже в очереди)"
     elif result.embed_status == "embedder_error":
         err_detail = html.escape(result.embed_error) if result.embed_error is not None else "unknown error"
         embed_note = f" (ошибка векторизации: {err_detail})"
     else:
         embed_note = " (эмбеддер не настроен)"
 
-    return l10n.sunshine.pet_names_added.format(
+    return l10n.sunshine.word_ratings_added.format(
         added=html.escape(", ".join(result.added)),
         embed_note=embed_note,
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "pet_names"))
-async def cb_pet_names(
+@router.callback_query(SunshineCb.filter(F.action == "word_ratings"))
+async def cb_word_ratings(
     callback: CallbackQuery,
     *,
     session: AsyncSession,
     user: User,
     nickname_space_store: NicknameSpaceStore | None,
     responder: Responder,
-    embed_worker: PetNameEmbedWorker | None = None,
+    embed_worker: WordEmbedWorker | None = None,
     chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
-    """Admin callback opening the paginated curated pet names screen."""
+    """Admin callback opening the paginated unified word ratings screen."""
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    await _render_pet_names(
+    await _render_word_ratings(
         session=session,
         nickname_space_store=nickname_space_store,
         embed_worker=embed_worker,
@@ -1645,8 +1625,8 @@ async def cb_pet_names(
     )
 
 
-@router.callback_query(PageCb.filter(F.scope == PET_NAMES_PAGE_SCOPE))
-async def cb_pet_names_page(
+@router.callback_query(PageCb.filter(F.scope == WORD_RATINGS_PAGE_SCOPE))
+async def cb_word_ratings_page(
     callback: CallbackQuery,
     callback_data: PageCb,
     *,
@@ -1654,13 +1634,13 @@ async def cb_pet_names_page(
     user: User,
     nickname_space_store: NicknameSpaceStore | None,
     responder: Responder,
-    embed_worker: PetNameEmbedWorker | None = None,
+    embed_worker: WordEmbedWorker | None = None,
 ) -> None:
-    """Navigates between pages of curated pet names."""
+    """Navigates between pages of unified word ratings."""
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    await _render_pet_names(
+    await _render_word_ratings(
         session=session,
         nickname_space_store=nickname_space_store,
         embed_worker=embed_worker,
@@ -1669,8 +1649,8 @@ async def cb_pet_names_page(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "pet_add"))
-async def cb_pet_name_add(
+@router.callback_query(SunshineCb.filter(F.action == "word_add"))
+async def cb_word_rating_add(
     callback: CallbackQuery,
     state: FSMContext,
     *,
@@ -1678,19 +1658,19 @@ async def cb_pet_name_add(
     responder: Responder,
     chat_coordinator: ChatCoordinator | None = None,
 ) -> None:
-    """Enters FSM to accept one or more new pet names via chat message."""
+    """Enters FSM to accept one or more new words (auto-rated 5) via chat message."""
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
-    await state.set_state(PetNameAddState.waiting_words)
+    await state.set_state(WordRatingAddState.waiting_words)
     await responder.show_screen(
-        responder.l10n.sunshine.pet_names_add_prompt,
+        responder.l10n.sunshine.word_ratings_add_prompt,
         reply_markup=place_cancel_kb(responder.l10n),
     )
 
 
-@router.message(PetNameAddState.waiting_words, F.text)
-async def msg_pet_name_add(
+@router.message(WordRatingAddState.waiting_words, F.text)
+async def msg_word_rating_add(
     message: Message,
     state: FSMContext,
     *,
@@ -1699,32 +1679,20 @@ async def msg_pet_name_add(
     nickname_space_store: NicknameSpaceStore | None,
     embedder_client: EmbedderClient | None,
     responder: Responder,
-    embed_worker: PetNameEmbedWorker | None = None,
+    embed_worker: WordEmbedWorker | None = None,
 ) -> None:
-    """Saves submitted pet names immediately and queues background OOV vectorization."""
+    """Saves submitted words (rating 5) immediately and schedules/runs OOV vectorization."""
     await state.clear()
-    if embed_worker is not None:
-        banner = await _save_and_embed_pet_names(
-            raw_text=message.text or "",
-            user=user,
-            session=session,
-            nickname_space_store=nickname_space_store,
-            embedder_client=embedder_client,
-            embed_worker=embed_worker,
-            l10n=responder.l10n,
-        )
-    else:
-        async with _typing_while_busy(message):
-            banner = await _save_and_embed_pet_names(
-                raw_text=message.text or "",
-                user=user,
-                session=session,
-                nickname_space_store=nickname_space_store,
-                embedder_client=embedder_client,
-                embed_worker=None,
-                l10n=responder.l10n,
-            )
-    await _render_pet_names(
+    banner = await _save_and_embed_words(
+        raw_text=message.text or "",
+        user=user,
+        session=session,
+        nickname_space_store=nickname_space_store,
+        embedder_client=embedder_client,
+        embed_worker=embed_worker,
+        l10n=responder.l10n,
+    )
+    await _render_word_ratings(
         session=session,
         nickname_space_store=nickname_space_store,
         embed_worker=embed_worker,
@@ -1735,8 +1703,8 @@ async def msg_pet_name_add(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "pet_del"))
-async def cb_pet_name_delete(
+@router.callback_query(SunshineCb.filter(F.action == "word_del"))
+async def cb_word_rating_delete(
     callback: CallbackQuery,
     callback_data: SunshineCb,
     *,
@@ -1744,23 +1712,23 @@ async def cb_pet_name_delete(
     user: User,
     nickname_space_store: NicknameSpaceStore | None,
     responder: Responder,
-    embed_worker: PetNameEmbedWorker | None = None,
+    embed_worker: WordEmbedWorker | None = None,
 ) -> None:
-    """Deletes a curated pet name by ID and refreshes the current page in place."""
+    """Deletes a word rating by ID and refreshes the current page in place."""
     _ = callback
     if not await _require_admin(user=user, responder=responder):
         return
     repo = SunshineRepository(session)
-    items = await repo.list_active_pet_names()
+    items = await repo.list_word_ratings()
     target = next((item for item in items if item.id == callback_data.item_id), None)
     banner = ""
     if target is not None:
-        await repo.delete_pet_name(target.word)
+        await repo.delete_word_rating(target.word)
         await session.commit()
-        banner = responder.l10n.sunshine.pet_names_deleted.format(
+        banner = responder.l10n.sunshine.word_ratings_deleted.format(
             word=html.escape(target.word)
         )
-    await _render_pet_names(
+    await _render_word_ratings(
         session=session,
         nickname_space_store=nickname_space_store,
         embed_worker=embed_worker,

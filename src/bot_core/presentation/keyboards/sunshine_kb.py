@@ -29,7 +29,7 @@ from typing import Final
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot_core.application.pipeline.registry import ModifierDescriptor
-from bot_core.domain.sunshine import ContextNote, DigestReaction, PetName, SavedPlace
+from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace, WordRating
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openweather import GeoCandidate
 from bot_core.lexicon.schema import LexiconSchema
@@ -45,7 +45,7 @@ from bot_core.presentation.keyboards.paginator import build_pagination_row
 
 COLLECTION_PAGE_SCOPE: Final[str] = "collection"
 NOTES_PAGE_SCOPE: Final[str] = "notes"
-PET_NAMES_PAGE_SCOPE: Final[str] = "pet_names"
+WORD_RATINGS_PAGE_SCOPE: Final[str] = "word_ratings"
 PLACES_PAGE_SCOPE: Final[str] = "places"
 _CITY_BUTTONS_PER_ROW: Final[int] = 2
 _BUILDER_BUTTONS_PER_ROW: Final[int] = 2
@@ -571,8 +571,8 @@ def admin_sunshine_rows(l10n: LexiconSchema) -> list[list[InlineKeyboardButton]]
                 callback_data=SunshineCb(action="plan").pack(),
             ),
             InlineKeyboardButton(
-                text=l10n.sunshine.btn_pet_names,
-                callback_data=SunshineCb(action="pet_names").pack(),
+                text=l10n.sunshine.btn_word_ratings,
+                callback_data=SunshineCb(action="word_ratings").pack(),
             ),
         ],
         test_digest_entry_row(l10n),
@@ -599,21 +599,21 @@ def daily_plan_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
     )
 
 
-def pet_names_kb(
+def word_ratings_kb(
     l10n: LexiconSchema,
-    items: Sequence[PetName],
+    items: Sequence[WordRating],
     *,
     page: int = 1,
     total_pages: int = 1,
     vocab: Mapping[str, int] | None = None,
     pending_lemmas: frozenset[str] = frozenset(),
 ) -> InlineKeyboardMarkup:
-    """Paginated admin keyboard with one clean delete row per curated pet name."""
+    """Paginated admin keyboard with one clean delete row per rated word."""
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                text=l10n.sunshine.btn_pet_name_add,
-                callback_data=SunshineCb(action="pet_add").pack(),
+                text=l10n.sunshine.btn_word_rating_add,
+                callback_data=SunshineCb(action="word_add").pack(),
             )
         ]
     ]
@@ -627,9 +627,9 @@ def pet_names_kb(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"🗑 {item.word}{badge}",
+                    text=f"🗑 {item.word} ({item.rating}★){badge}",
                     callback_data=SunshineCb(
-                        action="pet_del",
+                        action="word_del",
                         item_id=item.id,
                         page=page,
                     ).pack(),
@@ -637,7 +637,7 @@ def pet_names_kb(
             ]
         )
     page_row = build_pagination_row(
-        scope=PET_NAMES_PAGE_SCOPE,
+        scope=WORD_RATINGS_PAGE_SCOPE,
         page=page,
         total_pages=total_pages,
     )

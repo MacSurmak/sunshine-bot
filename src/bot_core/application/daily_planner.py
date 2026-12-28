@@ -233,6 +233,10 @@ def _place_required_modifiers(
             for idx in range(1, count):
                 buckets[idx].append(mod_id)
                 usage[mod_id] += 1
+        elif policy.placement == ModifierPlacement.EVERY:
+            for idx in range(count):
+                buckets[idx].append(mod_id)
+                usage[mod_id] += 1
         else:
             picks = min(policy.max_per_day, count)
             available_indices = list(range(count))
@@ -348,7 +352,7 @@ def _max_content_slot_capacity(
             last_covered = True
         elif policy.placement == ModifierPlacement.ANY:
             extra_required_slots += policy.max_per_day
-        elif policy.placement == ModifierPlacement.AFTER_FIRST:
+        elif policy.placement in (ModifierPlacement.AFTER_FIRST, ModifierPlacement.EVERY):
             return None
     return int(first_covered) + int(last_covered) + extra_required_slots + optional_slots
 
@@ -438,7 +442,7 @@ def build_daily_plan(
         for mod_id, policy in active_policies.items():
             if not policy.required:
                 continue
-            if policy.placement == ModifierPlacement.AFTER_FIRST:
+            if policy.placement in (ModifierPlacement.AFTER_FIRST, ModifierPlacement.EVERY):
                 for idx in range(count):
                     buckets[idx].append(mod_id)
                     usage[mod_id] += 1

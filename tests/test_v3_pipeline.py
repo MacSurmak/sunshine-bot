@@ -48,7 +48,6 @@ from bot_core.application.digest_trace import (
     ProgressCallback,
     format_admin_trace_html,
 )
-from bot_core.application.pet_names import infer_russian_gender, resolve_pet_name_gender
 from bot_core.application.pipeline import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
@@ -87,9 +86,10 @@ from bot_core.application.pipeline import (
 )
 from bot_core.application.pipeline.artifacts import NICKNAME_SELECTIONS, HistoryTag
 from bot_core.application.pipeline.core_modifiers import (
-    PetNameModifier,
+    NicknameModifier,
     SavedPlacesModifier,
     WeatherModifier,
+    _pick_weighted_favorite,
     build_sampler_state,
 )
 from bot_core.application.pipeline.photo_selection import (
@@ -102,6 +102,7 @@ from bot_core.application.pipeline.subagent_tools import (
     EarthScienceSubagentOutput,
     HistorySubagentOutput,
     ImmichMemorySubagentOutput,
+    PhotoCaption,
     WorldCitySubagentOutput,
     make_searxng_search_tool,
 )
@@ -112,6 +113,7 @@ from bot_core.application.pipeline.thematic_modifiers import (
     WorldCityModifier,
     _format_place_from_levels,
 )
+from bot_core.application.word_ratings import infer_russian_gender, resolve_word_gender
 from bot_core.config.settings import (
     DigestModifierPolicy,
     DigestSettings,
@@ -119,7 +121,7 @@ from bot_core.config.settings import (
 )
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.models import User
-from bot_core.domain.sunshine import DigestReaction
+from bot_core.domain.sunshine import DigestReaction, WordRating
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.geo import WorldCity, WorldCityCatalog
 from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient
@@ -130,6 +132,7 @@ from bot_core.infrastructure.clients.llm import (
     LlmToolCall,
     OpenWebUiClient,
     ToolSchema,
+    make_user_message,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openalex import (
@@ -805,16 +808,17 @@ async def test_immich_memory_modifier_builds_slideshow_for_diverse_same_day_phot
         *,
         user_prompt: str,
         images: tuple[bytes, ...] = (),
+        labeled_images: tuple[tuple[str, bytes], ...] = (),
         on_step: ProgressCallback | None = None,
         on_llm_call: Callable[[], None] | None = None,
     ) -> ImmichMemorySubagentOutput:
-        _ = (spec, user_prompt, on_step, on_llm_call)
-        received_images.append(len(images))
+        _ = (spec, user_prompt, images, on_step, on_llm_call)
+        received_images.append(len(labeled_images))
         return ImmichMemorySubagentOutput(
             place_title="Парк Горького, Москва",
             day_narrative_brief="Летняя прогулка по Москве с двумя разными ракурсами.",
             notable_details=("солнечный свет", "река"),
-            photo_captions=("Утренний кадр", "Дневной кадр"),
+            photo_captions=(PhotoCaption(photo_index=1, caption="Утренний кадр"), PhotoCaption(photo_index=2, caption="Дневной кадр")),
         )
 
     ctx = _make_pipeline_ctx()
@@ -1189,8 +1193,7 @@ def test_slotless_daily_planner_guarantees_and_spacing() -> None:
         min_gap_minutes=90,
         modifiers_per_message="1-2",
         modifiers={
-            "nickname": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=0),
-            "pet_name": DigestModifierPolicy(placement=ModifierPlacement.AFTER_FIRST, required=True, slot_cost=0),
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
             "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True),
             "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, weight=2.0),
             "notes": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=2.5, max_per_day=1),
@@ -1212,14 +1215,12 @@ def test_slotless_daily_planner_guarantees_and_spacing() -> None:
         registered_ids=registered,
     )
     assert len(plan.entries) == 4
-    # First entry MUST have nickname and weather_today, and NOT pet_name
+    # First entry MUST have nickname and weather_today
     assert "nickname" in plan.entries[0].modifier_ids
     assert "weather_today" in plan.entries[0].modifier_ids
-    assert "pet_name" not in plan.entries[0].modifier_ids
-    # Every subsequent entry MUST have pet_name and NOT nickname/weather_today
+    # Every subsequent entry MUST also have unified nickname (EVERY) and NOT weather_today
     for entry in plan.entries[1:]:
-        assert "pet_name" in entry.modifier_ids
-        assert "nickname" not in entry.modifier_ids
+        assert "nickname" in entry.modifier_ids
         assert "weather_today" not in entry.modifier_ids
     # Every timestamp inside [09:00, 22:00] and pairwise >= 90 min apart
     for idx, entry in enumerate(plan.entries):
@@ -1242,8 +1243,7 @@ async def test_daily_plan_store_persistence_and_reroll() -> None:
         min_gap_minutes=90,
         modifiers_per_message="1-2",
         modifiers={
-            "nickname": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=0),
-            "pet_name": DigestModifierPolicy(placement=ModifierPlacement.AFTER_FIRST, required=True, slot_cost=0),
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
             "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True),
             "notes": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=2.0),
             "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.5),
@@ -1292,21 +1292,40 @@ def test_registry_auto_pulls_saved_places_for_weather() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pet_name_modifier_reuses_liked_morning_or_falls_back_to_curated(
+async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_rated_favorites(
     db_manager: DatabaseManager,
 ) -> None:
-    """PetNameModifier reuses today's 4/5-rated nickname, else picks from curated pet_names."""
+    """Unified NicknameModifier reuses today's 4/5-rated word, else samples from 4/5 word_ratings."""
     tz = ZoneInfo("Europe/Moscow")
     now_local = datetime(2026, 12, 23, 15, 0, tzinfo=tz)
+    space = _make_tiny_space()
+    mod = NicknameModifier(
+        space=space,
+        taste_count=2,
+        explore_count=2,
+        history_context_days=7,
+    )
     async with db_manager.session_factory() as session:
         user = User(telegram_id=777, full_name="Arina", username="arina", lang="ru", is_authorized=True)
         session.add(user)
         await session.flush()
         repo = SunshineRepository(session)
-        await repo.add_pet_name(word="Солнышко", added_by=101)
+        await repo.upsert_word_rating(word="Солнышко", rating=5, gender="neut")
+        morning = await repo.create_digest(
+            user_id=user.id,
+            slot_id="plan_1",
+            base_word="мандаринка",
+            display_word="Мандаринка",
+            word_source="taste",
+            html_text="Привет!",
+            weather_json="{}",
+        )
+        morning.created_at = datetime(2026, 12, 23, 6, 30, tzinfo=UTC)
+        await repo.set_reaction(morning.id, DigestReaction.RATE_2, 0.5)
+        await repo.upsert_word_rating(word="Мандаринка", rating=2, lemma="мандаринка")
         await session.commit()
 
-    # Case 1: no morning digest rated 4/5 -> uses curated pet_name
+    # Case 1: today's primary word rated < 4 -> picks from 4/5 word_ratings and publishes NicknameSelection
     bus1 = ArtifactBus()
     ctx1 = PipelineContext(
         slot_id="plan_2",
@@ -1317,27 +1336,20 @@ async def test_pet_name_modifier_reuses_liked_morning_or_falls_back_to_curated(
         history=parse_digest_history([]),
         session_factory=db_manager.session_factory,
     )
-    await PetNameModifier().run(ctx1)
+    await mod.run(ctx1)
     briefs1 = bus1.get(COMPOSER_BRIEFS)
     assert len(briefs1) == 1
     assert "«солнышко»" in briefs1[0].body
     assert "<b>солнышко</b>" not in briefs1[0].body
-    assert bus1.get(NICKNAME_SELECTIONS) == ()
+    sels1 = bus1.get(NICKNAME_SELECTIONS)
+    assert len(sels1) == 1
+    assert sels1[0].base_word == "солнышко"
+    assert sels1[0].word_source == "favorite"
 
-    # Case 2: morning digest rated 5/5 -> reuses today's morning display_word
+    # Case 2: today's primary word upgraded to 5 -> reuses today's primary word
     async with db_manager.session_factory() as session:
         repo = SunshineRepository(session)
-        digest = await repo.create_digest(
-            user_id=user.id,
-            slot_id="plan_1",
-            base_word="мандаринка",
-            display_word="Мандаринка",
-            word_source="taste",
-            html_text="Привет!",
-            weather_json="{}",
-        )
-        digest.created_at = datetime(2026, 12, 23, 6, 30, tzinfo=UTC)
-        await repo.set_reaction(digest.id, DigestReaction.RATE_5, 1.0)
+        await repo.upsert_word_rating(word="Мандаринка", rating=5, lemma="мандаринка")
         await session.commit()
 
     bus2 = ArtifactBus()
@@ -1350,25 +1362,31 @@ async def test_pet_name_modifier_reuses_liked_morning_or_falls_back_to_curated(
         history=parse_digest_history([]),
         session_factory=db_manager.session_factory,
     )
-    await PetNameModifier().run(ctx2)
+    await mod.run(ctx2)
     briefs2 = bus2.get(COMPOSER_BRIEFS)
     assert len(briefs2) == 1
     assert "«мандаринка»" in briefs2[0].body
-    assert "<b>мандаринка</b>" not in briefs2[0].body
-    assert bus2.get(NICKNAME_SELECTIONS) == ()
+    sels2 = bus2.get(NICKNAME_SELECTIONS)
+    assert len(sels2) == 1
+    assert sels2[0].word_source == "today_liked"
 
-    # Case 3: pet_name_words inject positive taste anchors into SamplerState
-    space = _make_tiny_space()
+    # Case 3: unified word_ratings inject positive & negative taste anchors into SamplerState
+    now_utc = datetime.now(UTC)
     state = build_sampler_state(
         digests=(),
         cooldown_words=set(),
         space=space,
-        now_utc=datetime.now(UTC),
-        pet_name_words=[str(space.words[0])],
+        now_utc=now_utc,
+        word_ratings=[
+            WordRating(word=str(space.words[0]), lemma=str(space.words[0]), rating=5, gender="masc", updated_at=now_utc),
+            WordRating(word=str(space.words[1]), lemma=str(space.words[1]), rating=1, gender="femn", updated_at=now_utc),
+        ],
     )
     assert len(state.likes) == 1
     assert state.likes[0].word_index == 0
     assert state.likes[0].weight == 1.0
+    assert len(state.dislikes) == 1
+    assert state.dislikes[0].word_index == 1
 
 
 @pytest.mark.asyncio
@@ -1526,8 +1544,7 @@ def test_daily_planner_first_and_last_placement_places_notes_in_both_edge_slots(
         edge_jitter_minutes=30,
         modifiers_per_message="1-2",
         modifiers={
-            "nickname": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=0),
-            "pet_name": DigestModifierPolicy(placement=ModifierPlacement.AFTER_FIRST, required=True, slot_cost=0),
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
             "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True),
             "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, required=True),
             "notes": DigestModifierPolicy(
@@ -1597,8 +1614,7 @@ def test_daily_planner_prevents_empty_slots_and_caps_by_content_capacity() -> No
         edge_jitter_minutes=30,
         modifiers_per_message="1-2",
         modifiers={
-            "nickname": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=0),
-            "pet_name": DigestModifierPolicy(placement=ModifierPlacement.AFTER_FIRST, required=True, slot_cost=0),
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
             "notes": DigestModifierPolicy(placement=ModifierPlacement.FIRST_AND_LAST, required=True, max_per_day=2, slot_cost=0),
             "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=1),
             "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, required=True, slot_cost=1),
@@ -1627,7 +1643,7 @@ def test_daily_planner_prevents_empty_slots_and_caps_by_content_capacity() -> No
 
     # When only 2 optional modifiers are registered, count is capped at 1 (first) + 1 (last) + 2 = 4.
     small_reg = frozenset(
-        {"nickname", "pet_name", "notes", "weather_today", "weather_tomorrow", "immich_memory", "world_city"}
+        {"nickname", "notes", "weather_today", "weather_tomorrow", "immich_memory", "world_city"}
     )
     capped = build_daily_plan(
         plan_date=date(2026, 12, 25),
@@ -1645,8 +1661,8 @@ def test_pet_name_gender_inference_and_npz_storage(tmp_path: Path) -> None:
     assert infer_russian_gender("муся") == "femn"
     assert infer_russian_gender("кнопа") == "femn"
     assert infer_russian_gender("солнышко") == "neut"
-    assert resolve_pet_name_gender("пусяндрий") == "masc"
-    assert resolve_pet_name_gender("пусяндрий", explicit_gender="femn") == "femn"
+    assert resolve_word_gender("пусяндрий") == "masc"
+    assert resolve_word_gender("пусяндрий", explicit_gender="femn") == "femn"
 
     space_path = tmp_path / "space.npz"
     rng = np.random.default_rng(7)
@@ -1729,23 +1745,42 @@ async def test_notes_exclude_past_dates_and_past_today_times(db_manager: Databas
 
 
 @pytest.mark.asyncio
-async def test_pet_name_modifier_avoids_back_to_back_repeats_and_emits_gender(
+async def test_nickname_modifier_avoids_back_to_back_repeats_via_db_and_emits_gender(
     db_manager: DatabaseManager,
 ) -> None:
-    """PetNameModifier avoids repeating the previous pet name and passes grammatical gender to composer."""
+    """NicknameModifier avoids repeating the last DB digest word and passes grammatical gender to composer."""
+    tz = ZoneInfo("Europe/Moscow")
     async with db_manager.session_factory() as session:
+        user = User(telegram_id=888, full_name="Arina", username="arina2", lang="ru", is_authorized=True)
+        session.add(user)
+        await session.flush()
         repo = SunshineRepository(session)
-        await repo.add_pet_name(word="пусяндрий", added_by=1, gender="masc")
-        await repo.add_pet_name(word="муся", added_by=1, gender="femn")
+        await repo.upsert_word_rating(word="пусяндрий", rating=5, gender="masc")
+        await repo.upsert_word_rating(word="муся", rating=5, gender="femn")
+        morning = await repo.create_digest(
+            user_id=user.id,
+            slot_id="plan_1",
+            base_word="кактус",
+            display_word="кактус",
+            word_source="explore",
+            html_text="Утро!",
+            weather_json="{}",
+        )
+        morning.created_at = datetime(2026, 12, 25, 6, 30, tzinfo=UTC)
         await session.commit()
 
-    mod = PetNameModifier()
+    mod = NicknameModifier(
+        space=_make_tiny_space(),
+        taste_count=2,
+        explore_count=2,
+        history_context_days=7,
+    )
     chosen_sequence: list[str] = []
-    for _ in range(4):
+    for step_idx in range(4):
         ctx = PipelineContext(
-            slot_id="plan_2",
+            slot_id=f"plan_{step_idx + 2}",
             slot_label="Дневной",
-            reference_local_dt=datetime(2026, 12, 25, 13, 0, tzinfo=ZoneInfo("Europe/Moscow")),
+            reference_local_dt=datetime(2026, 12, 25, 13 + step_idx, 0, tzinfo=tz),
             bus=ArtifactBus(),
             subagent=MagicMock(spec=SubagentRunner),
             history=parse_digest_history([]),
@@ -1753,15 +1788,29 @@ async def test_pet_name_modifier_avoids_back_to_back_repeats_and_emits_gender(
         )
         await mod.run(ctx)
         briefs = ctx.bus.get(COMPOSER_BRIEFS)
+        sels = ctx.bus.get(NICKNAME_SELECTIONS)
         assert len(briefs) == 1
+        assert len(sels) == 1
         body = briefs[0].body
-        if "«пусяндрий»" in body:
+        picked = sels[0].base_word
+        if picked == "пусяндрий":
             assert "мужской род" in body
-            chosen_sequence.append("пусяндрий")
         else:
-            assert "«муся»" in body
+            assert picked == "муся"
             assert "женский род" in body
-            chosen_sequence.append("муся")
+        chosen_sequence.append(picked)
+        async with db_manager.session_factory() as session:
+            d = await SunshineRepository(session).create_digest(
+                user_id=user.id,
+                slot_id=f"plan_{step_idx + 2}",
+                base_word=picked,
+                display_word=picked,
+                word_source="favorite",
+                html_text="День!",
+                weather_json="{}",
+            )
+            d.created_at = datetime(2026, 12, 25, 10 + step_idx, 0, tzinfo=UTC)
+            await session.commit()
 
     for prev_w, next_w in itertools.pairwise(chosen_sequence):
         assert prev_w != next_w
@@ -1773,7 +1822,7 @@ def test_immich_subagent_output_accepts_scene_type() -> None:
         scene_type="solo_portrait",
         place_title="Москва",
         day_narrative_brief="Один бытовой кадр в помещении с мягким дневным светом.",
-        photo_captions=("Спокойный портрет днём",),
+        photo_captions=(PhotoCaption(photo_index=1, caption="Спокойный портрет днём"),),
         notable_details=("Мягкий свет",),
     )
     assert out.scene_type == "solo_portrait"
@@ -1855,3 +1904,132 @@ async def test_searxng_tool_allows_up_to_eight_calls_and_requests_eight_snippets
     assert mock_searx.search.await_count == 8
     assert mock_searx.search.await_args is not None
     assert mock_searx.search.await_args.kwargs["limit"] == 8
+
+
+def test_make_user_message_interleaves_labeled_images_strictly() -> None:
+    """make_user_message places each text label immediately before its image_url payload."""
+    img1 = _make_synthetic_jpeg("h_grad")
+    img2 = _make_synthetic_jpeg("checker")
+    msg = make_user_message(
+        "Context header",
+        labeled_images=(("Фото 1 (15:05, Тула):", img1), ("Фото 2 (15:08, Тула):", img2)),
+    )
+    content = msg["content"]
+    assert isinstance(content, list)
+    assert len(content) == 5
+    assert content[0] == {"type": "text", "text": "Context header"}
+    assert content[1] == {"type": "text", "text": "Фото 1 (15:05, Тула):"}
+    assert content[2]["type"] == "image_url"
+    assert content[3] == {"type": "text", "text": "Фото 2 (15:08, Тула):"}
+    assert content[4]["type"] == "image_url"
+
+
+@pytest.mark.asyncio
+async def test_immich_memory_maps_captions_by_explicit_photo_index_and_validates_bijection() -> None:
+    """ImmichMemoryModifier binds captions by photo_index even out-of-order and rejects broken bijections."""
+    day = date(2026, 10, 3)
+    assets = (
+        ImmichAsset("cats", day, datetime(2026, 10, 3, 15, 5), 54.19, 37.61, "Тула", "Россия", ""),
+        ImmichAsset("cathedral", day, datetime(2026, 10, 3, 15, 8), 54.19, 37.62, "Тула", "Россия", ""),
+    )
+    img_map = {
+        "cats": _make_synthetic_jpeg("h_grad"),
+        "cathedral": _make_synthetic_jpeg("checker"),
+    }
+    mock_immich = MagicMock(spec=ImmichClient)
+    mock_immich.list_album_images = AsyncMock(return_value=assets)
+    mock_immich.download_photo = AsyncMock(side_effect=lambda asset_id: img_map[asset_id])
+
+    captured_spec: list[SubagentSpec] = []
+    captured_labels: list[tuple[str, ...]] = []
+
+    async def run_reversed(
+        spec: SubagentSpec,
+        *,
+        user_prompt: str,
+        images: tuple[bytes, ...] = (),
+        labeled_images: tuple[tuple[str, bytes], ...] = (),
+        on_step: ProgressCallback | None = None,
+        on_llm_call: Callable[[], None] | None = None,
+    ) -> ImmichMemorySubagentOutput:
+        _ = (user_prompt, images, on_step, on_llm_call)
+        captured_spec.append(spec)
+        captured_labels.append(tuple(lbl for lbl, _ in labeled_images))
+        return ImmichMemorySubagentOutput(
+            place_title="Тульский кремль, Тула",
+            day_narrative_brief="Осенняя прогулка по Туле с керамическими котами и собором.",
+            notable_details=("коты", "собор"),
+            photo_captions=(
+                PhotoCaption(photo_index=2, caption="Портрет на фоне собора"),
+                PhotoCaption(photo_index=1, caption="Пара керамических котов"),
+            ),
+        )
+
+    ctx = _make_pipeline_ctx()
+    ctx.subagent.run = AsyncMock(side_effect=run_reversed)
+    mod = ImmichMemoryModifier(immich_client=mock_immich, album_id="alb-tula", geocode_delay_sec=0.0)
+    await mod.run(ctx)
+
+    assert len(captured_labels) == 1
+    assert len(captured_labels[0]) == 2
+    assert "Кадр 1" in captured_labels[0][0]
+    assert "Кадр 2" in captured_labels[0][1]
+
+    sections = ctx.bus.get(RICH_SECTIONS)
+    assert len(sections) == 1
+    slideshow = sections[0].blocks[0]
+    assert isinstance(slideshow, InputRichBlockSlideshow)
+    assert len(slideshow.blocks) == 2
+    # Photo 1 (15:05) must get caption for photo_index=1, Photo 2 (15:08) must get caption for photo_index=2
+    assert slideshow.blocks[0].caption is not None
+    assert slideshow.blocks[1].caption is not None
+    cap1_text = str(slideshow.blocks[0].caption.text)
+    cap2_text = str(slideshow.blocks[1].caption.text)
+    assert "Пара керамических котов" in cap1_text
+    assert "Портрет на фоне собора" in cap2_text
+
+    # post_validate must reject duplicate / out-of-range indices
+    validator = captured_spec[0].post_validate
+    assert validator is not None
+    bad_dup = ImmichMemorySubagentOutput(
+        place_title="Тула",
+        day_narrative_brief="Осенняя прогулка по Туле с керамическими котами и собором.",
+        notable_details=("коты",),
+        photo_captions=(
+            PhotoCaption(photo_index=1, caption="Кадр 1"),
+            PhotoCaption(photo_index=1, caption="Дубль 1"),
+        ),
+    )
+    assert validator(bad_dup) is not None
+    bad_oob = ImmichMemorySubagentOutput(
+        place_title="Тула",
+        day_narrative_brief="Осенняя прогулка по Туле с керамическими котами и собором.",
+        notable_details=("коты",),
+        photo_captions=(
+            PhotoCaption(photo_index=1, caption="Кадр 1"),
+            PhotoCaption(photo_index=3, caption="Лишний индекс"),
+        ),
+    )
+    assert validator(bad_oob) is not None
+
+
+def test_weighted_favorite_sampling_prefers_rating_5_over_rating_4(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_pick_weighted_favorite gives rating=5 exactly 3x weight over rating=4 and excludes last lemma."""
+    w5 = WordRating(word="пусяндрий", lemma="пусяндрий", rating=5, gender="masc")
+    w4 = WordRating(word="кнопа", lemma="кнопа", rating=4, gender="femn")
+
+    tickets = itertools.cycle([0, 1, 2, 3])
+    monkeypatch.setattr(
+        "bot_core.application.pipeline.core_modifiers.secrets.randbelow",
+        lambda n: next(tickets) % n,
+    )
+    picks = [_pick_weighted_favorite((w5, w4)).word for _ in range(4)]
+    assert picks == ["пусяндрий", "пусяндрий", "пусяндрий", "кнопа"]
+
+    # When exclude_lemma matches w5 and len > 1, only w4 remains
+    picked_excl = _pick_weighted_favorite((w5, w4), exclude_lemma="пусяндрий")
+    assert picked_excl.word == "кнопа"
+
+    # When only 1 favorite exists, exclude_lemma still returns it instead of failing
+    picked_single = _pick_weighted_favorite((w5,), exclude_lemma="пусяндрий")
+    assert picked_single.word == "пусяндрий"

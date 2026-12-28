@@ -1,15 +1,17 @@
-"""Sunshine-bot domain ORM models for digests, shortlist cooldowns, notes, and saved places.
+"""Sunshine-bot domain ORM models for digests, shortlist cooldowns, notes, places, and word ratings.
 
 Responsibility:
-    Defines the relational 3NF entities powering the morning/evening digest engine,
-    reaction-calibrated nickname history, 3-day shortlist deduplication,
+    Defines the relational 3NF entities powering the digest engine,
+    unified word rating store, 3-day shortlist deduplication,
     LLM-parsed admin context notes, and DB-backed saved weather/digest locations.
 
 Invariants:
     - Strictly uses SQLAlchemy 2.x `Mapped[...]` / `mapped_column(...)`.
     - All timestamps are stored strictly in timezone-aware UTC (`DateTime(timezone=True)`).
-    - `DailyDigest` stores both `base_word` (exact OpenCorpora lemma from `.npz`
+    - `DailyDigest` stores both `base_word` (exact lemma from `.npz`
       for sampler learning) and `display_word` (adapted form used in the message).
+    - `WordRating` is the single unified table for all rated words (1..5),
+      whether rated via digest buttons or added directly (default rating 5).
     - `SavedPlace` stores user-managed locations (coordinates or city query) with
       a single active `is_current=True` focus location for morning digests.
 
@@ -144,15 +146,13 @@ class SavedPlace(TimestampMixin, Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
-class PetName(TimestampMixin, Base):
-    """User-curated affectionate nickname used for daytime addressing and taste anchors."""
+class WordRating(TimestampMixin, Base):
+    """Unified rated word record (1..5) serving sampler taste learning and daytime selection."""
 
-    __tablename__ = "pet_names"
+    __tablename__ = "word_ratings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     word: Mapped[str] = mapped_column(String(64), nullable=False)
     lemma: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
-    added_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    source: Mapped[str] = mapped_column(String(16), default="manual", nullable=False)
+    rating: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     gender: Mapped[str] = mapped_column(String(8), default="unknown", nullable=False)
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)

@@ -33,15 +33,24 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from bot_core.config.settings import resolve_db_dsn
 from bot_core.domain.base import Base
 from bot_core.domain.models import Invite, User
-from bot_core.domain.sunshine import ContextNote, DailyDigest, SavedPlace, ShortlistLog
+from bot_core.domain.sunshine import (
+    ContextNote,
+    DailyDigest,
+    DigestDelivery,
+    SavedPlace,
+    ShortlistLog,
+    WordRating,
+)
 
 __all__: Final[tuple[str, ...]] = (
     "ContextNote",
     "DailyDigest",
+    "DigestDelivery",
     "Invite",
     "SavedPlace",
     "ShortlistLog",
     "User",
+    "WordRating",
     "config",
     "target_metadata",
 )

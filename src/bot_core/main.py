@@ -54,12 +54,10 @@ from bot_core.application.chat_coordinator import ChatCoordinator
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
-from bot_core.application.pet_names import PetNameEmbedWorker
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.core_modifiers import (
     NicknameModifier,
     NotesModifier,
-    PetNameModifier,
     SavedPlacesModifier,
     WeatherModifier,
 )
@@ -71,6 +69,7 @@ from bot_core.application.pipeline.thematic_modifiers import (
     ThisDayInHistoryModifier,
     WorldCityModifier,
 )
+from bot_core.application.word_ratings import WordEmbedWorker
 from bot_core.bootstrap import build_bot, resolve_locales_dir, resolve_prompts_dir
 from bot_core.config.settings import Settings, load_settings
 from bot_core.domain.exceptions import StartupValidationError
@@ -245,7 +244,6 @@ def _build_modifier_registry(
         [
             SavedPlacesModifier(),
             NotesModifier(),
-            PetNameModifier(pinned_store=pinned_store, space=nickname_space_store),
             WeatherModifier(
                 forecast_tomorrow=False,
                 weather_client=openweather_client,
@@ -396,7 +394,7 @@ def _build_dispatcher(
     daily_plan_store: DailyPlanStore,
     reroll_plan_cb: Callable[[], Awaitable[DailyPlan]],
     chat_agent: ChatAgentService,
-    embed_worker: PetNameEmbedWorker,
+    embed_worker: WordEmbedWorker,
     chat_coordinator: ChatCoordinator,
 ) -> Dispatcher:
     """Wires DI keys, outer middleware pipeline, and core + sunshine routers."""
@@ -502,17 +500,17 @@ async def _ensure_and_schedule_today_plan(
 
 async def _start_embed_worker_with_recovery(
     *,
-    embed_worker: PetNameEmbedWorker,
+    embed_worker: WordEmbedWorker,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Starts the background embed worker and queues any DB pet names missing from `.npz`."""
+    """Starts the background embed worker and queues any DB rated words missing from `.npz`."""
     embed_worker.start()
     if not embed_worker.is_configured:
         return
     async with session_factory() as session:
-        active_pets = await SunshineRepository(session).list_active_pet_names()
-    recovered = embed_worker.enqueue([item.word for item in active_pets])
-    logger.info("PetNameEmbedWorker started (queued_recovery={})", len(recovered))
+        rated_words = await SunshineRepository(session).list_word_ratings()
+    recovered = embed_worker.enqueue([item.word for item in rated_words])
+    logger.info("WordEmbedWorker started (queued_recovery={})", len(recovered))
 
 
 async def _start_scheduler_with_today_plan(
@@ -685,7 +683,7 @@ async def run_bot(settings: Settings) -> None:
     async def _notify_embed_result(chat_id: int, message_html: str) -> None:
         await screen_manager.send_notice(chat_id=chat_id, text=message_html)
 
-    embed_worker = PetNameEmbedWorker(
+    embed_worker = WordEmbedWorker(
         space_store=sunshine.nickname_space_store,
         embedder=sunshine.embedder_client,
         notify_cb=_notify_embed_result,

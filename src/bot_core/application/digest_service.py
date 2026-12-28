@@ -467,7 +467,7 @@ class DigestService:
         defaults = [
             mod_id
             for mod_id, policy in self._settings.digest.modifiers.items()
-            if mod_id in available and policy.required and policy.placement == ModifierPlacement.FIRST
+            if mod_id in available and policy.required and policy.placement in (ModifierPlacement.FIRST, ModifierPlacement.EVERY)
         ]
         if not defaults:
             defaults = list(self._registry.all_ids()[:2])

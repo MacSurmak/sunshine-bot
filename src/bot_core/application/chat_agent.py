@@ -4,8 +4,8 @@ Responsibility:
     Handles free-text Telegram messages (outside active FSM flows) by routing
     requests through OpenWebUI function calling:
     - All users: weather lookups, saved places (read-only), favorites collection.
-    - Administrators: curated pet names (instant DB save + background OOV embedding),
-      strict `pet_names`-validated pinned nickname overrides, full note CRUD
+    - Administrators: unified word ratings (instant DB save + background OOV embedding),
+      pinned nickname overrides, full note CRUD
       (`list_notes`, `add_note`, `update_note`, `delete_note`) with past-time guard,
       and daily plan inspection/reroll.
     Maintains a bounded short-term Redis conversation buffer (`ChatHistoryStore`)
@@ -14,7 +14,6 @@ Responsibility:
 Invariants:
     - Zero slash-command parsing; natural Russian language + tool calling only.
     - Non-admin users never receive admin tool schemas and cannot invoke them.
-    - `pin_nickname` strictly enforces membership in active `pet_names` (nominative form).
     - `add_note` and `update_note` reuse SSOT date/time/TTL/past-time logic from `note_service`.
     - Strictly typed (`JsonValue`, zero `Any`, zero `object`).
     - Bounded tool loop (`_MAX_TOOL_STEPS`) to prevent runaway LLM calls.
@@ -39,13 +38,12 @@ from bot_core.application.note_service import (
     parse_iso_time,
     validate_note_not_in_past,
 )
-from bot_core.application.pet_names import (
-    PetNameEmbedWorker,
-    normalize_pet_words,
-    save_and_embed_pet_names,
-    save_pet_names_async,
-)
 from bot_core.application.pinned_nickname import PinnedNicknameStore
+from bot_core.application.word_ratings import (
+    WordEmbedWorker,
+    add_rated_words,
+    normalize_words,
+)
 from bot_core.config.settings import Settings
 from bot_core.domain.formatting import WEEKDAYS_RU, JsonValue, format_russian_date
 from bot_core.domain.models import User
@@ -70,13 +68,15 @@ from bot_core.infrastructure.prompts.loader import PromptLoader
 
 _PROMPT_NAME: Final[str] = "chat_agent"
 _MAX_TOOL_STEPS: Final[int] = 6
+_MIN_WORD_RATING: Final[int] = 1
+_MAX_WORD_RATING: Final[int] = 5
 _HISTORY_KEY_PREFIX: Final[str] = "sunshine:chat_history:"
 _HISTORY_TTL_SEC: Final[int] = 15 * 60
 _HISTORY_MAX_MESSAGES: Final[int] = 8
 _MUTATING_TOOLS: Final[frozenset[str]] = frozenset(
     {
-        "add_pet_names",
-        "delete_pet_name",
+        "add_words",
+        "delete_word_rating",
         "pin_nickname",
         "clear_pinned_nickname",
         "add_note",
@@ -214,16 +214,22 @@ def _build_user_tools() -> list[ToolSchema]:
 def _build_admin_tools() -> list[ToolSchema]:
     return [
         _tool_def(
-            name="add_pet_names",
+            name="add_words",
             description=(
-                "Добавить одно или несколько домашних прозвищ в постоянный список "
-                "(строго в именительном падеже ед. ч.); векторы для новых слов считаются в фоне."
+                "Добавить одно или несколько слов в единый словарь с оценкой (по умолчанию 5) "
+                "в именительном падеже ед. ч.; векторы для новых слов считаются в фоне."
             ),
             properties={
                 "words": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Список прозвищ в начальной форме (именительный падеж).",
+                    "description": "Список слов в начальной форме (именительный падеж).",
+                },
+                "rating": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "description": "Оценка слова от 1 до 5 (по умолчанию 5).",
                 },
                 "genders": {
                     "type": "object",
@@ -237,28 +243,28 @@ def _build_admin_tools() -> list[ToolSchema]:
             required=["words"],
         ),
         _tool_def(
-            name="delete_pet_name",
-            description="Удалить прозвище из списка домашних прозвищ.",
+            name="delete_word_rating",
+            description="Удалить оценку слова из таблицы word_ratings.",
             properties={
-                "word": {"type": "string", "description": "Прозвище для удаления."},
+                "word": {"type": "string", "description": "Слово для удаления."},
             },
             required=["word"],
         ),
         _tool_def(
-            name="list_pet_names",
-            description="Показать все сохранённые домашние прозвища и статус их векторов.",
+            name="list_word_ratings",
+            description="Показать все оценённые слова (1–5) и статус их векторов в словаре.",
             properties={},
         ),
         _tool_def(
             name="pin_nickname",
             description=(
-                "Закрепить прозвище строго из списка pet_names для ближайшего выпуска, "
+                "Закрепить любое слово в начальной форме для ближайшего выпуска, "
                 "на сегодня, на завтра или на указанную дату."
             ),
             properties={
                 "word": {
                     "type": "string",
-                    "description": "Точное слово из списка pet_names (в именительном падеже).",
+                    "description": "Слово в начальной форме (именительный падеж).",
                 },
                 "scope": {
                     "type": "string",
@@ -413,8 +419,8 @@ def _format_tool_summary(name: str, result: dict[str, JsonValue]) -> str:
         return f"{name}(#{note_id}, {ev_date} {ev_time})"
     if name == "pin_nickname":
         return f"pin_nickname({result.get('word')}, scope={result.get('scope') or result.get('date')})"
-    if name == "add_pet_names":
-        return f"add_pet_names({result.get('added')}, {result.get('embed_status')})"
+    if name == "add_words":
+        return f"add_words({result.get('added')}, {result.get('embed_status')})"
     return f"{name}({status})"
 
 
@@ -430,7 +436,7 @@ class ChatAgentService:
         settings: Settings,
         nickname_space_store: NicknameSpaceStore | None = None,
         embedder_client: EmbedderClient | None = None,
-        embed_worker: PetNameEmbedWorker | None = None,
+        embed_worker: WordEmbedWorker | None = None,
         pinned_store: PinnedNicknameStore | None = None,
         daily_plan_store: DailyPlanStore | None = None,
         reroll_plan_cb: RerollPlanCallback | None = None,
@@ -576,10 +582,10 @@ class ChatAgentService:
             return {"error": "admin_only"}
         today = now_local.date()
         admin_handlers: dict[str, Callable[[], Awaitable[dict[str, JsonValue]]]] = {
-            "add_pet_names": lambda: self._tool_add_pet_names(args=args, user=user, session=session),
-            "delete_pet_name": lambda: self._tool_delete_pet_name(args=args, session=session),
-            "list_pet_names": lambda: self._tool_list_pet_names(session=session),
-            "pin_nickname": lambda: self._tool_pin_nickname(args=args, today=today, session=session),
+            "add_words": lambda: self._tool_add_words(args=args, user=user, session=session),
+            "delete_word_rating": lambda: self._tool_delete_word_rating(args=args, session=session),
+            "list_word_ratings": lambda: self._tool_list_word_ratings(session=session),
+            "pin_nickname": lambda: self._tool_pin_nickname(args=args, today=today),
             "clear_pinned_nickname": lambda: self._tool_clear_pinned(args=args, today=today),
             "get_pinned_nicknames": lambda: self._tool_get_pinned(today=today),
             "add_note": lambda: self._tool_add_note(
@@ -654,7 +660,7 @@ class ChatAgentService:
         ]
         return {"places": items}
 
-    async def _tool_add_pet_names(
+    async def _tool_add_words(
         self,
         *,
         args: dict[str, JsonValue],
@@ -664,9 +670,12 @@ class ChatAgentService:
         raw_words = args.get("words")
         if not isinstance(raw_words, list):
             return {"error": "words list is required"}
-        words = normalize_pet_words([item for item in raw_words if isinstance(item, str)])
+        words = normalize_words([item for item in raw_words if isinstance(item, str)])
         if not words:
             return {"error": "words list is empty"}
+        raw_rating = args.get("rating", 5)
+        if not isinstance(raw_rating, int) or isinstance(raw_rating, bool) or not (_MIN_WORD_RATING <= raw_rating <= _MAX_WORD_RATING):
+            return {"error": "rating must be an integer between 1 and 5"}
         raw_genders = args.get("genders")
         genders: dict[str, str] | None = (
             {
@@ -678,35 +687,22 @@ class ChatAgentService:
             else None
         )
 
-        if self._embed_worker is not None:
-            queued_result = await save_pet_names_async(
-                words=words,
-                added_by=user.telegram_id,
-                session=session,
-                space_store=self._space_store,
-                embed_worker=self._embed_worker,
-                notify_chat_id=user.telegram_id,
-                genders=genders,
-            )
-            return {
-                "status": "ok",
-                "added": list(queued_result.added),
-                "queued_for_embed": list(queued_result.queued_for_embed),
-                "already_in_space": list(queued_result.already_in_space),
-                "embed_status": queued_result.embed_status,
-            }
-
-        result = await save_and_embed_pet_names(
+        result = await add_rated_words(
             words=words,
-            added_by=user.telegram_id,
+            rating=raw_rating,
             session=session,
             space_store=self._space_store,
+            embed_worker=self._embed_worker,
             embedder=self._embedder,
+            notify_chat_id=user.telegram_id,
             genders=genders,
         )
         payload: dict[str, JsonValue] = {
             "status": "ok",
             "added": list(result.added),
+            "rating": result.rating,
+            "queued_for_embed": list(result.queued_for_embed),
+            "already_in_space": list(result.already_in_space),
             "embedded_count": result.embedded_count,
             "embed_status": result.embed_status,
         }
@@ -714,7 +710,7 @@ class ChatAgentService:
             payload["embed_error"] = result.embed_error
         return payload
 
-    async def _tool_delete_pet_name(
+    async def _tool_delete_word_rating(
         self,
         *,
         args: dict[str, JsonValue],
@@ -723,12 +719,12 @@ class ChatAgentService:
         word = str(args.get("word", "")).strip()
         if not word:
             return {"error": "word is required"}
-        deleted = await SunshineRepository(session).delete_pet_name(word)
+        deleted = await SunshineRepository(session).delete_word_rating(word)
         await session.commit()
         return {"status": "deleted" if deleted else "not_found", "word": word}
 
-    async def _tool_list_pet_names(self, *, session: AsyncSession) -> dict[str, JsonValue]:
-        items = await SunshineRepository(session).list_active_pet_names()
+    async def _tool_list_word_ratings(self, *, session: AsyncSession) -> dict[str, JsonValue]:
+        items = await SunshineRepository(session).list_word_ratings()
         vocab = self._space_store.space.word_to_index if self._space_store is not None else {}
         pending = (
             self._embed_worker.pending_lemmas()
@@ -738,20 +734,20 @@ class ChatAgentService:
         payload: list[JsonValue] = [
             {
                 "word": item.word,
-                "source": item.source,
+                "rating": item.rating,
+                "gender": item.gender,
                 "has_vector": item.lemma in vocab,
                 "vector_pending": item.lemma in pending,
             }
             for item in items
         ]
-        return {"count": len(items), "pet_names": payload}
+        return {"count": len(items), "word_ratings": payload}
 
     async def _tool_pin_nickname(
         self,
         *,
         args: dict[str, JsonValue],
         today: date,
-        session: AsyncSession,
     ) -> dict[str, JsonValue]:
         if self._pinned is None:
             return {"error": "pinned_store_unavailable"}
@@ -760,23 +756,7 @@ class ChatAgentService:
         if not word:
             return {"error": "word is required"}
 
-        repo = SunshineRepository(session)
-        matched = await repo.get_pet_name_by_lemma(word)
-        if matched is None:
-            active_items = await repo.list_active_pet_names()
-            available: list[JsonValue] = [item.word for item in active_items]
-            return {
-                "error": "not_in_pet_names",
-                "word": word,
-                "available_pet_names": available,
-                "hint": (
-                    "Only words present in active pet_names can be pinned. "
-                    "Match an exact nominative word from available_pet_names, or call "
-                    "add_pet_names first in nominative case if this is a genuinely new word."
-                ),
-            }
-
-        canonical_word = matched.word
+        canonical_word = word.lower()
         if scope == "next":
             saved = await self._pinned.pin_next(canonical_word)
             return {"status": "ok", "word": saved, "scope": "next"}

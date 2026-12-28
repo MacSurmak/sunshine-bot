@@ -109,6 +109,7 @@ class SubagentRunner:
         *,
         user_prompt: str,
         images: Sequence[bytes] = (),
+        labeled_images: Sequence[tuple[str, bytes]] = (),
         on_step: Callable[[str], Awaitable[None]] | None = None,
         on_llm_call: Callable[[], None] | None = None,
     ) -> OutputT:
@@ -127,7 +128,7 @@ class SubagentRunner:
         )
         messages: list[ChatMessage] = [
             {"role": "system", "content": system_prompt},
-            make_user_message(user_prompt, images=images),
+            make_user_message(user_prompt, images=images, labeled_images=labeled_images),
         ]
 
         async with self._semaphore:

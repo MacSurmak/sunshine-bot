@@ -54,8 +54,7 @@ digest:
   modifiers_per_message: "1-2"
   # Declarative placement & priority policies (saved_places is auto-pulled by DAG dependencies)
   modifiers:
-    nickname:            { placement: first,       required: true,  slot_cost: 0 }
-    pet_name:            { placement: after_first, required: true,  slot_cost: 0 }
+    nickname:            { placement: every,       required: true,  slot_cost: 0 }
     weather_today:       { placement: first,       required: true }
     weather_tomorrow:    { placement: last,        required: true }
     notes:               { placement: first_and_last, required: true, max_per_day: 2 }

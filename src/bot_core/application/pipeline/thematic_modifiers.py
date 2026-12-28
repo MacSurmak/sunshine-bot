@@ -701,11 +701,26 @@ class ImmichMemoryModifier:
             lines.append(f"Адрес по EXIF: {fallback_place}")
         if hist_weather is not None:
             lines.append(f"Архивная погода в день съёмки: {hist_weather.to_russian_summary()}")
-        for idx, (asset, _) in enumerate(selected, start=1):
+        labeled_images: list[tuple[str, bytes]] = []
+        for idx, (asset, raw_bytes) in enumerate(selected, start=1):
             t_str = asset.shot_at.strftime("%H:%M") if asset.shot_at is not None else "время неизвестно"
             desc = f" · подпись: {asset.description}" if asset.description else ""
-            lines.append(f"Кадр {idx}: {t_str}{desc}")
-        lines.append("Проанализируй весь маршрут дня и кадры честно и вызови `submit_result`.")
+            labeled_images.append((f"Кадр {idx} ({t_str}{desc}):", raw_bytes))
+        lines.append(
+            "Ниже каждый снимок подписан своим номером `Кадр N`. "
+            "Проанализируй весь маршрут дня и каждый кадр отдельно и вызови `submit_result`."
+        )
+
+        expected_indices = set(range(1, len(selected) + 1))
+
+        def _validate_captions(out: ImmichMemorySubagentOutput) -> str | None:
+            got_indices = [item.photo_index for item in out.photo_captions]
+            if len(got_indices) != len(expected_indices) or set(got_indices) != expected_indices:
+                return (
+                    f"photo_captions must contain every photo_index 1..{len(selected)} "
+                    f"exactly once; got {got_indices}."
+                )
+            return None
 
         spec = SubagentSpec(
             name="immich_memory",
@@ -713,11 +728,12 @@ class ImmichMemoryModifier:
             output_schema=ImmichMemorySubagentOutput,
             tools=(),
             max_steps=3,
+            post_validate=_validate_captions,
         )
         return await ctx.subagent.run(
             spec,
             user_prompt="\n".join(lines),
-            images=tuple(raw for _, raw in selected),
+            labeled_images=tuple(labeled_images),
             on_step=ctx.on_progress,
             on_llm_call=ctx.on_llm_call,
         )
@@ -735,6 +751,7 @@ class ImmichMemoryModifier:
         hist_weather: HistoricalDayWeather | None,
         day_route: str,
     ) -> None:
+        caption_by_index = {pc.photo_index: pc.caption.strip() for pc in vision.photo_captions}
         media_assets: list[MediaAsset] = []
         for idx, (asset, raw_bytes) in enumerate(selected):
             prefix_parts: list[str] = []
@@ -744,7 +761,7 @@ class ImmichMemoryModifier:
                 prefix_parts.append(asset.shot_at.strftime("%H:%M"))
             if place_title:
                 prefix_parts.append(place_title)
-            sub_cap = vision.photo_captions[idx].strip() if idx < len(vision.photo_captions) else ""
+            sub_cap = caption_by_index.get(idx + 1, "")
             prefix = " · ".join(prefix_parts)
             caption = f"{prefix} — {sub_cap}" if prefix and sub_cap else (sub_cap if sub_cap else prefix)
 

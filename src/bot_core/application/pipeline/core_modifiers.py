@@ -35,7 +35,6 @@ from typing import Final
 from pydantic import BaseModel, Field
 
 from bot_core.application.city_telemetry import collect_unified_weather_context
-from bot_core.application.pet_names import KNOWN_PET_GENDERS, resolve_pet_name_gender
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
@@ -49,8 +48,9 @@ from bot_core.application.pipeline.artifacts import (
 from bot_core.application.pipeline.bus import ArtifactKey, ArtifactPayload
 from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.subagent import SubagentSpec, SubagentTool
+from bot_core.application.word_ratings import KNOWN_WORD_GENDERS, resolve_word_gender
 from bot_core.domain.formatting import WEEKDAYS_RU, JsonValue, format_russian_date
-from bot_core.domain.sunshine import ContextNote, DailyDigest, DigestReaction
+from bot_core.domain.sunshine import ContextNote, DailyDigest, DigestReaction, WordRating
 from bot_core.infrastructure.clients.geo import GeoTelemetryClient
 from bot_core.infrastructure.clients.llm import ToolSchema
 from bot_core.infrastructure.clients.modifiers import ClimateAnomalyClient
@@ -88,19 +88,66 @@ class _NicknameSubagentOutput(BaseModel):
     display_word: str = Field(min_length=1, max_length=64)
 
 
+_FAVORITE_RATING_WEIGHTS: Final[MappingProxyType[int, int]] = MappingProxyType({5: 3, 4: 1})
+_LIKED_MIN_RATING: Final[int] = 4
+
+
+def _pick_weighted_favorite(
+    favorites: Sequence[WordRating],
+    *,
+    exclude_lemma: str | None = None,
+) -> WordRating:
+    """Samples one 4/5-rated word with rating-5 weighted 3x over rating-4, avoiding immediate repeat."""
+    pool = (
+        [item for item in favorites if item.lemma != exclude_lemma]
+        if len(favorites) > 1 and exclude_lemma is not None
+        else list(favorites)
+    )
+    active = pool if pool else list(favorites)
+    weights = [_FAVORITE_RATING_WEIGHTS.get(item.rating, 1) for item in active]
+    total = sum(weights)
+    ticket = secrets.randbelow(total)
+    acc = 0
+    for item, weight in zip(active, weights, strict=True):
+        acc += weight
+        if ticket < acc:
+            return item
+    return active[-1]
+
+
 def build_sampler_state(
     *,
     digests: Sequence[DailyDigest],
     cooldown_words: set[str],
     space: NicknameSpace,
     now_utc: datetime,
-    pet_name_words: Sequence[str] = (),
+    word_ratings: Sequence[WordRating] = (),
 ) -> SamplerState:
-    """Builds `SamplerState` from recent DB digests and shortlist cooldown words."""
+    """Builds `SamplerState` from unified `word_ratings`, recent DB digests, and cooldown words."""
     shown_indices: list[int] = []
     shown_ages: list[float] = []
     likes: list[ReactionRecord] = []
     dislikes: list[ReactionRecord] = []
+    rated_indices: set[int] = set()
+
+    for record in word_ratings:
+        idx = space.word_to_index.get(record.lemma)
+        if idx is None or idx in rated_indices:
+            continue
+        rated_indices.add(idx)
+        updated = record.updated_at if record.updated_at is not None else now_utc
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=UTC)
+        age_days = max(0.0, (now_utc - updated).total_seconds() / 86400.0)
+        rating_key = str(record.rating)
+        if record.rating in (4, 5):
+            likes.append(
+                ReactionRecord(word_index=idx, weight=RATING_WEIGHTS[rating_key], age_days=age_days)
+            )
+        elif record.rating in (1, 2):
+            dislikes.append(
+                ReactionRecord(word_index=idx, weight=RATING_WEIGHTS[rating_key], age_days=age_days)
+            )
 
     for digest in digests:
         idx = space.word_to_index.get(digest.base_word)
@@ -112,6 +159,8 @@ def build_sampler_state(
         age_days = max(0.0, (now_utc - created).total_seconds() / 86400.0)
         shown_indices.append(idx)
         shown_ages.append(age_days)
+        if idx in rated_indices:
+            continue
         if digest.reaction in (DigestReaction.RATE_5.value, DigestReaction.RATE_4.value):
             weight = (
                 digest.reaction_weight
@@ -126,13 +175,6 @@ def build_sampler_state(
                 else RATING_WEIGHTS[digest.reaction]
             )
             dislikes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
-
-    seen_like_indices = {rec.word_index for rec in likes}
-    for raw_pet in pet_name_words:
-        pet_idx = space.word_to_index.get(raw_pet.strip().lower())
-        if pet_idx is not None and pet_idx not in seen_like_indices:
-            seen_like_indices.add(pet_idx)
-            likes.append(ReactionRecord(word_index=pet_idx, weight=1.0, age_days=0.0))
 
     excluded = frozenset(
         space.word_to_index[word] for word in cooldown_words if word in space.word_to_index
@@ -233,18 +275,29 @@ async def _resolve_and_publish_pinned_nickname(
         return False
     db_gender: str | None = None
     async with ctx.session_factory() as session:
-        pet_record = await SunshineRepository(session).get_pet_name_by_lemma(pinned_word)
-        if pet_record is not None and pet_record.gender in KNOWN_PET_GENDERS:
-            db_gender = pet_record.gender
-    resolved_gender = resolve_pet_name_gender(
+        rating_record = await SunshineRepository(session).get_word_rating(pinned_word)
+        if rating_record is not None and rating_record.gender in KNOWN_WORD_GENDERS:
+            db_gender = rating_record.gender
+    resolved_gender = resolve_word_gender(
         pinned_word,
         explicit_gender=db_gender,
         space=space,
     )
+    normalized = pinned_word.strip().lower()
+    ctx.bus.publish(
+        NICKNAME_SELECTIONS,
+        NicknameSelection(
+            base_word=normalized,
+            display_word=normalized,
+            word_source="pinned",
+            offered_words=(),
+            batches=(),
+        ),
+    )
     _publish_nickname_brief(
         ctx,
         modifier_id=modifier_id,
-        raw_word=pinned_word,
+        raw_word=normalized,
         echo_instruction=echo_instruction,
         summary_prefix="закреплённое прозвище",
         gender=resolved_gender,
@@ -308,22 +361,74 @@ class NicknameModifier:
 
         now_utc = datetime.now(UTC)
         local_today = ctx.reference_local_dt.date()
+        local_tz = ctx.reference_local_dt.tzinfo
+        day_start_utc = datetime.combine(local_today, time(0, 0), tzinfo=local_tz).astimezone(UTC)
+        day_end_utc = (datetime.combine(local_today, time(0, 0), tzinfo=local_tz) + timedelta(days=1)).astimezone(UTC)
+
         async with ctx.session_factory() as session:
             repo = SunshineRepository(session)
+            primary_today = await repo.get_today_primary_digest(
+                start_utc=day_start_utc,
+                end_utc=day_end_utc,
+            )
+            if primary_today is not None and not (ctx.is_dry_run and ctx.slot_id == "plan_1"):
+                primary_record = await repo.get_word_rating(primary_today.base_word)
+                primary_rating = (
+                    primary_record.rating
+                    if primary_record is not None
+                    else (
+                        int(primary_today.reaction)
+                        if primary_today.reaction in ("1", "2", "3", "4", "5")
+                        else 0
+                    )
+                )
+                if primary_rating >= _LIKED_MIN_RATING:
+                    base_word = primary_today.base_word.strip().lower()
+                    display_word = (primary_today.display_word.strip() or base_word).lower()
+                    explicit_gender = (
+                        primary_record.gender
+                        if primary_record is not None and primary_record.gender in KNOWN_WORD_GENDERS
+                        else None
+                    )
+                    self._publish_selected(
+                        ctx,
+                        base_word=base_word,
+                        display_word=display_word,
+                        word_source="today_liked",
+                        explicit_gender=explicit_gender,
+                    )
+                    return
+
+                favorites = await repo.list_word_ratings(min_rating=4)
+                if favorites:
+                    last_word = await repo.get_last_digest_word()
+                    chosen = _pick_weighted_favorite(favorites, exclude_lemma=last_word)
+                    explicit_gender = (
+                        chosen.gender if chosen.gender in KNOWN_WORD_GENDERS else None
+                    )
+                    self._publish_selected(
+                        ctx,
+                        base_word=chosen.lemma,
+                        display_word=chosen.word.strip().lower(),
+                        word_source="favorite",
+                        explicit_gender=explicit_gender,
+                    )
+                    return
+
             since_utc = now_utc - timedelta(days=self._history_context_days)
             recent_digests = await repo.list_digests_since(since_utc)
             cooldown_words = await repo.get_recent_shortlist_words(
                 ref_date=local_today,
                 cooldown_days=_SHORTLIST_COOLDOWN_DAYS,
             )
-            pet_names = await repo.list_active_pet_names()
+            all_word_ratings = await repo.list_word_ratings()
 
         base_state = build_sampler_state(
             digests=recent_digests,
             cooldown_words=cooldown_words,
             space=self._space,
             now_utc=now_utc,
-            pet_name_words=[item.lemma for item in pet_names],
+            word_ratings=all_word_ratings,
         )
         already_offered: set[str] = set()
         offered_sources: dict[str, str] = {}
@@ -439,9 +544,9 @@ class NicknameModifier:
                 batches=tuple(batches),
             ),
         )
-        resolved_gender = resolve_pet_name_gender(display_word, space=self._space)
+        resolved_gender = resolve_word_gender(display_word, space=self._space)
         if resolved_gender == "unknown":
-            resolved_gender = resolve_pet_name_gender(base_word, space=self._space)
+            resolved_gender = resolve_word_gender(base_word, space=self._space)
         _publish_nickname_brief(
             ctx,
             modifier_id=self.id,
@@ -451,109 +556,42 @@ class NicknameModifier:
             gender=resolved_gender,
         )
 
-
-
-class PetNameModifier:
-    """Daytime/evening addressing modifier reusing a pinned/liked nickname or curated pet names."""
-
-    def __init__(
+    def _publish_selected(
         self,
+        ctx: PipelineContext,
         *,
-        pinned_store: PinnedNicknameStore | None = None,
-        space: NicknameSpace | NicknameSpaceStore | None = None,
+        base_word: str,
+        display_word: str,
+        word_source: str,
+        explicit_gender: str | None = None,
     ) -> None:
-        self._pinned_store = pinned_store
-        self._space_source = space
-        self._last_pet_lemma: str | None = None
-
-    @property
-    def _space(self) -> NicknameSpace | None:
-        if isinstance(self._space_source, NicknameSpaceStore):
-            return self._space_source.space
-        return self._space_source
-
-    @property
-    def id(self) -> str:
-        return "pet_name"
-
-    @property
-    def title_ru(self) -> str:
-        return "Домашнее прозвище"
-
-    @property
-    def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (COMPOSER_BRIEFS,)
-
-    @property
-    def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return ()
-
-    @property
-    def auto_provide(self) -> bool:
-        return False
-
-    async def run(self, ctx: PipelineContext) -> None:
-        if await _resolve_and_publish_pinned_nickname(
-            ctx,
-            self._pinned_store,
-            modifier_id=self.id,
-            echo_instruction="предложение и при желании мягко перекликнись с ним в тексте",
-            space=self._space,
-        ):
-            return
-
-        local_tz = ctx.reference_local_dt.tzinfo
-        day_start_local = datetime.combine(ctx.local_today, time(0, 0), tzinfo=local_tz)
-        day_end_local = day_start_local + timedelta(days=1)
-        start_utc = day_start_local.astimezone(UTC)
-        end_utc = day_end_local.astimezone(UTC)
-
-        async with ctx.session_factory() as session:
-            repo = SunshineRepository(session)
-            liked_today = await repo.get_today_rated_nickname(
-                start_utc=start_utc,
-                end_utc=end_utc,
-            )
-            pet_names = await repo.list_active_pet_names()
-
-        chosen_word: str | None = None
-        chosen_gender: str | None = None
-        if liked_today is not None and liked_today.display_word.strip():
-            chosen_word = liked_today.display_word.strip()
-        elif pet_names:
-            last_lemma = (
-                await self._pinned_store.get_last_pet_name()
-                if self._pinned_store is not None
-                else self._last_pet_lemma
-            )
-            pool = (
-                [item for item in pet_names if item.lemma != last_lemma]
-                if len(pet_names) > 1 and last_lemma is not None
-                else pet_names
-            )
-            active_pool = pool if pool else pet_names
-            chosen_item = active_pool[secrets.randbelow(len(active_pool))]
-            chosen_word = chosen_item.word.strip()
-            chosen_gender = chosen_item.gender
-            if not ctx.is_dry_run:
-                self._last_pet_lemma = chosen_item.lemma
-                if self._pinned_store is not None:
-                    await self._pinned_store.set_last_pet_name(chosen_item.lemma)
-
-        if not chosen_word:
-            return
-
-        resolved_gender = resolve_pet_name_gender(
-            chosen_word,
-            explicit_gender=chosen_gender,
+        ctx.bus.publish(
+            NICKNAME_SELECTIONS,
+            NicknameSelection(
+                base_word=base_word,
+                display_word=display_word,
+                word_source=word_source,
+                offered_words=(),
+                batches=(),
+            ),
+        )
+        resolved_gender = resolve_word_gender(
+            display_word,
+            explicit_gender=explicit_gender,
             space=self._space,
         )
+        if resolved_gender == "unknown":
+            resolved_gender = resolve_word_gender(
+                base_word,
+                explicit_gender=explicit_gender,
+                space=self._space,
+            )
         _publish_nickname_brief(
             ctx,
             modifier_id=self.id,
-            raw_word=chosen_word,
+            raw_word=display_word,
             echo_instruction="предложение и при желании мягко перекликнись с ним в тексте",
-            summary_prefix="домашнее прозвище",
+            summary_prefix="прозвище",
             gender=resolved_gender,
         )
 

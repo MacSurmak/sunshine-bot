@@ -58,6 +58,7 @@ from bot_core.application.pipeline.subagent_tools import (
     EarthScienceSubagentOutput,
     HistorySubagentOutput,
     ImmichMemorySubagentOutput,
+    PhotoCaption,
     WorldCitySubagentOutput,
 )
 from bot_core.application.pipeline.thematic_modifiers import (
@@ -109,10 +110,11 @@ def _make_stub_subagent() -> SubagentRunner:
         *,
         user_prompt: str,
         images: tuple[bytes, ...] = (),
+        labeled_images: tuple[tuple[str, bytes], ...] = (),
         on_step: ProgressCallback | None = None,
         on_llm_call: Callable[[], None] | None = None,
     ) -> BaseModel:
-        _ = (user_prompt, images, on_step, on_llm_call)
+        _ = (user_prompt, images, labeled_images, on_step, on_llm_call)
         if spec.name == "world_city":
             return WorldCitySubagentOutput(
                 russian_name="Киров",
@@ -129,7 +131,7 @@ def _make_stub_subagent() -> SubagentRunner:
                 place_title=title,
                 day_narrative_brief="Тёплый летний день у воды и прогулка по набережной.",
                 notable_details=("мягкий вечерний свет",),
-                photo_captions=("Прогулка по набережной",),
+                photo_captions=(PhotoCaption(photo_index=1, caption="Прогулка по набережной"),),
             )
         if spec.name == "earth_science":
             if spec.tools:
