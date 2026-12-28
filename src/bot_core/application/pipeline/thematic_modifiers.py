@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -312,8 +311,6 @@ class WorldCityModifier:
     ) -> None:
         self._world_cities = world_cities
         self._searxng = searxng_client
-        self._recent_zones: deque[ClimateZone] = deque(maxlen=_RECENT_ZONES_WINDOW)
-        self._recent_countries: deque[str] = deque(maxlen=_RECENT_COUNTRIES_WINDOW)
 
     @property
     def id(self) -> str:
@@ -336,7 +333,7 @@ class WorldCityModifier:
         return False
 
     async def run(self, ctx: PipelineContext) -> None:
-        history_zones: set[ClimateZone] = set(self._recent_zones)
+        history_zones: set[ClimateZone] = set()
         for zone_raw in ctx.history.values_for("world_city_zone", limit=_RECENT_ZONES_WINDOW):
             try:
                 history_zones.add(ClimateZone(zone_raw))
@@ -344,15 +341,13 @@ class WorldCityModifier:
                 continue
         exclude_countries = ctx.history.values_for(
             "world_city_country", limit=_RECENT_COUNTRIES_WINDOW
-        ) | frozenset(self._recent_countries)
+        )
 
         city = self._world_cities.pick_random_city(
             exclude_zones=frozenset(history_zones),
             exclude_countries=exclude_countries,
         )
         zone = classify_climate_zone(city)
-        self._recent_zones.append(zone)
-        self._recent_countries.append(city.country_code)
 
         extra_meta = (
             f"страна: {city.country_code}, "
@@ -492,7 +487,6 @@ class ImmichMemoryModifier:
         self._reverse_geocoder = reverse_geocoder
         self._climate = climate_client
         self._geocode_delay_sec = geocode_delay_sec
-        self._recent_days: deque[str] = deque(maxlen=_RECENT_IMMICH_DAYS_WINDOW)
 
     @property
     def id(self) -> str:
@@ -601,7 +595,7 @@ class ImmichMemoryModifier:
 
         excluded_days = ctx.history.values_for(
             "immich_day_date", limit=_RECENT_IMMICH_DAYS_WINDOW
-        ) | frozenset(self._recent_days)
+        )
         day_key, day_assets = _pick_random_day_group(assets, excluded_days=excluded_days)
         if not day_assets:
             return
@@ -666,8 +660,6 @@ class ImmichMemoryModifier:
             fallback_place=fallback_place,
             hist_weather=hist_weather,
         )
-        if day_key is not None:
-            self._recent_days.append(day_key)
 
         place_title = vision.place_title.strip() or fallback_place
         self._publish_artifacts(
@@ -844,7 +836,6 @@ class EarthNewsModifier:
 
     def __init__(self, *, openalex_client: OpenAlexClient) -> None:
         self._openalex = openalex_client
-        self._recent_dois: deque[str] = deque(maxlen=_RECENT_DOIS_WINDOW)
 
     @property
     def id(self) -> str:
@@ -869,7 +860,7 @@ class EarthNewsModifier:
     async def run(self, ctx: PipelineContext) -> None:
         excluded_dois = ctx.history.values_for(
             "earth_science_doi", limit=_RECENT_DOIS_WINDOW
-        ) | frozenset(self._recent_dois)
+        )
         seen_papers: dict[str, OpenAlexPaper] = {}
         search_tool, get_tool = make_openalex_tools(
             self._openalex,
@@ -909,7 +900,6 @@ class EarthNewsModifier:
             msg = f"earth_science subagent submitted unverified DOI '{result.paper_doi}'"
             raise SubagentError(msg)
 
-        self._recent_dois.append(verified_paper.doi)
         journal_label = verified_paper.journal if verified_paper.journal else result.journal
         footer_label = (
             f"{journal_label} · DOI: {verified_paper.doi}"
@@ -959,7 +949,6 @@ class ThisDayInHistoryModifier:
 
     def __init__(self, *, searxng_client: SearxngClient | None = None) -> None:
         self._searxng = searxng_client
-        self._recent_keys: deque[str] = deque(maxlen=_RECENT_HISTORY_WINDOW)
 
     @property
     def id(self) -> str:
@@ -986,7 +975,7 @@ class ThisDayInHistoryModifier:
         day_label = f"{ctx.local_today.day} {month_ru}"
         excluded = ctx.history.values_for(
             "history_event_key", limit=_RECENT_HISTORY_WINDOW
-        ) | frozenset(self._recent_keys)
+        )
 
         verified_urls: set[str] = set()
         tools = (
@@ -1019,7 +1008,6 @@ class ThisDayInHistoryModifier:
         )
 
         event_key = result.event_key.strip().lower()
-        self._recent_keys.append(event_key)
         details_block = build_details_block(
             summary=result.details_title,
             paragraphs=result.details_paragraphs,

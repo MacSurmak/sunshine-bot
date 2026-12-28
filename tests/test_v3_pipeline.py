@@ -49,6 +49,7 @@ from bot_core.application.digest_trace import (
     format_admin_trace_html,
 )
 from bot_core.application.note_service import NotePastTimeError, create_structured_note
+from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
@@ -2097,3 +2098,37 @@ async def test_create_structured_note_unifies_ttl_and_past_time_guard(
         assert note.id is not None
         assert note.summary == "Ужин"
         assert note.expires_at == datetime(2026, 12, 28, 23, 59, 59, tzinfo=tz).astimezone(UTC)
+
+
+def test_thematic_modifiers_have_no_in_memory_deque_state() -> None:
+    """All thematic modifiers rely strictly on DB-backed ctx.history with zero in-memory deque caches."""
+    wc = WorldCityModifier(world_cities=WorldCityCatalog({}))
+    im = ImmichMemoryModifier(immich_client=MagicMock(spec=ImmichClient), album_id="a")
+    en = EarthNewsModifier(openalex_client=MagicMock(spec=OpenAlexClient))
+    hi = ThisDayInHistoryModifier()
+    for mod in (wc, im, en, hi):
+        for attr in ("_recent_zones", "_recent_countries", "_recent_days", "_recent_dois", "_recent_keys"):
+            assert not hasattr(mod, attr)
+
+
+@pytest.mark.asyncio
+async def test_pinned_nickname_store_scans_beyond_7_days_and_prunes_stale_date_keys() -> None:
+    """PinnedNicknameStore.get_summary prunes past date:* keys and surfaces far-future pins; clear(all) wipes all."""
+    fake_redis = fakeredis.aioredis.FakeRedis()
+    store = PinnedNicknameStore(fake_redis)
+    today = date(2026, 12, 28)
+    past_day = date(2026, 12, 20)
+    far_day = date(2027, 1, 20)
+
+    await store.pin_for_date(past_day, "старое")
+    await store.pin_for_date(far_day, "будущее")
+    await store.pin_next("следующее")
+
+    summary = await store.get_summary(today)
+    assert summary == {"next": "следующее", "2027-01-20": "будущее"}
+    # Past key must have been pruned from Redis
+    assert await store.get_for_date(past_day) is None
+
+    deleted = await store.clear(scope="all", today=today)
+    assert deleted == 2
+    assert await store.get_summary(today) == {}
