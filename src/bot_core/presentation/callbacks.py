@@ -48,7 +48,7 @@ class PageCb(CallbackData, prefix="pg"):
 
 
 class SunshineCb(CallbackData, prefix="sn"):
-    """Sunshine-bot navigation and action callbacks (weather, collection, notes, pet names)."""
+    """Sunshine-bot navigation and action callbacks (weather, notes, word ratings, daily plan)."""
 
     action: str
     item_id: int = 0

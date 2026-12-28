@@ -3,7 +3,7 @@
 Responsibility:
     Handles free-text Telegram messages (outside active FSM flows) by routing
     requests through OpenWebUI function calling:
-    - All users: weather lookups, saved places (read-only), favorites collection.
+    - All users: weather lookups, saved places (read-only).
     - Administrators: unified word ratings (instant DB save + background OOV embedding),
       pinned nickname overrides, full note CRUD
       (`list_notes`, `add_note`, `update_note`, `delete_note`) with past-time guard,
@@ -100,7 +100,6 @@ class ChatAgentReply:
     text: str
     weather_snapshot: WeatherSnapshot | None = None
     city_options: tuple[GeoCandidate, ...] = ()
-    open_favorites: bool = False
     mutated: bool = False
 
 
@@ -203,11 +202,6 @@ def _build_user_tools() -> list[ToolSchema]:
         _tool_def(
             name="list_saved_places",
             description="Показать список сохранённых городов и текущее местоположение.",
-            properties={},
-        ),
-        _tool_def(
-            name="open_favorites",
-            description="Открыть коллекцию избранных дайджестов.",
             properties={},
         ),
     ]
@@ -404,7 +398,6 @@ class _TurnArtifacts:
     def __init__(self) -> None:
         self.weather_snapshot: WeatherSnapshot | None = None
         self.city_options: tuple[GeoCandidate, ...] = ()
-        self.open_favorites: bool = False
         self.mutated: bool = False
         self.tool_summaries: list[str] = []
 
@@ -558,7 +551,6 @@ class ChatAgentService:
             text=final_text,
             weather_snapshot=artifacts.weather_snapshot,
             city_options=artifacts.city_options,
-            open_favorites=artifacts.open_favorites,
             mutated=artifacts.mutated,
         )
 
@@ -576,7 +568,6 @@ class ChatAgentService:
         user_handlers: dict[str, Callable[[], Awaitable[dict[str, JsonValue]]]] = {
             "get_weather": lambda: self._tool_get_weather(args=args, lang=lang, artifacts=artifacts),
             "list_saved_places": lambda: self._tool_list_places(session=session),
-            "open_favorites": lambda: self._tool_open_favorites(artifacts=artifacts),
         }
         if name in user_handlers:
             return await user_handlers[name]()
@@ -607,10 +598,6 @@ class ChatAgentService:
         if handler is None:
             return {"error": f"unknown_tool:{name}"}
         return await handler()
-
-    async def _tool_open_favorites(self, *, artifacts: _TurnArtifacts) -> dict[str, JsonValue]:
-        artifacts.open_favorites = True
-        return {"status": "ok", "action": "favorites_opened"}
 
     async def _tool_get_weather(
         self,

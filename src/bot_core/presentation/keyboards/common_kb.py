@@ -32,10 +32,6 @@ def main_menu_kb(l10n: LexiconSchema, *, is_admin: bool) -> InlineKeyboardMarkup
                 text=l10n.sunshine.btn_weather,
                 callback_data=SunshineCb(action="weather").pack(),
             ),
-            InlineKeyboardButton(
-                text=l10n.sunshine.btn_collection,
-                callback_data=SunshineCb(action="collection").pack(),
-            ),
         ],
         [
             InlineKeyboardButton(

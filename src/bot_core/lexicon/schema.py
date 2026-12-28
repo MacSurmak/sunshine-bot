@@ -32,10 +32,6 @@ class CommonLexicon(_LexiconSection):
     """Core user-facing commands, menus, timezone selector, and navigation buttons."""
 
     cmd_start_desc: str = Field(min_length=1)
-    cmd_help_desc: str = Field(min_length=1)
-    cmd_lang_desc: str = Field(min_length=1)
-    cmd_cancel_desc: str = Field(min_length=1)
-    cmd_admin_desc: str = Field(min_length=1)
 
     main_menu_title: str = Field(min_length=1)
     invite_activated: str = Field(min_length=1)
@@ -111,16 +107,10 @@ class ErrorsLexicon(_LexiconSection):
 
 
 class SunshineLexicon(_LexiconSection):
-    """Sunshine-bot weather, morning digests, reactions, collection, support, and notes."""
+    """Sunshine-bot weather, daily digests, word ratings, daily plan, and notes."""
 
-    cmd_weather_desc: str = Field(min_length=1)
-    cmd_collection_desc: str = Field(min_length=1)
-    cmd_note_desc: str = Field(min_length=1)
-    cmd_notes_desc: str = Field(min_length=1)
-    cmd_test_digest_desc: str = Field(min_length=1)
 
     btn_weather: str = Field(min_length=1)
-    btn_collection: str = Field(min_length=1)
     btn_back_weather: str = Field(min_length=1)
     btn_note_done: str = Field(min_length=1)
     btn_test_digest: str = Field(min_length=1)
@@ -157,11 +147,7 @@ class SunshineLexicon(_LexiconSection):
 
     reaction_missing: str = Field(min_length=1)
 
-    collection_title: str = Field(min_length=1)
-    collection_empty: str = Field(min_length=1)
-    collection_item: str = Field(min_length=1)
 
-    note_usage: str = Field(min_length=1)
     note_add_prompt: str = Field(min_length=1)
     note_saved: str = Field(min_length=1)
     note_when_none: str = Field(min_length=1)

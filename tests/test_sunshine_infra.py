@@ -91,10 +91,6 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
         recent = await repo.list_recent_digests(limit=5)
         assert len(recent) == 2
 
-        favs, total_favs = await repo.list_favorites_page(offset=0, limit=5)
-        assert total_favs == 1
-        assert favs[0].base_word == "черника"
-
         today = date(2026, 12, 16)
         await repo.log_shortlist(today - timedelta(days=1), ["альфа", "бета"])
         await repo.log_shortlist(today - timedelta(days=5), ["старое"])

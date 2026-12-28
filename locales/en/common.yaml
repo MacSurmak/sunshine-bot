@@ -1,8 +1,4 @@
 cmd_start_desc: "Start bot / main menu"
-cmd_help_desc: "Help"
-cmd_lang_desc: "Change language"
-cmd_cancel_desc: "Cancel current action"
-cmd_admin_desc: "Admin panel"
 
 main_menu_title: "👋 <b>Hello, {name}!</b>\n\nThis is the main menu. Choose an action below."
 invite_activated: "🎉 <b>Welcome, {name}!</b>\n\nYour invitation has been activated."

@@ -22,7 +22,7 @@ import json
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Final
 
-from sqlalchemy import desc, func, or_, select, update
+from sqlalchemy import desc, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.domain.formatting import JsonValue
@@ -38,10 +38,6 @@ from bot_core.domain.sunshine import (
 
 _MIN_WORD_RATING: Final[int] = 1
 _MAX_WORD_RATING: Final[int] = 5
-_FAVORITE_REACTIONS: Final[tuple[str, ...]] = (
-    DigestReaction.RATE_5.value,
-    DigestReaction.RATE_4.value,
-)
 
 
 class SunshineRepository:
@@ -151,27 +147,6 @@ class SunshineRepository:
         )
         result = await self._session.execute(stmt)
         return [blob for blob in result.scalars().all() if blob]
-
-    async def list_favorites_page(
-        self,
-        *,
-        offset: int,
-        limit: int,
-    ) -> tuple[list[DailyDigest], int]:
-        """Returns paginated shared favorite digests (rated 4 or 5) and total count."""
-        reaction_filter = DailyDigest.reaction.in_(_FAVORITE_REACTIONS)
-        count_stmt = select(func.count()).select_from(DailyDigest).where(reaction_filter)
-        total = int((await self._session.execute(count_stmt)).scalar_one())
-
-        rows_stmt = (
-            select(DailyDigest)
-            .where(reaction_filter)
-            .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
-            .offset(offset)
-            .limit(limit)
-        )
-        rows = list((await self._session.execute(rows_stmt)).scalars().all())
-        return rows, total
 
     async def log_shortlist(self, shown_date: date, words: list[str]) -> ShortlistLog:
         """Records an offered shortlist batch for 3-day cooldown exclusion."""

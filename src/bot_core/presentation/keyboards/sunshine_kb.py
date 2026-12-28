@@ -1,4 +1,4 @@
-"""Sunshine-bot inline keyboard builders (weather, places, digest reactions, collection, notes, test builder).
+"""Sunshine-bot inline keyboard builders (weather, places, digest reactions, notes, test builder).
 
 Responsibility:
     Constructs all sunshine-bot feature keyboards strictly from `LexiconSchema`,
@@ -9,7 +9,6 @@ Invariants:
     - Zero raw `callback_data` strings.
     - Zero hardcoded modifier IDs; checklist buttons are generated dynamically
       from `ModifierRegistry.descriptors()`.
-    - Pagination reuses `build_pagination_row` with `COLLECTION_PAGE_SCOPE`.
 
 Dependencies:
     collections.abc, typing, aiogram.types, bot_core.application.pipeline.registry,
@@ -43,7 +42,6 @@ from bot_core.presentation.callbacks import (
 )
 from bot_core.presentation.keyboards.paginator import build_pagination_row
 
-COLLECTION_PAGE_SCOPE: Final[str] = "collection"
 NOTES_PAGE_SCOPE: Final[str] = "notes"
 WORD_RATINGS_PAGE_SCOPE: Final[str] = "word_ratings"
 PLACES_PAGE_SCOPE: Final[str] = "places"
@@ -339,32 +337,6 @@ def post_reaction_kb(
         )
     if is_admin:
         rows.append(test_digest_entry_row(l10n))
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=l10n.common.btn_back_main,
-                callback_data=MenuCb(action="main").pack(),
-            )
-        ]
-    )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def collection_kb(
-    l10n: LexiconSchema,
-    *,
-    page: int,
-    total_pages: int,
-) -> InlineKeyboardMarkup:
-    """Paginated keyboard for the favorite digests collection."""
-    rows: list[list[InlineKeyboardButton]] = []
-    page_row = build_pagination_row(
-        scope=COLLECTION_PAGE_SCOPE,
-        page=page,
-        total_pages=total_pages,
-    )
-    if page_row:
-        rows.append(page_row)
     rows.append(
         [
             InlineKeyboardButton(

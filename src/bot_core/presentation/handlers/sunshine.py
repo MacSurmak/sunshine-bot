@@ -1,4 +1,4 @@
-"""Sunshine-bot presentation handlers: weather, saved places, digest reactions, collection, notes, test digest.
+"""Sunshine-bot presentation handlers: weather, saved places, digest reactions, notes, test digest.
 
 Responsibility:
     Handles all sunshine-bot user and admin interactions:
@@ -7,7 +7,7 @@ Responsibility:
       live-validated place addition via `PlaceAddState`, and deletion).
     - Five-point digest rating buttons (`1`..`5`) updating DB
       weights for the blind nickname sampler while keeping the digest readable.
-    - Paginated favorite digests collection, active notes, and curated pet names.
+    - Active notes, unified word ratings, daily plan management, and chat agent.
     - Admin interactive test-digest modifier checklist and natural-language chat agent.
 
 Invariants:
@@ -91,15 +91,12 @@ from bot_core.presentation.callbacks import (
 from bot_core.presentation.filters import IsAdminFilter
 from bot_core.presentation.keyboards.common_kb import back_to_main_kb
 from bot_core.presentation.keyboards.paginator import (
-    compute_page_bounds,
     paginate_sequence,
 )
 from bot_core.presentation.keyboards.sunshine_kb import (
-    COLLECTION_PAGE_SCOPE,
     NOTES_PAGE_SCOPE,
     PLACES_PAGE_SCOPE,
     WORD_RATINGS_PAGE_SCOPE,
-    collection_kb,
     daily_plan_kb,
     note_saved_kb,
     notes_kb,
@@ -134,11 +131,9 @@ async def _typing_while_busy(message: Message) -> AsyncGenerator[None]:
         return
     async with typing_indicator(bot=bot, chat_id=message.chat.id):
         yield
-_COLLECTION_PAGE_SIZE: Final[int] = 4
 _NOTES_PAGE_SIZE: Final[int] = 5
 _WORD_RATINGS_PAGE_SIZE: Final[int] = 6
 _PLACES_PAGE_SIZE: Final[int] = 5
-_PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
 _TEST_BUILDER_KEY: Final[str] = "test_builder_selected"
 
@@ -183,10 +178,6 @@ def _format_note_when(l10n: LexiconSchema, note: ContextNote) -> str:
     return " ".join(parts) if parts else l10n.sunshine.note_when_none
 
 
-def _reaction_emoji(reaction: str) -> str:
-    if reaction in RATING_WEIGHTS:
-        return f"⭐ {reaction}/5"
-    return "⭐"
 
 
 async def _load_saved_places(session: AsyncSession) -> list[SavedPlace]:
@@ -220,65 +211,6 @@ async def _render_places_manage(
     )
 
 
-async def _render_collection_page(
-    *,
-    session: AsyncSession,
-    settings: Settings,
-    responder: Responder,
-    page: int,
-    force_new: bool = False,
-) -> None:
-    """Renders a paginated screen of shared favorite (`heart`/`laugh`) digests."""
-    repo = SunshineRepository(session)
-    offset = max(0, page - 1) * _COLLECTION_PAGE_SIZE
-    items, total = await repo.list_favorites_page(
-        offset=offset,
-        limit=_COLLECTION_PAGE_SIZE,
-    )
-    if total == 0:
-        await responder.show_screen(
-            responder.l10n.sunshine.collection_empty,
-            reply_markup=back_to_main_kb(responder.l10n),
-            force_new=force_new,
-        )
-        return
-
-    clamped_page, total_pages, clamped_offset = compute_page_bounds(
-        total,
-        page=page,
-        page_size=_COLLECTION_PAGE_SIZE,
-    )
-    if clamped_page != page:
-        items, total = await repo.list_favorites_page(
-            offset=clamped_offset,
-            limit=_COLLECTION_PAGE_SIZE,
-        )
-
-    lines: list[str] = [
-        responder.l10n.sunshine.collection_title.format(
-            total_count=total,
-            page=clamped_page,
-            total_pages=total_pages,
-        )
-    ]
-    for digest in items:
-        local_dt = digest.created_at.astimezone(settings.tz)
-        plain = " ".join(digest.html_text.split())
-        preview = plain[:_PREVIEW_MAX_LEN] + ("…" if len(plain) > _PREVIEW_MAX_LEN else "")
-        lines.append(
-            responder.l10n.sunshine.collection_item.format(
-                reaction=_reaction_emoji(digest.reaction),
-                date=local_dt.strftime("%d.%m.%Y"),
-                word=html.escape(digest.display_word),
-                preview=preview,
-            )
-        )
-
-    await responder.show_screen(
-        "\n\n".join(lines),
-        reply_markup=collection_kb(responder.l10n, page=clamped_page, total_pages=total_pages),
-        force_new=force_new,
-    )
 
 
 async def _render_notes_list(
@@ -803,41 +735,6 @@ async def msg_place_custom_alias(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "collection"))
-async def cb_collection_open(
-    callback: CallbackQuery,
-    *,
-    session: AsyncSession,
-    settings: Settings,
-    responder: Responder,
-) -> None:
-    """Opens page 1 of the shared favorite digests collection in place."""
-    _ = callback
-    await _render_collection_page(
-        session=session,
-        settings=settings,
-        responder=responder,
-        page=1,
-    )
-
-
-@router.callback_query(PageCb.filter(F.scope == COLLECTION_PAGE_SCOPE))
-async def cb_collection_page(
-    callback: CallbackQuery,
-    callback_data: PageCb,
-    *,
-    session: AsyncSession,
-    settings: Settings,
-    responder: Responder,
-) -> None:
-    """Navigates between pages of the shared favorite digests collection."""
-    _ = callback
-    await _render_collection_page(
-        session=session,
-        settings=settings,
-        responder=responder,
-        page=callback_data.page,
-    )
 
 
 @router.callback_query(SunshineCb.filter(F.action == "noop"))
@@ -1699,14 +1596,6 @@ async def _execute_chat_turn(
             reply_markup=weather_card_kb(responder.l10n),
         )
 
-    if reply.open_favorites:
-        await _render_collection_page(
-            session=session,
-            settings=settings,
-            responder=responder,
-            page=1,
-            force_new=True,
-        )
 
     if reply.text:
         await responder.send_card(markdown_to_telegram_html(reply.text))

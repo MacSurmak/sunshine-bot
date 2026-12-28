@@ -1,11 +1,5 @@
-cmd_weather_desc: "Weather (saved places or any city)"
-cmd_collection_desc: "Collection of favorite digests"
-cmd_note_desc: "Add context note/reminder (admin)"
-cmd_notes_desc: "List active notes and reminders (admin)"
-cmd_test_digest_desc: "Generate and send a test digest now (admin)"
 
 btn_weather: "🌤 Weather"
-btn_collection: "⭐ Collection"
 btn_back_weather: "🌤 Cities"
 btn_note_done: "✅ #{id}"
 btn_test_digest: "🧪 Test digest"
@@ -42,11 +36,7 @@ btn_place_confirm: "✅ Save as \"{name}\""
 
 reaction_missing: "ℹ️ That digest could not be found in the archive."
 
-collection_title: "⭐ <b>Favorite Digests</b> ({total_count}) — page {page}/{total_pages}"
-collection_empty: "⭐ <b>Your collection is empty</b>\n\nRate any digest 4 or 5 to save it here."
-collection_item: "{reaction} <b>{date}</b> · <i>{word}</i>\n{preview}"
 
-note_usage: "📝 Just write a reminder in chat, e.g. <i>tomorrow at 14:30 thesis pre-defense</i>."
 note_add_prompt: "📝 <b>New Note</b>\n\nSend any reminder, event, or context detail as plain text — the bot will parse the date and store it for upcoming digests."
 note_saved: "📝 <b>Note saved</b>\n\nEvent: {summary}\nWhen: {when}"
 note_when_none: "no specific date (active for 3 days)"
