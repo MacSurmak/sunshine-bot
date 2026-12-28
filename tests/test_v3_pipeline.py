@@ -48,6 +48,7 @@ from bot_core.application.digest_trace import (
     ProgressCallback,
     format_admin_trace_html,
 )
+from bot_core.application.note_service import NotePastTimeError, create_structured_note
 from bot_core.application.pipeline import (
     COMPOSER_BRIEFS,
     GEO_TARGETS,
@@ -158,6 +159,9 @@ from bot_core.infrastructure.nicknames.sampler import (
 from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import LexiconRegistry
 from bot_core.presentation.callbacks import TestBuilderCb as BuilderCb
+from bot_core.presentation.filters import IsAdminFilter
+from bot_core.presentation.handlers.admin import router as admin_panel_router
+from bot_core.presentation.handlers.sunshine import admin_router as sunshine_admin_router
 from bot_core.presentation.handlers.sunshine import (
     cb_test_builder_random,
     cb_test_builder_run,
@@ -1312,7 +1316,6 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
         repo = SunshineRepository(session)
         await repo.upsert_word_rating(word="Солнышко", rating=5, gender="neut")
         morning = await repo.create_digest(
-            user_id=user.id,
             slot_id="plan_1",
             base_word="мандаринка",
             display_word="Мандаринка",
@@ -1758,7 +1761,6 @@ async def test_nickname_modifier_avoids_back_to_back_repeats_via_db_and_emits_ge
         await repo.upsert_word_rating(word="пусяндрий", rating=5, gender="masc")
         await repo.upsert_word_rating(word="муся", rating=5, gender="femn")
         morning = await repo.create_digest(
-            user_id=user.id,
             slot_id="plan_1",
             base_word="кактус",
             display_word="кактус",
@@ -1801,7 +1803,6 @@ async def test_nickname_modifier_avoids_back_to_back_repeats_via_db_and_emits_ge
         chosen_sequence.append(picked)
         async with db_manager.session_factory() as session:
             d = await SunshineRepository(session).create_digest(
-                user_id=user.id,
                 slot_id=f"plan_{step_idx + 2}",
                 base_word=picked,
                 display_word=picked,
@@ -2033,3 +2034,66 @@ def test_weighted_favorite_sampling_prefers_rating_5_over_rating_4(monkeypatch: 
     # When only 1 favorite exists, exclude_lemma still returns it instead of failing
     picked_single = _pick_weighted_favorite((w5,), exclude_lemma="пусяндрий")
     assert picked_single.word == "пусяндрий"
+
+
+@pytest.mark.asyncio
+async def test_is_admin_filter_and_router_wiring() -> None:
+    """IsAdminFilter gates non-admins and is wired to both admin_panel_router and sunshine_admin_router."""
+    flt = IsAdminFilter()
+    admin_user = User(telegram_id=1, full_name="Admin", role="admin")
+    regular_user = User(telegram_id=2, full_name="User", role="user")
+    dummy_event = MagicMock()
+
+    assert await flt(dummy_event, user=admin_user) is True
+    assert await flt(dummy_event, user=regular_user) is False
+    assert await flt(dummy_event, user=None) is False
+
+    for rtr in (admin_panel_router, sunshine_admin_router):
+        msg_allowed, _ = await rtr.message.check_root_filters(dummy_event, user=admin_user)
+        msg_denied, _ = await rtr.message.check_root_filters(dummy_event, user=regular_user)
+        cb_allowed, _ = await rtr.callback_query.check_root_filters(dummy_event, user=admin_user)
+        cb_denied, _ = await rtr.callback_query.check_root_filters(dummy_event, user=regular_user)
+        assert msg_allowed is True
+        assert msg_denied is False
+        assert cb_allowed is True
+        assert cb_denied is False
+
+
+@pytest.mark.asyncio
+async def test_create_structured_note_unifies_ttl_and_past_time_guard(
+    db_manager: DatabaseManager,
+) -> None:
+    """create_structured_note enforces past-time validation and canonical UTC TTL in one SSOT helper."""
+    tz = ZoneInfo("Europe/Moscow")
+    now_local = datetime(2026, 12, 28, 15, 0, tzinfo=tz)
+
+    async with db_manager.session_factory() as session:
+        # Past time today is rejected when reject_past_time=True
+        with pytest.raises(NotePastTimeError, match="already in the past"):
+            await create_structured_note(
+                session=session,
+                author_telegram_id=101,
+                raw_text="в 10:00 созвон",
+                summary="Созвон",
+                event_date=date(2026, 12, 28),
+                event_time=time(10, 0),
+                now_local=now_local,
+                tz=tz,
+                reject_past_time=True,
+            )
+
+        # Future time today succeeds and expires at 23:59:59 local time in UTC
+        note = await create_structured_note(
+            session=session,
+            author_telegram_id=101,
+            raw_text="в 18:30 ужин",
+            summary="Ужин",
+            event_date=date(2026, 12, 28),
+            event_time=time(18, 30),
+            now_local=now_local,
+            tz=tz,
+            reject_past_time=True,
+        )
+        assert note.id is not None
+        assert note.summary == "Ужин"
+        assert note.expires_at == datetime(2026, 12, 28, 23, 59, 59, tzinfo=tz).astimezone(UTC)

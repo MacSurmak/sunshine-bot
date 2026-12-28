@@ -63,7 +63,6 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
 
         repo = SunshineRepository(session)
         d1 = await repo.create_digest(
-            user_id=user.id,
             slot_id="morning",
             base_word="черника",
             display_word="черника",
@@ -72,7 +71,6 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
             weather_json="{}",
         )
         d2 = await repo.create_digest(
-            user_id=user.id,
             slot_id="morning",
             base_word="мамонт",
             display_word="мамонт",

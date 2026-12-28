@@ -33,7 +33,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.note_service import (
+    NotePastTimeError,
     compute_note_expires_at,
+    create_structured_note,
     parse_iso_date,
     parse_iso_time,
     validate_note_not_in_past,
@@ -804,27 +806,20 @@ class ChatAgentService:
             return {"error": "summary is required"}
         event_date = parse_iso_date(args.get("event_date"))
         event_time = parse_iso_time(args.get("event_time"))
-        past_err = validate_note_not_in_past(
-            event_date=event_date,
-            event_time=event_time,
-            now_local=now_local,
-        )
-        if past_err is not None:
-            return {"error": "time_in_past", "detail": past_err}
-
-        expires_at = compute_note_expires_at(
-            event_date=event_date,
-            now_local=now_local,
-            tz=self._settings.tz,
-        )
-        note = await SunshineRepository(session).create_note(
-            author_telegram_id=user.telegram_id,
-            raw_text=summary,
-            summary=summary,
-            event_date=event_date,
-            event_time=event_time,
-            expires_at=expires_at,
-        )
+        try:
+            note = await create_structured_note(
+                session=session,
+                author_telegram_id=user.telegram_id,
+                raw_text=summary,
+                summary=summary,
+                event_date=event_date,
+                event_time=event_time,
+                now_local=now_local,
+                tz=self._settings.tz,
+                reject_past_time=True,
+            )
+        except NotePastTimeError as exc:
+            return {"error": "time_in_past", "detail": str(exc)}
         await session.commit()
         return {
             "status": "ok",

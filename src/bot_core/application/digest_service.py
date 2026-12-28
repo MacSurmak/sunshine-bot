@@ -201,7 +201,6 @@ class DigestDeliveryResult:
 
 @dataclass(frozen=True)
 class _DigestRecipient:
-    user_id: int
     telegram_id: int
     lang: str
     is_admin: bool
@@ -690,14 +689,12 @@ class DigestService:
     async def _persist_digest_record(
         self,
         *,
-        owner_user_id: int,
         generated: _GeneratedDigest,
         local_today: date,
     ) -> int:
         async with self._session_factory() as session:
             repo = SunshineRepository(session)
             record = await repo.create_digest(
-                user_id=owner_user_id,
                 slot_id=generated.slot_id,
                 base_word=generated.base_word,
                 display_word=generated.display_word,
@@ -823,7 +820,6 @@ class DigestService:
             active_users = await user_repo.list_active_recipients()
             return [
                 _DigestRecipient(
-                    user_id=user.id,
                     telegram_id=user.telegram_id,
                     lang=user.lang,
                     is_admin=user.is_admin,
@@ -848,9 +844,7 @@ class DigestService:
             modifier_ids=planned.modifier_ids,
             on_progress=None,
         )
-        owner = next((r for r in recipients if not r.is_admin), recipients[0])
         digest_id = await self._persist_digest_record(
-            owner_user_id=owner.user_id,
             generated=generated,
             local_today=local_today,
         )

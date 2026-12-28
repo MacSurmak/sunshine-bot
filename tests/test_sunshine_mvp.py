@@ -599,7 +599,7 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
     space = _build_synthetic_space(tmp_path)
     async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
-        user = await user_repo.create(
+        await user_repo.create(
             telegram_id=999,
             username="sampler_u",
             full_name="Sampler User",
@@ -609,7 +609,6 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
         )
         repo = SunshineRepository(session)
         d1 = await repo.create_digest(
-            user_id=user.id,
             slot_id="morning",
             base_word="word001",
             display_word="word001",
@@ -619,7 +618,6 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
         )
         await repo.set_reaction(d1.id, DigestReaction.RATE_5, 1.0)
         d2 = await repo.create_digest(
-            user_id=user.id,
             slot_id="morning",
             base_word="word002",
             display_word="word002",
@@ -629,7 +627,6 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
         )
         await repo.set_reaction(d2.id, DigestReaction.RATE_2, 0.45)
         d3 = await repo.create_digest(
-            user_id=user.id,
             slot_id="morning",
             base_word="word004",
             display_word="word004",
@@ -1247,7 +1244,6 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
         )
         repo = SunshineRepository(session)
         digest = await repo.create_digest(
-            user_id=admin_user.id,
             slot_id="morning",
             base_word="облако",
             display_word="Облако",

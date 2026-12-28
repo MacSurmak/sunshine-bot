@@ -15,7 +15,7 @@ Invariants:
     - All screens rendered via `responder.show_screen(...)`.
     - Free-text city weather lookup strictly requires `StateFilter(None)` and
       `~F.text.startswith("/")` so it never intercepts FSM flows or commands.
-    - Every admin command/callback verifies `user.is_admin` explicitly.
+    - All admin-only callbacks and FSM handlers live on `admin_router` guarded by `IsAdminFilter()`.
 
 Dependencies:
     html, math, typing, aiogram, loguru, sqlalchemy,
@@ -88,6 +88,7 @@ from bot_core.presentation.callbacks import (
     TestBuilderCb,
     WeatherPickCb,
 )
+from bot_core.presentation.filters import IsAdminFilter
 from bot_core.presentation.keyboards.common_kb import back_to_main_kb
 from bot_core.presentation.keyboards.paginator import (
     compute_page_bounds,
@@ -117,6 +118,10 @@ from bot_core.presentation.messaging.screen_manager import Responder
 from bot_core.presentation.states import NoteAddState, PlaceAddState, WordRatingAddState
 
 router: Final[Router] = Router(name="sunshine")
+admin_router: Final[Router] = Router(name="sunshine_admin")
+admin_router.message.filter(IsAdminFilter())
+admin_router.callback_query.filter(IsAdminFilter())
+router.include_router(admin_router)
 
 
 @asynccontextmanager
@@ -135,17 +140,6 @@ _PLACES_PAGE_SIZE: Final[int] = 5
 _PREVIEW_MAX_LEN: Final[int] = 160
 _MAX_PLACE_NAME_LEN: Final[int] = 64
 _TEST_BUILDER_KEY: Final[str] = "test_builder_selected"
-
-
-async def _require_admin(*, user: User, responder: Responder) -> bool:
-    """Renders admin-only screen and returns False when `user` is not an admin."""
-    if user.is_admin:
-        return True
-    await responder.show_screen(
-        responder.l10n.errors.admin_only,
-        reply_markup=back_to_main_kb(responder.l10n),
-    )
-    return False
 
 
 def _resolve_wind_advice(l10n: LexiconSchema, wind_key: str) -> str:
@@ -520,7 +514,7 @@ async def cb_weather_place(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "places_manage"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "places_manage"))
 async def cb_places_manage(
     callback: CallbackQuery,
     *,
@@ -531,12 +525,10 @@ async def cb_places_manage(
 ) -> None:
     """Admin callback opening the saved-places management screen in place."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     await _render_places_manage(session=session, responder=responder, page=1)
 
 
-@router.callback_query(PageCb.filter(F.scope == PLACES_PAGE_SCOPE))
+@admin_router.callback_query(PageCb.filter(F.scope == PLACES_PAGE_SCOPE))
 async def cb_places_page(
     callback: CallbackQuery,
     callback_data: PageCb,
@@ -547,12 +539,10 @@ async def cb_places_page(
 ) -> None:
     """Navigates between pages of the admin saved-places list."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     await _render_places_manage(session=session, responder=responder, page=callback_data.page)
 
 
-@router.callback_query(SunshineCb.filter(F.action == "place_set_current"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "place_set_current"))
 async def cb_place_set_current(
     callback: CallbackQuery,
     callback_data: SunshineCb,
@@ -563,8 +553,6 @@ async def cb_place_set_current(
 ) -> None:
     """Admin 1-click switch of the active `is_current=True` focus location."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
 
     repo = SunshineRepository(session)
     updated = await repo.set_current_place(callback_data.item_id)
@@ -583,7 +571,7 @@ async def cb_place_set_current(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "place_delete"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "place_delete"))
 async def cb_place_delete(
     callback: CallbackQuery,
     callback_data: SunshineCb,
@@ -594,8 +582,6 @@ async def cb_place_delete(
 ) -> None:
     """Admin callback removing a saved place."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
 
     repo = SunshineRepository(session)
     deleted = await repo.delete_place(callback_data.item_id)
@@ -612,7 +598,7 @@ async def cb_place_delete(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "place_add"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "place_add"))
 async def cb_place_add(
     callback: CallbackQuery,
     state: FSMContext,
@@ -623,8 +609,6 @@ async def cb_place_add(
 ) -> None:
     """Admin callback starting the unified pin-only FSM to add a new saved place."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
 
     await state.set_state(PlaceAddState.waiting_location)
     await responder.show_screen(
@@ -633,7 +617,7 @@ async def cb_place_add(
     )
 
 
-@router.message(PlaceAddState.waiting_location, F.location)
+@admin_router.message(PlaceAddState.waiting_location, F.location)
 async def msg_place_add_location(
     message: Message,
     state: FSMContext,
@@ -644,10 +628,6 @@ async def msg_place_add_location(
     responder: Responder,
 ) -> None:
     """Reverse-geocodes a Telegram location pin into spot-to-city scale choices."""
-    if not user.is_admin:
-        await state.clear()
-        return
-
     location = message.location
     if location is None:
         return
@@ -691,7 +671,7 @@ async def msg_place_add_location(
     )
 
 
-@router.message(PlaceAddState.waiting_location)
+@admin_router.message(PlaceAddState.waiting_location)
 async def msg_place_add_non_location(
     message: Message,
     state: FSMContext,
@@ -701,10 +681,6 @@ async def msg_place_add_non_location(
 ) -> None:
     """Guides the admin to attach a Telegram location pin instead of plain text."""
     _ = message
-    if not user.is_admin:
-        await state.clear()
-        return
-
     await responder.show_screen(
         responder.l10n.sunshine.places_need_location,
         reply_markup=place_cancel_kb(responder.l10n),
@@ -712,7 +688,7 @@ async def msg_place_add_non_location(
     )
 
 
-@router.callback_query(PlaceAddState.choosing_level, PlaceLevelCb.filter())
+@admin_router.callback_query(PlaceAddState.choosing_level, PlaceLevelCb.filter())
 async def cb_place_pick_level(
     callback: CallbackQuery,
     callback_data: PlaceLevelCb,
@@ -723,10 +699,6 @@ async def cb_place_pick_level(
 ) -> None:
     """Records the chosen scale level and prompts for optional custom alias confirmation."""
     _ = callback
-    if not user.is_admin:
-        await state.clear()
-        return
-
     data = await state.get_data()
     raw_levels = data.get("place_levels")
     if not isinstance(raw_levels, list) or not (0 <= callback_data.idx < len(raw_levels)):
@@ -795,7 +767,7 @@ async def _persist_pin_place(
     )
 
 
-@router.callback_query(PlaceAddState.waiting_alias, SunshineCb.filter(F.action == "place_confirm"))
+@admin_router.callback_query(PlaceAddState.waiting_alias, SunshineCb.filter(F.action == "place_confirm"))
 async def cb_place_confirm_alias(
     callback: CallbackQuery,
     state: FSMContext,
@@ -806,10 +778,6 @@ async def cb_place_confirm_alias(
 ) -> None:
     """Persists the pinned place with the selected reverse-geocoded scale name."""
     _ = callback
-    if not user.is_admin:
-        await state.clear()
-        return
-
     data = await state.get_data()
     raw_name = data.get("place_selected_name")
     if not isinstance(raw_name, str) or not raw_name.strip():
@@ -824,7 +792,7 @@ async def cb_place_confirm_alias(
     )
 
 
-@router.message(PlaceAddState.waiting_alias, F.text)
+@admin_router.message(PlaceAddState.waiting_alias, F.text)
 async def msg_place_custom_alias(
     message: Message,
     state: FSMContext,
@@ -834,10 +802,6 @@ async def msg_place_custom_alias(
     responder: Responder,
 ) -> None:
     """Persists the pinned place using the admin's custom alias text."""
-    if not user.is_admin:
-        await state.clear()
-        return
-
     raw_text = message.text if message.text is not None else ""
     if not raw_text.strip():
         return
@@ -982,7 +946,7 @@ async def cb_digest_reaction(
         )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "notes"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "notes"))
 async def cb_notes_open(
     callback: CallbackQuery,
     *,
@@ -993,13 +957,11 @@ async def cb_notes_open(
 ) -> None:
     """Admin callback opening the active context notes screen in place."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
 
     await _render_notes_list(session=session, responder=responder, page=1)
 
 
-@router.callback_query(PageCb.filter(F.scope == NOTES_PAGE_SCOPE))
+@admin_router.callback_query(PageCb.filter(F.scope == NOTES_PAGE_SCOPE))
 async def cb_notes_page(
     callback: CallbackQuery,
     callback_data: PageCb,
@@ -1010,12 +972,10 @@ async def cb_notes_page(
 ) -> None:
     """Navigates between pages of active admin context notes."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     await _render_notes_list(session=session, responder=responder, page=callback_data.page)
 
 
-@router.callback_query(SunshineCb.filter(F.action == "note_add"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "note_add"))
 async def cb_note_add(
     callback: CallbackQuery,
     state: FSMContext,
@@ -1026,8 +986,6 @@ async def cb_note_add(
 ) -> None:
     """Admin callback starting the button-driven FSM to add a context note."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
 
     await state.set_state(NoteAddState.waiting_text)
     await responder.show_screen(
@@ -1036,7 +994,7 @@ async def cb_note_add(
     )
 
 
-@router.message(NoteAddState.waiting_text, F.text)
+@admin_router.message(NoteAddState.waiting_text, F.text)
 async def msg_note_add_input(
     message: Message,
     state: FSMContext,
@@ -1047,10 +1005,6 @@ async def msg_note_add_input(
     responder: Responder,
 ) -> None:
     """Parses and persists a plain-text admin context note from `NoteAddState`."""
-    if not user.is_admin:
-        await state.clear()
-        return
-
     raw_text = message.text.strip() if message.text else ""
     if not raw_text:
         await responder.show_screen(
@@ -1087,7 +1041,7 @@ async def msg_note_add_input(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "note_done"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "note_done"))
 async def cb_note_done(
     callback: CallbackQuery,
     callback_data: SunshineCb,
@@ -1098,8 +1052,6 @@ async def cb_note_done(
 ) -> None:
     """Admin callback marking a context note as done and refreshing the current page."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
 
     repo = SunshineRepository(session)
     updated = await repo.mark_note_done(callback_data.item_id)
@@ -1158,7 +1110,7 @@ async def _render_test_builder(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "test_digest"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "test_digest"))
 async def cb_test_digest_builder(
     callback: CallbackQuery,
     state: FSMContext,
@@ -1170,8 +1122,6 @@ async def cb_test_digest_builder(
 ) -> None:
     """Admin callback opening the dynamic modifier checklist in place."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     await _render_test_builder(
         state=state,
         digest_service=digest_service,
@@ -1179,7 +1129,7 @@ async def cb_test_digest_builder(
     )
 
 
-@router.callback_query(TestBuilderCb.filter(F.action == "toggle"))
+@admin_router.callback_query(TestBuilderCb.filter(F.action == "toggle"))
 async def cb_test_builder_toggle(
     callback: CallbackQuery,
     callback_data: TestBuilderCb,
@@ -1191,8 +1141,6 @@ async def cb_test_builder_toggle(
 ) -> None:
     """Toggles a single modifier checkbox in Redis FSM and updates the checklist in place."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
 
     valid_ids = {desc.id for desc in digest_service.registered_modifiers()}
     current = set(await _load_builder_selection(state, digest_service))
@@ -1211,7 +1159,7 @@ async def cb_test_builder_toggle(
     )
 
 
-@router.callback_query(TestBuilderCb.filter(F.action == "run"))
+@admin_router.callback_query(TestBuilderCb.filter(F.action == "run"))
 async def cb_test_builder_run(
     callback: CallbackQuery,
     state: FSMContext,
@@ -1223,8 +1171,6 @@ async def cb_test_builder_run(
 ) -> None:
     """Runs a dry-run test digest using the admin's checked modifier subset."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
 
     selected = await _load_builder_selection(state, digest_service)
     if not selected:
@@ -1260,7 +1206,7 @@ async def cb_test_builder_run(
         )
 
 
-@router.callback_query(TestBuilderCb.filter(F.action == "random"))
+@admin_router.callback_query(TestBuilderCb.filter(F.action == "random"))
 async def cb_test_builder_random(
     callback: CallbackQuery,
     state: FSMContext,
@@ -1272,8 +1218,6 @@ async def cb_test_builder_random(
 ) -> None:
     """Picks a random valid modifier combination and runs a dry-run test digest."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
 
     random_ids = digest_service.pick_random_test_modifier_ids()
     await state.update_data({_TEST_BUILDER_KEY: sorted(random_ids)})
@@ -1435,7 +1379,7 @@ async def _render_daily_plan(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "plan"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "plan"))
 async def cb_daily_plan(
     callback: CallbackQuery,
     *,
@@ -1448,8 +1392,6 @@ async def cb_daily_plan(
 ) -> None:
     """Admin callback opening today's pre-planned digest schedule."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     await _render_daily_plan(
         settings=settings,
         daily_plan_store=daily_plan_store,
@@ -1458,7 +1400,7 @@ async def cb_daily_plan(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "plan_reroll"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "plan_reroll"))
 async def cb_daily_plan_reroll(
     callback: CallbackQuery,
     *,
@@ -1471,8 +1413,6 @@ async def cb_daily_plan_reroll(
 ) -> None:
     """Admin callback re-rolling remaining future digests for today."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     if chat_coordinator is not None and chat_coordinator.is_heavy_busy(user.telegram_id):
         return
     plan = await reroll_plan_cb()
@@ -1601,7 +1541,7 @@ async def _save_and_embed_words(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "word_ratings"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "word_ratings"))
 async def cb_word_ratings(
     callback: CallbackQuery,
     *,
@@ -1614,8 +1554,6 @@ async def cb_word_ratings(
 ) -> None:
     """Admin callback opening the paginated unified word ratings screen."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     await _render_word_ratings(
         session=session,
         nickname_space_store=nickname_space_store,
@@ -1625,7 +1563,7 @@ async def cb_word_ratings(
     )
 
 
-@router.callback_query(PageCb.filter(F.scope == WORD_RATINGS_PAGE_SCOPE))
+@admin_router.callback_query(PageCb.filter(F.scope == WORD_RATINGS_PAGE_SCOPE))
 async def cb_word_ratings_page(
     callback: CallbackQuery,
     callback_data: PageCb,
@@ -1638,8 +1576,6 @@ async def cb_word_ratings_page(
 ) -> None:
     """Navigates between pages of unified word ratings."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     await _render_word_ratings(
         session=session,
         nickname_space_store=nickname_space_store,
@@ -1649,7 +1585,7 @@ async def cb_word_ratings_page(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "word_add"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "word_add"))
 async def cb_word_rating_add(
     callback: CallbackQuery,
     state: FSMContext,
@@ -1660,8 +1596,6 @@ async def cb_word_rating_add(
 ) -> None:
     """Enters FSM to accept one or more new words (auto-rated 5) via chat message."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     await state.set_state(WordRatingAddState.waiting_words)
     await responder.show_screen(
         responder.l10n.sunshine.word_ratings_add_prompt,
@@ -1669,7 +1603,7 @@ async def cb_word_rating_add(
     )
 
 
-@router.message(WordRatingAddState.waiting_words, F.text)
+@admin_router.message(WordRatingAddState.waiting_words, F.text)
 async def msg_word_rating_add(
     message: Message,
     state: FSMContext,
@@ -1703,7 +1637,7 @@ async def msg_word_rating_add(
     )
 
 
-@router.callback_query(SunshineCb.filter(F.action == "word_del"))
+@admin_router.callback_query(SunshineCb.filter(F.action == "word_del"))
 async def cb_word_rating_delete(
     callback: CallbackQuery,
     callback_data: SunshineCb,
@@ -1716,8 +1650,6 @@ async def cb_word_rating_delete(
 ) -> None:
     """Deletes a word rating by ID and refreshes the current page in place."""
     _ = callback
-    if not await _require_admin(user=user, responder=responder):
-        return
     repo = SunshineRepository(session)
     items = await repo.list_word_ratings()
     target = next((item for item in items if item.id == callback_data.item_id), None)

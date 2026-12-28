@@ -1,7 +1,7 @@
 """Administrator panel handlers: stats, paginated users, search, cards, invites, and media broadcast.
 
 Responsibility:
-    Provides a production admin dashboard guarded by `user.is_admin` with:
+    Provides a production admin dashboard guarded at router level by `IsAdminFilter` with:
     - Auth-mode-aware Invites management (create, list active, 1-click revoke;
       visible ONLY when `auth_mode == AuthMode.INVITE_ONLY`).
     - Paginated user list + instant Search (FSM button).
@@ -11,7 +11,7 @@ Responsibility:
       video, document) via `BroadcastService.run_copy`.
 
 Invariants:
-    - Every entry point checks `user.is_admin` explicitly before executing.
+    - `IsAdminFilter()` is attached to `router.message` and `router.callback_query`, so non-admin updates never enter handlers.
     - All screens pass through `responder.show_screen(...)`.
 
 Dependencies:
@@ -41,6 +41,7 @@ from bot_core.domain.models import User
 from bot_core.infrastructure.db.repos.invite_repo import InviteRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
 from bot_core.presentation.callbacks import AdminCb, PageCb
+from bot_core.presentation.filters import IsAdminFilter
 from bot_core.presentation.keyboards.admin_kb import (
     ADMIN_USERS_PAGE_SCOPE,
     admin_broadcast_confirm_kb,
@@ -58,6 +59,8 @@ from bot_core.presentation.middlewares.auth import INVITE_PAYLOAD_PREFIX
 from bot_core.presentation.states import AdminBroadcastState, AdminUserSearchState
 
 router: Final[Router] = Router(name="admin")
+router.message.filter(IsAdminFilter())
+router.callback_query.filter(IsAdminFilter())
 _USERS_PAGE_SIZE: Final[int] = 6
 
 
@@ -203,9 +206,6 @@ async def cb_admin_panel(
     state: FSMContext,
 ) -> None:
     """Opens or refreshes the admin dashboard in place."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     await state.clear()
     await _render_admin_panel(session=session, settings=settings, responder=responder)
 
@@ -221,9 +221,6 @@ async def cb_admin_users(
     responder: Responder,
 ) -> None:
     """Displays the first/requested page of users."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     await _render_users_page(
         session=session,
         settings=settings,
@@ -243,9 +240,6 @@ async def cb_admin_users_page(
     responder: Responder,
 ) -> None:
     """Handles Paginator arrows for the admin users list."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     await _render_users_page(
         session=session,
         settings=settings,
@@ -263,9 +257,6 @@ async def cb_admin_search_user(
     state: FSMContext,
 ) -> None:
     """Starts the FSM user search prompt."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     await state.set_state(AdminUserSearchState.waiting_query)
     await responder.show_screen(
         responder.l10n.admin.user_search_prompt,
@@ -284,9 +275,6 @@ async def msg_admin_search_query(
     state: FSMContext,
 ) -> None:
     """Processes the admin's user search query and renders match(es)."""
-    if not user.is_admin:
-        await state.clear()
-        return
     query = message.text.strip() if message.text else ""
     if not query:
         await responder.show_screen(
@@ -334,9 +322,6 @@ async def cb_user_card(
     responder: Responder,
 ) -> None:
     """Opens the detailed management card for a selected user."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     repo = UserRepository(session)
     target = await repo.get_by_telegram_id(callback_data.target_id)
     if target is None:
@@ -367,9 +352,6 @@ async def cb_toggle_ban(
     responder: Responder,
 ) -> None:
     """Toggles hard ban (`is_banned`) for the target user across all auth modes."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     repo = UserRepository(session)
     target = await repo.get_by_telegram_id(callback_data.target_id)
     if target is None or target.is_admin:
@@ -416,9 +398,6 @@ async def cb_toggle_user(
     responder: Responder,
 ) -> None:
     """Toggles `is_authorized` for the selected user and refreshes their card."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     repo = UserRepository(session)
     target = await repo.get_by_telegram_id(callback_data.target_id)
     if target is None or target.is_admin:
@@ -464,9 +443,6 @@ async def cb_admin_invites(
     responder: Responder,
 ) -> None:
     """Displays active unused invites when `auth_mode == INVITE_ONLY`."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     if settings.telegram.auth_mode != AuthMode.INVITE_ONLY:
         await _render_admin_panel(session=session, settings=settings, responder=responder)
         return
@@ -484,9 +460,6 @@ async def cb_create_invite(
     responder: Responder,
 ) -> None:
     """Generates a single-use deep-link invitation URL in `invite_only` mode."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     if settings.telegram.auth_mode != AuthMode.INVITE_ONLY:
         await _render_admin_panel(session=session, settings=settings, responder=responder)
         return
@@ -514,9 +487,6 @@ async def cb_revoke_invite(
     responder: Responder,
 ) -> None:
     """Revokes an unused invitation token and refreshes the invite list."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     if settings.telegram.auth_mode != AuthMode.INVITE_ONLY:
         await _render_admin_panel(session=session, settings=settings, responder=responder)
         return
@@ -539,9 +509,6 @@ async def cb_start_broadcast(
     state: FSMContext,
 ) -> None:
     """Starts step 1 of the broadcast FSM (accepts text, photo, video, or document)."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
     await state.set_state(AdminBroadcastState.waiting_content)
     await responder.show_screen(
         responder.l10n.admin.broadcast_prompt,
@@ -559,9 +526,6 @@ async def msg_broadcast_content(
     state: FSMContext,
 ) -> None:
     """Stores the admin's message coordinates for `copy_message` and requests confirmation."""
-    if not user.is_admin:
-        await state.clear()
-        return
 
     await state.update_data(
         broadcast_from_chat_id=message.chat.id,
@@ -593,9 +557,6 @@ async def cb_confirm_broadcast(
     broadcast_service: BroadcastService,
 ) -> None:
     """Executes the confirmed media/text broadcast and renders the delivery report."""
-    if not user.is_admin:
-        await callback.answer(responder.l10n.errors.admin_only, show_alert=True)
-        return
 
     fsm_data = await state.get_data()
     from_chat_id = fsm_data.get("broadcast_from_chat_id")

@@ -62,12 +62,6 @@ class DailyDigest(TimestampMixin, Base):
     __tablename__ = "daily_digests"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
     digest_type: Mapped[str] = mapped_column(
         String(16),
         default="morning",

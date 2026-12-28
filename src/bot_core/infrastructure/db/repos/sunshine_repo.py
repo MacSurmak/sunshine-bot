@@ -52,7 +52,6 @@ class SunshineRepository:
     async def create_digest(
         self,
         *,
-        user_id: int,
         slot_id: str,
         base_word: str,
         display_word: str,
@@ -62,7 +61,6 @@ class SunshineRepository:
     ) -> DailyDigest:
         """Persists a newly generated digest and returns the flushed ORM instance."""
         record = DailyDigest(
-            user_id=user_id,
             digest_type=slot_id,
             base_word=base_word,
             display_word=display_word,

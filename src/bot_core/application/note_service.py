@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.config.settings import Settings
+from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import JsonValue
 from bot_core.domain.sunshine import ContextNote
 from bot_core.infrastructure.clients.llm import (
@@ -135,6 +136,51 @@ def validate_note_not_in_past(
     return None
 
 
+
+class NotePastTimeError(BotCoreError):
+    """Raised when a structured note targets an already-elapsed time today."""
+
+
+async def create_structured_note(
+    *,
+    session: AsyncSession,
+    author_telegram_id: int,
+    raw_text: str,
+    summary: str,
+    event_date: date | None,
+    event_time: time | None,
+    now_local: datetime,
+    tz: ZoneInfo,
+    reject_past_time: bool = True,
+) -> ContextNote:
+    """Single source of truth for validating, computing TTL, and persisting a `ContextNote`."""
+    cleaned_summary = summary.strip()
+    if not cleaned_summary:
+        msg = "summary is required"
+        raise ValueError(msg)
+    if reject_past_time:
+        past_err = validate_note_not_in_past(
+            event_date=event_date,
+            event_time=event_time,
+            now_local=now_local,
+        )
+        if past_err is not None:
+            raise NotePastTimeError(past_err)
+    expires_at = compute_note_expires_at(
+        event_date=event_date,
+        now_local=now_local,
+        tz=tz,
+    )
+    return await SunshineRepository(session).create_note(
+        author_telegram_id=author_telegram_id,
+        raw_text=raw_text.strip() or cleaned_summary,
+        summary=cleaned_summary,
+        event_date=event_date,
+        event_time=event_time,
+        expires_at=expires_at,
+    )
+
+
 class NoteService:
     """Parses and persists structured admin context notes via OpenWebUI."""
 
@@ -190,18 +236,14 @@ class NoteService:
             msg = "LLM did not invoke `save_note` with a valid non-empty summary"
             raise LlmClientError(msg)
 
-        expires_at = compute_note_expires_at(
-            event_date=event_date,
-            now_local=local_now,
-            tz=self._settings.tz,
-        )
-
-        repo = SunshineRepository(session)
-        return await repo.create_note(
+        return await create_structured_note(
+            session=session,
             author_telegram_id=author_telegram_id,
             raw_text=cleaned,
             summary=summary,
             event_date=event_date,
             event_time=event_time,
-            expires_at=expires_at,
+            now_local=local_now,
+            tz=self._settings.tz,
+            reject_past_time=False,
         )
