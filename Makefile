@@ -1,10 +1,10 @@
 .PHONY: lint typecheck test cov check test-docker gen-secrets fetch-cities migrate up-local up-local-api up-ext
 
 lint:
-	ruff check src tests migrations
+	ruff check src tests migrations embedder scripts
 
 typecheck:
-	mypy src
+	mypy src tests
 
 test:
 	pytest
@@ -16,7 +16,7 @@ check: lint typecheck cov
 
 # Runs ruff + mypy + pytest with coverage inside a disposable read-only Docker container (zero host venv)
 test-docker:
-	docker run --rm -v "$$PWD:/src:ro" -v tg_bot_pip_cache:/root/.cache/pip python:3.14-slim sh -c 'cp -r /src /tmp/work && cd /tmp/work && pip install -q --root-user-action=ignore --disable-pip-version-check ".[dev]" && ruff check src tests migrations && mypy src && pytest -v --cov=bot_core --cov-report=term-missing'
+	docker run --rm -v "$$PWD:/src:ro" -v tg_bot_pip_cache:/root/.cache/pip python:3.14-slim sh -c 'cp -r /src /tmp/work && cd /tmp/work && pip install -q --root-user-action=ignore --disable-pip-version-check ".[dev]" && ruff check src tests migrations embedder scripts && mypy src tests && pytest -v --cov=bot_core --cov-report=term-missing'
 
 # Generates URL-safe DB password, webhook secret token, and valid Fernet key for .env
 gen-secrets:

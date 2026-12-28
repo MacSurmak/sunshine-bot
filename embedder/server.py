@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -85,12 +86,17 @@ def build_llama_embedding_cmd(
     binary: str,
     model_path: Path,
     threads: int,
-    text: str,
+    texts: Sequence[str],
 ) -> list[str]:
-    """Builds the canonical `llama-embedding` command matching offline Q4_K_M space generation."""
-    if _EMBD_SEPARATOR in text:
-        msg = f"Input text must not contain llama-embedding separator {_EMBD_SEPARATOR!r}"
+    """Builds the canonical batched `llama-embedding` command matching offline Q4_K_M space generation."""
+    if not texts:
+        msg = "texts must not be empty"
         raise ValueError(msg)
+    for item in texts:
+        if _EMBD_SEPARATOR in item:
+            msg = f"Input text must not contain llama-embedding separator {_EMBD_SEPARATOR!r}"
+            raise ValueError(msg)
+    joined_prompt = _EMBD_SEPARATOR.join(texts)
     return [
         binary,
         "-m",
@@ -112,7 +118,7 @@ def build_llama_embedding_cmd(
         "--embd-separator",
         _EMBD_SEPARATOR,
         "-p",
-        text,
+        joined_prompt,
     ]
 
 
@@ -156,39 +162,34 @@ def extract_vectors(raw_stdout: str) -> list[list[float]]:
     return vectors
 
 
-def _embed_single(*, cfg: EmbedderConfig, text: str) -> list[float]:
-    """Runs `llama-embedding` for one input string and immediately exits to free RAM."""
+def _embed_batch(*, cfg: EmbedderConfig, texts: Sequence[str]) -> tuple[str, list[list[float]]]:
+    """Runs a single batched `llama-embedding` subprocess for all texts and immediately frees RAM."""
+    if not cfg.model_path.is_file():
+        msg = f"Embedding GGUF model not found at {cfg.model_path}"
+        raise FileNotFoundError(msg)
     cmd = build_llama_embedding_cmd(
         binary=cfg.binary,
         model_path=cfg.model_path,
         threads=cfg.threads,
-        text=text,
+        texts=texts,
     )
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=_SUBPROCESS_TIMEOUT_SEC,
-        env=dict(os.environ),
-    )
+    with _LOCK:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_SUBPROCESS_TIMEOUT_SEC,
+            env=dict(os.environ),
+        )
     if proc.returncode != 0:
         stderr_tail = proc.stderr.strip()[-400:]
         msg = f"llama-embedding exited with code {proc.returncode}: {stderr_tail}"
         raise RuntimeError(msg)
     vectors = extract_vectors(proc.stdout)
-    if len(vectors) != 1:
-        msg = f"Expected exactly 1 embedding vector from llama-embedding, got {len(vectors)}"
+    if len(vectors) != len(texts):
+        msg = f"Expected {len(texts)} embedding vectors from llama-embedding, got {len(vectors)}"
         raise ValueError(msg)
-    return vectors[0]
-
-
-def _embed_batch(*, cfg: EmbedderConfig, texts: list[str]) -> tuple[str, list[list[float]]]:
-    if not cfg.model_path.is_file():
-        msg = f"Embedding GGUF model not found at {cfg.model_path}"
-        raise FileNotFoundError(msg)
-    with _LOCK:
-        vectors = [_embed_single(cfg=cfg, text=item) for item in texts]
     return cfg.model_path.name, vectors
 
 

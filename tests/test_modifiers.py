@@ -174,7 +174,7 @@ def _make_ctx(
         reference_local_dt=datetime(target_date.year, target_date.month, target_date.day, 9, 0),
         bus=ArtifactBus(),
         subagent=_make_stub_subagent(),
-        history=parse_digest_history(recent_blobs or []),
+        history=parse_digest_history(recent_blobs if recent_blobs is not None else []),
         session_factory=MagicMock(),
     )
 

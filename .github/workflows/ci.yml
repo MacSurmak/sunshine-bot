@@ -24,10 +24,10 @@ jobs:
           uv pip install --python .venv/bin/python -e ".[dev]"
 
       - name: Ruff lint check
-        run: .venv/bin/ruff check src tests migrations
+        run: .venv/bin/ruff check src tests migrations embedder scripts
 
       - name: Mypy strict type check
-        run: .venv/bin/mypy src
+        run: .venv/bin/mypy src tests
 
       - name: Pytest with coverage
         run: .venv/bin/pytest --cov=bot_core --cov-report=term-missing

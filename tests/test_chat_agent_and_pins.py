@@ -80,7 +80,7 @@ def test_no_non_start_slash_commands_in_handlers() -> None:
     """Enforces the invariant that only `/start` (`CommandStart`) exists across all handlers."""
     handlers_dir = Path("src/bot_core/presentation/handlers")
     offenders: list[str] = []
-    for py_file in sorted(handlers_dir.glob("*.py")):
+    for py_file in sorted(p for p in handlers_dir.iterdir() if p.is_file() and p.suffix == ".py"):
         content = py_file.read_text(encoding="utf-8")
         if "Command(" in content:
             offenders.append(py_file.name)
@@ -120,7 +120,7 @@ async def test_nickname_and_pet_modifiers_honor_pinned_store_without_llm(
     db_manager: DatabaseManager,
     test_settings: Settings,
 ) -> None:
-    """Active pinned nickname bypasses LLM subagent in NicknameModifier and random draw in PetNameModifier."""
+    """Active pinned nickname bypasses LLM subagent and favorite draw in NicknameModifier."""
     fake_redis = FakeRedis(decode_responses=False)
     store = PinnedNicknameStore(fake_redis)
     today = date(2026, 12, 23)
@@ -164,12 +164,12 @@ async def test_nickname_and_pet_modifiers_honor_pinned_store_without_llm(
 
 
 @pytest.mark.asyncio
-async def test_chat_agent_admin_adds_pet_name_embeds_and_pins_tomorrow(
+async def test_chat_agent_admin_adds_word_rating_embeds_and_pins_tomorrow(
     tmp_path: Path,
     db_manager: DatabaseManager,
     test_settings: Settings,
 ) -> None:
-    """Admin natural-language message triggers add_pet_names (with embedding) + pin_nickname(tomorrow)."""
+    """Admin natural-language message triggers add_rated_words (with embedding) + pin_nickname(tomorrow)."""
     prompts_dir = tmp_path / "prompts"
     prompts_dir.mkdir()
     (prompts_dir / "chat_agent.md").write_text("Chat agent system prompt", encoding="utf-8")
@@ -457,11 +457,11 @@ async def test_dry_run_nickname_modifier_preserves_next_pin(
 
 
 @pytest.mark.asyncio
-async def test_pet_name_embed_worker_saves_immediately_and_embeds_async(
+async def test_word_embed_worker_saves_immediately_and_embeds_async(
     tmp_path: Path,
     db_manager: DatabaseManager,
 ) -> None:
-    """`save_pet_names_async` returns immediately while `PetNameEmbedWorker` updates `.npz` in background."""
+    """`add_rated_words` returns immediately while `WordEmbedWorker` updates `.npz` in background."""
     space_path = tmp_path / "space.npz"
     _write_minimal_space(space_path, ["солнышко"], [[1.0, 0.0]])
     space_store = NicknameSpaceStore(path=space_path, space=load_nickname_space(space_path))
@@ -504,12 +504,12 @@ async def test_pet_name_embed_worker_saves_immediately_and_embeds_async(
 
 
 @pytest.mark.asyncio
-async def test_chat_agent_pin_accepts_any_word_without_pet_names_gate(
+async def test_chat_agent_pin_accepts_any_word_without_dictionary_gate(
     tmp_path: Path,
     db_manager: DatabaseManager,
     test_settings: Settings,
 ) -> None:
-    """`pin_nickname` pins any normalized word directly without an artificial pet_names restriction."""
+    """`pin_nickname` pins any normalized word directly without an artificial word list restriction."""
     prompts_dir = tmp_path / "prompts"
     prompts_dir.mkdir()
     (prompts_dir / "chat_agent.md").write_text("Chat agent system prompt", encoding="utf-8")
@@ -711,7 +711,7 @@ async def test_chat_coordinator_coalesces_burst_and_tracks_epoch() -> None:
 
 
 def test_ssot_paginator_and_list_keyboards_are_uniform() -> None:
-    """`paginate_sequence` clamps bounds and `notes_kb`/`pet_names_kb` render 1 item per row + pagination."""
+    """`paginate_sequence` clamps bounds and `notes_kb`/`word_ratings_kb` render 1 item per row + pagination."""
     page_slice = paginate_sequence(list(range(1, 13)), page=99, page_size=5)
     assert page_slice.page == 3
     assert page_slice.total_pages == 3

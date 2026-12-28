@@ -133,7 +133,7 @@ from bot_core.presentation.states import NoteAddState
 _PROMPTS_DIR: Final[Path] = Path(__file__).resolve().parents[1] / "prompts"
 
 
-def _build_synthetic_space(tmp_path: Path, count: int = 120) -> NicknameSpace:
+def _build_synthetic_space(tmp_path: Path, *, count: int = 120) -> NicknameSpace:
     """Builds a minimal valid `.npz` nickname space for offline service tests."""
     rng = np.random.default_rng(7)
     words = np.array([f"word{i:03d}" for i in range(count)], dtype="<U16")
@@ -175,7 +175,7 @@ def _build_synthetic_space(tmp_path: Path, count: int = 120) -> NicknameSpace:
     return load_nickname_space(npz_path)
 
 
-def _sample_weather(label: str, temp_c: int = -4) -> WeatherSnapshot:
+def _sample_weather(label: str, *, temp_c: int = -4) -> WeatherSnapshot:
     return WeatherSnapshot(
         label=label,
         city_name=label,
@@ -452,7 +452,7 @@ async def test_digest_service_fails_fast_on_llm_error(
         await session.commit()
 
     mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("МГУ", -4))
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("МГУ", temp_c=-4))
     mock_weather.get_air_quality = AsyncMock(return_value="1/5")
 
     mock_llm = MagicMock(spec=OpenWebUiClient)
@@ -668,7 +668,7 @@ async def test_digest_service_uses_native_searxng_tool_and_sends_rich_message(
         await session.commit()
 
     mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("МГУ", -2))
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("МГУ", temp_c=-2))
     mock_weather.get_air_quality = AsyncMock(return_value="1/5")
 
     mock_searxng = MagicMock(spec=SearxngClient)
@@ -1121,7 +1121,7 @@ async def test_scheduled_morning_digest_broadcasts_identical_rich_message_with_i
         await session.commit()
 
     mock_weather = MagicMock(spec=OpenWeatherClient)
-    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("МГУ", -1))
+    mock_weather.get_by_coords = AsyncMock(return_value=_sample_weather("МГУ", temp_c=-1))
     mock_weather.get_air_quality = AsyncMock(return_value="1/5")
 
     mock_immich = MagicMock(spec=ImmichClient)
@@ -1294,7 +1294,7 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
             for btn in row
         ]
         assert any("Арина" in btn.text and "5/5" in btn.text for btn in admin_buttons)
-        admin_cbs = [btn.callback_data or "" for btn in admin_buttons]
+        admin_cbs = [btn.callback_data if btn.callback_data is not None else "" for btn in admin_buttons]
         assert any("test_digest" in cb for cb in admin_cbs)
         assert not any(":5" in cb for cb in admin_cbs)
         assert by_chat[8002]["message_id"] == 502
@@ -1379,7 +1379,7 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
         if label == "МГУ":
             msg = "OpenWeatherMap request failed (ReadTimeout): "
             raise WeatherClientError(msg)
-        return _sample_weather("Ноябрьск", -13)
+        return _sample_weather("Ноябрьск", temp_c=-13)
 
     mock_weather = MagicMock(spec=OpenWeatherClient)
     mock_weather.get_by_coords = AsyncMock(side_effect=fake_by_coords)

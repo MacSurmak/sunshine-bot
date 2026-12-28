@@ -1137,7 +1137,7 @@ def testvalidate_submitted_digest_rejects_first_person_feminine_slip() -> None:
 
 
 
-def _make_tiny_space(npz_path: Path | None = None) -> NicknameSpace:
+def _make_tiny_space(*, npz_path: Path | None = None) -> NicknameSpace:
     words = np.asarray(["булочка", "пряник", "выдра", "суслик"], dtype=str)
     lemmas = words.copy()
     gender = np.asarray([1, 0, 1, 0], dtype=np.int8)
@@ -1483,12 +1483,13 @@ def test_embedder_server_command_and_strict_env(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setitem(sys.modules, "embedder_server_mod", mod)
     spec.loader.exec_module(mod)
 
-    prompt = "Instruct: test\nQuery: котик"
+    prompt_1 = "Instruct: test\nQuery: котик"
+    prompt_2 = "Instruct: test\nQuery: булочка"
     cmd = mod.build_llama_embedding_cmd(
         binary="/app/llama-embedding",
         model_path=Path("/models/Qwen3-Embedding-4B-Q4_K_M.gguf"),
         threads=4,
-        text=prompt,
+        texts=[prompt_1, prompt_2],
     )
     assert cmd == [
         "/app/llama-embedding",
@@ -1511,16 +1512,24 @@ def test_embedder_server_command_and_strict_env(monkeypatch: pytest.MonkeyPatch)
         "--embd-separator",
         "<#sep#>",
         "-p",
-        prompt,
+        f"{prompt_1}<#sep#>{prompt_2}",
     ]
     assert "--no-display-prompt" not in cmd
+
+    with pytest.raises(ValueError, match="empty"):
+        mod.build_llama_embedding_cmd(
+            binary="/app/llama-embedding",
+            model_path=Path("/models/Qwen3-Embedding-4B-Q4_K_M.gguf"),
+            threads=4,
+            texts=[],
+        )
 
     with pytest.raises(ValueError, match="separator"):
         mod.build_llama_embedding_cmd(
             binary="/app/llama-embedding",
             model_path=Path("/models/Qwen3-Embedding-4B-Q4_K_M.gguf"),
             threads=4,
-            text="bad<#sep#>prompt",
+            texts=["bad<#sep#>prompt"],
         )
 
     sample_stdout = (
@@ -1663,7 +1672,7 @@ def test_daily_planner_prevents_empty_slots_and_caps_by_content_capacity() -> No
     assert len(capped.entries) == 4
 
 
-def test_pet_name_gender_inference_and_npz_storage(tmp_path: Path) -> None:
+def test_word_rating_gender_inference_and_npz_storage(tmp_path: Path) -> None:
     """Automatic gender resolution classifies Russian OOV pet names and persists real gender codes in .npz."""
     assert infer_russian_gender("пусяндрий") == "masc"
     assert infer_russian_gender("котик") == "masc"
@@ -1854,7 +1863,7 @@ async def test_subagent_runner_forces_submit_only_on_final_step(tmp_path: Path) 
     ) -> LlmResponse:
         del messages
         step_names: list[str] = []
-        for t in tools or ():
+        for t in (tools if tools is not None else ()):
             fn = t.get("function")
             if isinstance(fn, dict) and isinstance(fn.get("name"), str):
                 step_names.append(str(fn["name"]))
