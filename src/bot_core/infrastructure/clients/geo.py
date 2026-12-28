@@ -1,20 +1,21 @@
-"""Geophysical telemetry (NOAA Kp-index), daylight delta math, and GeoNames world city catalog.
+"""Geophysical telemetry (NOAA Kp-index), daylight delta math, and spherical H3 world city catalog.
 
 Responsibility:
-    Enriches morning digests with cartographer-friendly real-world geo signals:
+    Enriches digests with real-world geo signals:
     1. Exact astronomical daylight change vs yesterday (`compute_daylight_delta_minutes`).
     2. Live planetary geomagnetic Kp-index from NOAA SWPC (free, no API key, fail-safe).
     3. Full open-world GeoNames (`cities500`) settlement catalog (`WorldCityCatalog`)
-       with country-stratified cryptographic random selection so small settlements in
-       Africa, South America, Oceania, or Siberia appear as often as megacities.
+       indexed directly on the 3D sphere via Uber H3 hexagons (`WORLD_CITY_H3_RESOLUTION`)
+       with unified least-used selection (`pick_least_used`) across hexagons, countries,
+       and individual settlements using full historical DB counts.
 
 Invariants:
-    - Zero hardcoded city lists; loads all settlements dynamically from `world_cities.tsv.gz`.
+    - Zero hardcoded city lists and zero flat map projections; spherical H3 cells only.
     - Zero synchronous HTTP calls; strictly reuses the shared `httpx.AsyncClient`.
     - NOAA SWPC network failures never break digest generation (returns `None`).
 
 Dependencies:
-    collections, dataclasses, datetime, gzip, http, math, pathlib, secrets, typing, httpx, loguru.
+    collections, dataclasses, datetime, gzip, http, math, pathlib, secrets, types, typing, h3, httpx, loguru.
 
 Extension Point:
     Add future astronomical or geophysical signal helpers here.
@@ -26,13 +27,15 @@ import gzip
 import math
 import secrets
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
-from enum import StrEnum
 from http import HTTPStatus
 from pathlib import Path
-from typing import Final
+from types import MappingProxyType
+from typing import Final, cast
 
+import h3
 import httpx
 from loguru import logger
 
@@ -46,12 +49,8 @@ _KP_MIN_ROWS: Final[int] = 2
 _KP_STORM_THRESHOLD: Final[float] = 5.0
 _KP_UNSETTLED_THRESHOLD: Final[float] = 4.0
 _TSV_MIN_COLS: Final[int] = 7
-_HIGHLAND_ELEVATION_M: Final[int] = 1800
-_ARCTIC_LAT_DEG: Final[float] = 60.0
-_NORTH_TEMPERATE_LAT_DEG: Final[float] = 35.0
-_TROPICAL_LAT_DEG: Final[float] = 20.0
-_GULF_STREAM_MIN_LON: Final[float] = -25.0
-_GULF_STREAM_MAX_LON: Final[float] = 32.0
+_EMPTY_COUNTS: Final[Mapping[str, int]] = MappingProxyType({})
+WORLD_CITY_H3_RESOLUTION: Final[int] = 2
 
 
 @dataclass(frozen=True)
@@ -78,61 +77,53 @@ ANTARCTIC_POLAR_STATIONS: Final[tuple[WorldCity, ...]] = (
 )
 
 
-class ClimateZone(StrEnum):
-    """7 balanced geographic/climatic stratification buckets separating cold poles from Nordic coasts."""
-
-    POLAR_COLD = "polar_cold"
-    NORDIC_MARITIME = "nordic_maritime"
-    HIGHLAND = "highland"
-    NORTH_TEMPERATE = "north_temperate"
-    SUBTROPICAL = "subtropical"
-    TROPICAL = "tropical"
-    SOUTHERN = "southern"
+def city_h3_cell(
+    lat: float,
+    lon: float,
+    *,
+    resolution: int = WORLD_CITY_H3_RESOLUTION,
+) -> str:
+    """Maps spherical `(lat, lon)` coordinates directly to an H3 hexagonal cell ID."""
+    return cast(str, h3.latlng_to_cell(lat, lon, resolution))
 
 
-def classify_climate_zone(city: WorldCity) -> ClimateZone:
-    """Assigns a settlement to one of 7 balanced geographic/climatic buckets."""
-    if city.country_code == "AQ" or city.lat <= -_ARCTIC_LAT_DEG:
-        zone = ClimateZone.POLAR_COLD
-    elif city.lat >= _ARCTIC_LAT_DEG:
-        zone = (
-            ClimateZone.NORDIC_MARITIME
-            if _GULF_STREAM_MIN_LON <= city.lon <= _GULF_STREAM_MAX_LON
-            else ClimateZone.POLAR_COLD
-        )
-    elif city.elevation_m is not None and city.elevation_m >= _HIGHLAND_ELEVATION_M:
-        zone = ClimateZone.HIGHLAND
-    elif city.lat >= _NORTH_TEMPERATE_LAT_DEG:
-        zone = ClimateZone.NORTH_TEMPERATE
-    elif city.lat >= _TROPICAL_LAT_DEG:
-        zone = ClimateZone.SUBTROPICAL
-    elif city.lat <= -_TROPICAL_LAT_DEG:
-        zone = ClimateZone.SOUTHERN
-    else:
-        zone = ClimateZone.TROPICAL
-    return zone
+def pick_least_used[T](candidates: Sequence[T], counts: Mapping[T, int]) -> T:
+    """Randomly selects among candidates with the lowest historical occurrence count."""
+    if not candidates:
+        msg = "pick_least_used requires at least one candidate"
+        raise ValueError(msg)
+    min_count = min(counts.get(item, 0) for item in candidates)
+    least_used = [item for item in candidates if counts.get(item, 0) == min_count]
+    return secrets.choice(least_used)
 
 
 class WorldCityCatalog:
-    """In-memory GeoNames settlement catalog with 7-zone climate & country stratification."""
+    """In-memory GeoNames settlement catalog indexed by spherical H3 hexagons."""
 
-    def __init__(self, by_country: dict[str, tuple[WorldCity, ...]]) -> None:
+    def __init__(
+        self,
+        by_country: dict[str, tuple[WorldCity, ...]],
+        *,
+        h3_resolution: int = WORLD_CITY_H3_RESOLUTION,
+    ) -> None:
         self._by_country: dict[str, tuple[WorldCity, ...]] = by_country
         self._countries: tuple[str, ...] = tuple(sorted(by_country.keys()))
         self._total_cities: int = sum(len(items) for items in by_country.values())
+        self._h3_resolution: int = h3_resolution
 
-        zone_buckets: dict[ClimateZone, dict[str, list[WorldCity]]] = defaultdict(
+        hex_buckets: dict[str, dict[str, list[WorldCity]]] = defaultdict(
             lambda: defaultdict(list)
         )
         for country_code, cities in by_country.items():
             for city in cities:
-                zone_buckets[classify_climate_zone(city)][country_code].append(city)
+                cell = city_h3_cell(city.lat, city.lon, resolution=h3_resolution)
+                hex_buckets[cell][country_code].append(city)
 
-        self._by_zone: dict[ClimateZone, dict[str, tuple[WorldCity, ...]]] = {
-            zone: {cc: tuple(items) for cc, items in cc_map.items()}
-            for zone, cc_map in zone_buckets.items()
+        self._by_hex: dict[str, dict[str, tuple[WorldCity, ...]]] = {
+            cell: {cc: tuple(items) for cc, items in cc_map.items()}
+            for cell, cc_map in hex_buckets.items()
         }
-        self._zones: tuple[ClimateZone, ...] = tuple(sorted(self._by_zone.keys()))
+        self._hex_cells: tuple[str, ...] = tuple(sorted(self._by_hex.keys()))
 
     @property
     def total_cities(self) -> int:
@@ -145,29 +136,40 @@ class WorldCityCatalog:
         return len(self._countries)
 
     @property
-    def zone_count(self) -> int:
-        """Number of populated geographic/climatic buckets."""
-        return len(self._zones)
+    def hex_count(self) -> int:
+        """Number of populated spherical H3 hexagonal cells."""
+        return len(self._hex_cells)
+
+    @property
+    def h3_resolution(self) -> int:
+        """H3 resolution used to bucket settlements on the sphere."""
+        return self._h3_resolution
 
     def pick_random_city(
         self,
         *,
-        exclude_zones: frozenset[ClimateZone] = frozenset(),
-        exclude_countries: frozenset[str] = frozenset(),
+        hex_counts: Mapping[str, int] | None = None,
+        country_counts: Mapping[str, int] | None = None,
+        city_counts: Mapping[str, int] | None = None,
     ) -> WorldCity:
-        """Selects a balanced climate zone, then a country, then a settlement inside it."""
-        if not self._zones:
+        """Picks a least-used spherical H3 hexagon, least-used country inside it, and least-used city."""
+        if not self._hex_cells:
             msg = "WorldCityCatalog is empty"
             raise ValueError(msg)
 
-        eligible_zones = tuple(z for z in self._zones if z not in exclude_zones)
-        chosen_zone = secrets.choice(eligible_zones if eligible_zones else self._zones)
+        eff_hex_counts = hex_counts if hex_counts is not None else _EMPTY_COUNTS
+        eff_country_counts = country_counts if country_counts is not None else _EMPTY_COUNTS
+        eff_city_counts = city_counts if city_counts is not None else _EMPTY_COUNTS
 
-        zone_countries = self._by_zone[chosen_zone]
-        all_zone_cc = tuple(zone_countries.keys())
-        eligible_cc = tuple(cc for cc in all_zone_cc if cc not in exclude_countries)
-        chosen_cc = secrets.choice(eligible_cc if eligible_cc else all_zone_cc)
-        return secrets.choice(zone_countries[chosen_cc])
+        chosen_hex = pick_least_used(self._hex_cells, eff_hex_counts)
+        hex_countries = self._by_hex[chosen_hex]
+        chosen_cc = pick_least_used(tuple(hex_countries.keys()), eff_country_counts)
+        cities_in_bucket = hex_countries[chosen_cc]
+        city_count_by_item = {
+            city: eff_city_counts.get(str(city.geoname_id), 0)
+            for city in cities_in_bucket
+        }
+        return pick_least_used(cities_in_bucket, city_count_by_item)
 
 
 def _parse_optional_int(raw: str) -> int | None:
@@ -258,39 +260,40 @@ def _parse_kp_value(raw: int | float | str) -> float | None:
 
 
 class GeoTelemetryClient:
-    """Async client for free NOAA SWPC planetary geomagnetic Kp-index."""
+    """Async NOAA SWPC Kp-index reader reusing the bot's shared `httpx.AsyncClient`."""
 
-    def __init__(self, http_client: httpx.AsyncClient, *, timeout_sec: float = 5.0) -> None:
+    def __init__(self, http_client: httpx.AsyncClient, *, timeout_sec: float = 10.0) -> None:
         self._http = http_client
-        self._timeout_sec = timeout_sec
+        self._timeout = timeout_sec
 
     async def get_latest_kp_index(self) -> float | None:
-        """Fetches the latest 3-hour planetary Kp-index from NOAA SWPC (fail-safe None)."""
+        """Returns the latest planetary Kp-index or `None` if NOAA SWPC is unavailable."""
         try:
-            response = await self._http.get(_NOAA_KP_URL, timeout=self._timeout_sec)
+            response = await self._http.get(_NOAA_KP_URL, timeout=self._timeout)
         except httpx.HTTPError as exc:
-            logger.warning("NOAA Kp-index fetch failed: {}: {}", type(exc).__name__, exc)
+            logger.warning("NOAA Kp fetch failed: {}", exc)
             return None
 
         if response.status_code != HTTPStatus.OK:
-            logger.warning("NOAA Kp-index returned HTTP {}", response.status_code)
+            logger.warning("NOAA Kp returned HTTP {}", response.status_code)
             return None
 
         try:
-            payload: JsonValue = response.json()
+            rows: JsonValue = response.json()
         except ValueError as exc:
-            logger.warning("NOAA Kp-index JSON parse failed: {}", exc)
+            logger.warning("NOAA Kp JSON parse failed: {}", exc)
             return None
 
-        raw_val: int | float | str | None = None
-        if isinstance(payload, list) and len(payload) >= _KP_MIN_ROWS:
-            last_row = payload[-1]
-            if isinstance(last_row, list) and len(last_row) >= _KP_MIN_ROWS:
-                candidate = last_row[1]
-                if isinstance(candidate, (int, float, str)):
-                    raw_val = candidate
-            elif isinstance(last_row, dict) and "Kp" in last_row:
-                candidate = last_row["Kp"]
-                if isinstance(candidate, (int, float, str)):
-                    raw_val = candidate
-        return _parse_kp_value(raw_val) if raw_val is not None else None
+        return _extract_kp_from_rows(rows)
+
+
+def _extract_kp_from_rows(rows: JsonValue) -> float | None:
+    if not isinstance(rows, list) or len(rows) < _KP_MIN_ROWS:
+        return None
+    last = rows[-1]
+    if not isinstance(last, list) or len(last) < _KP_MIN_ROWS:
+        return None
+    raw_kp = last[1]
+    if not isinstance(raw_kp, (int, float, str)) or isinstance(raw_kp, bool):
+        return None
+    return _parse_kp_value(raw_kp)

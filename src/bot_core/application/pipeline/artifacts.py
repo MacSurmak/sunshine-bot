@@ -148,12 +148,17 @@ NICKNAME_SELECTIONS: Final[ArtifactKey[NicknameSelection]] = ArtifactKey(
 )
 
 
+_EMPTY_TAG_COUNTS: Final[MappingProxyType[str, int]] = MappingProxyType({})
+_EMPTY_ALL_TAG_COUNTS: Final[MappingProxyType[str, MappingProxyType[str, int]]] = MappingProxyType({})
+
+
 @dataclass(frozen=True)
 class DigestHistory:
-    """Strictly generic structured anti-repeat metadata parsed from recent `daily_digests`."""
+    """Strictly generic structured anti-repeat metadata parsed from historical `daily_digests`."""
 
     recent_modifier_sets: tuple[frozenset[str], ...]
     tags_by_key: MappingProxyType[str, tuple[str, ...]]
+    tag_counts_by_key: MappingProxyType[str, MappingProxyType[str, int]] = _EMPTY_ALL_TAG_COUNTS
 
     def values_for(self, key: str, *, limit: int | None = None) -> frozenset[str]:
         """Returns up to `limit` most recent unique tag values recorded under `key`."""
@@ -161,6 +166,10 @@ class DigestHistory:
         if limit is not None:
             return frozenset(values[: max(0, limit)])
         return frozenset(values)
+
+    def counts_for(self, key: str) -> MappingProxyType[str, int]:
+        """Returns full historical occurrence counts recorded under `key`."""
+        return self.tag_counts_by_key.get(key, _EMPTY_TAG_COUNTS)
 
 
 def _iter_json_dicts(blobs: Sequence[str]) -> Iterator[dict[str, JsonValue]]:
@@ -178,6 +187,7 @@ def parse_digest_history(weather_json_blobs: Sequence[str]) -> DigestHistory:
     """Extracts generic modifier sets and keyed anti-repeat tags from `daily_digests.weather_json`."""
     modifier_sets: list[frozenset[str]] = []
     ordered_tags: dict[str, list[str]] = {}
+    tag_counts: dict[str, dict[str, int]] = {}
 
     for data in _iter_json_dicts(weather_json_blobs):
         raw_mods = data.get("modifiers")
@@ -202,11 +212,17 @@ def parse_digest_history(weather_json_blobs: Sequence[str]) -> DigestHistory:
                         bucket = ordered_tags.setdefault(key, [])
                         if val not in bucket:
                             bucket.append(val)
+                        counts_bucket = tag_counts.setdefault(key, {})
+                        counts_bucket[val] = counts_bucket.get(val, 0) + 1
 
     frozen_tags = MappingProxyType({key: tuple(vals) for key, vals in ordered_tags.items()})
+    frozen_counts = MappingProxyType(
+        {key: MappingProxyType(counts) for key, counts in tag_counts.items()}
+    )
     return DigestHistory(
         recent_modifier_sets=tuple(modifier_sets),
         tags_by_key=frozen_tags,
+        tag_counts_by_key=frozen_counts,
     )
 
 

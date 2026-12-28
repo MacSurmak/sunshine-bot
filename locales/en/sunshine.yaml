@@ -77,3 +77,4 @@ word_ratings_empty: "No rated words yet. Add words via the button below or just 
 word_ratings_add_prompt: "Send one or more words separated by commas or newlines; they will be added with rating 5."
 word_ratings_added: "✅ Saved words (rating 5): <b>{added}</b>{embed_note}"
 word_ratings_deleted: "🗑 Removed rating for «<b>{word}</b>»."
+chat_agent_error: "⚠️ The assistant did not respond in time. Please try again in a minute."

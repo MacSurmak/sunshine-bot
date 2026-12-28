@@ -144,6 +144,14 @@ class SunshineRepository:
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def list_all_weather_json_blobs(self) -> list[str]:
+        """Returns all historical `weather_json` metadata blobs newest-first for full-history stats."""
+        stmt = select(DailyDigest.weather_json).order_by(
+            desc(DailyDigest.created_at), desc(DailyDigest.id)
+        )
+        result = await self._session.execute(stmt)
+        return [blob for blob in result.scalars().all() if blob]
+
     async def list_favorites_page(
         self,
         *,

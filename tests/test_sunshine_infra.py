@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import numpy as np
@@ -26,12 +27,17 @@ from bot_core.domain.formatting import JsonValue
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import DigestReaction
 from bot_core.infrastructure.clients.geo import (
-    ClimateZone,
+    WORLD_CITY_H3_RESOLUTION,
     WorldCity,
     WorldCityCatalog,
-    classify_climate_zone,
+    city_h3_cell,
+    pick_least_used,
 )
-from bot_core.infrastructure.clients.llm import OpenWebUiClient, make_tool_result_message
+from bot_core.infrastructure.clients.llm import (
+    LlmClientError,
+    OpenWebUiClient,
+    make_tool_result_message,
+)
 from bot_core.infrastructure.clients.openweather import (
     OpenWeatherClient,
     WeatherNotFoundError,
@@ -306,49 +312,102 @@ async def test_searxng_client_parses_snippets_and_raises_on_http_error() -> None
             await client.search("fail")
 
 
-def test_world_city_catalog_stratifies_climate_zones_and_excludes_recent() -> None:
-    """WorldCityCatalog classifies all 6 zones and respects zone/country anti-repeat filters."""
-    la_paz = WorldCity(1, "La Paz", "BO", -16.5, -68.15, 812799, 3640)
-    tromso = WorldCity(2, "Tromso", "NO", 69.65, 18.96, 77000, 12)
-    kyoto = WorldCity(3, "Kyoto", "JP", 35.01, 135.77, 1465000, 50)
-    cairo = WorldCity(4, "Cairo", "EG", 30.04, 31.24, 9500000, 23)
-    zwedru = WorldCity(5, "Zwedru", "LR", 6.07, -8.13, 25678, 221)
-    ushuaia = WorldCity(6, "Ushuaia", "AR", -54.8, -68.3, 58000, 20)
+def test_world_city_catalog_h3_spherical_hexes_and_least_used_selection() -> None:
+    """WorldCityCatalog indexes on spherical H3 cells and applies 3-level least-used selection."""
+    rome = WorldCity(1, "Rome", "IT", 41.9028, 12.4964, 2873000, 21)
+    ostia = WorldCity(2, "Ostia", "IT", 41.7320, 12.2768, 85000, 5)
+    vatican = WorldCity(3, "Vatican City", "VA", 41.9029, 12.4534, 800, 75)
+    tromso = WorldCity(4, "Tromso", "NO", 69.65, 18.96, 77000, 12)
+    kyoto = WorldCity(5, "Kyoto", "JP", 35.01, 135.77, 1465000, 50)
 
-    assert classify_climate_zone(la_paz) == ClimateZone.HIGHLAND
-    assert classify_climate_zone(tromso) == ClimateZone.NORDIC_MARITIME
-    assert classify_climate_zone(kyoto) == ClimateZone.NORTH_TEMPERATE
-    assert classify_climate_zone(cairo) == ClimateZone.SUBTROPICAL
-    assert classify_climate_zone(zwedru) == ClimateZone.TROPICAL
-    assert classify_climate_zone(ushuaia) == ClimateZone.SOUTHERN
+    rome_hex = city_h3_cell(rome.lat, rome.lon)
+    assert city_h3_cell(ostia.lat, ostia.lon) == rome_hex
+    assert city_h3_cell(vatican.lat, vatican.lon) == rome_hex
+    tromso_hex = city_h3_cell(tromso.lat, tromso.lon)
+    kyoto_hex = city_h3_cell(kyoto.lat, kyoto.lon)
+    assert len({rome_hex, tromso_hex, kyoto_hex}) == 3
 
     catalog = WorldCityCatalog(
         {
-            "BO": (la_paz,),
+            "IT": (rome, ostia),
+            "VA": (vatican,),
             "NO": (tromso,),
             "JP": (kyoto,),
-            "EG": (cairo,),
-            "LR": (zwedru,),
-            "AR": (ushuaia,),
         }
     )
-    expected_zones = 6
-    assert catalog.zone_count == expected_zones
+    assert catalog.h3_resolution == WORLD_CITY_H3_RESOLUTION
+    assert catalog.hex_count == 3
 
-    excluded = frozenset(
-        {
-            ClimateZone.HIGHLAND,
-            ClimateZone.NORTH_TEMPERATE,
-            ClimateZone.SUBTROPICAL,
-            ClimateZone.TROPICAL,
-            ClimateZone.SOUTHERN,
-        }
+    # Level 1: unvisited H3 hexagon wins deterministically.
+    picked_hex = catalog.pick_random_city(hex_counts={rome_hex: 1, kyoto_hex: 1})
+    assert picked_hex == tromso
+
+    # Level 2: inside a shared border/enclave hex, least-used country (Vatican) wins over Italy.
+    picked_country = catalog.pick_random_city(
+        hex_counts={tromso_hex: 2, kyoto_hex: 2, rome_hex: 1},
+        country_counts={"IT": 1},
     )
-    picked = catalog.pick_random_city(exclude_zones=excluded)
-    assert picked.name == "Tromso"
+    assert picked_country == vatican
 
-    fallback_pick = catalog.pick_random_city(exclude_zones=frozenset(ClimateZone))
-    assert fallback_pick.country_code in {"BO", "NO", "JP", "EG", "LR", "AR"}
+    # Level 3: inside the same (hex, country), least-used settlement wins.
+    picked_city = catalog.pick_random_city(
+        hex_counts={tromso_hex: 2, kyoto_hex: 2, rome_hex: 1},
+        country_counts={"IT": 1, "VA": 2},
+        city_counts={str(rome.geoname_id): 1},
+    )
+    assert picked_city == ostia
+
+    with pytest.raises(ValueError, match="at least one candidate"):
+        pick_least_used([], {})
+
+
+@pytest.mark.asyncio
+async def test_openwebui_client_retries_once_on_timeout_and_names_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenWebUiClient retries once on transient ReadTimeout and names exception type on exhaustion."""
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr("bot_core.infrastructure.clients.llm.asyncio.sleep", sleep_mock)
+
+    attempts: list[int] = []
+
+    def flaky_handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise httpx.ReadTimeout("", request=request)
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(flaky_handler)) as http_client:
+        client = OpenWebUiClient(
+            http_client,
+            base_url="http://192.168.40.187:3000/api/chat/completions",
+            api_key=SecretStr("sk-test"),
+            model="qwen4-thinking",
+        )
+        resp = await client.complete([{"role": "user", "content": "ping"}])
+        assert resp.content == "ok"
+        assert len(attempts) == 2
+        sleep_mock.assert_awaited_once_with(2.0)
+
+    fail_attempts: list[int] = []
+
+    def always_timeout(request: httpx.Request) -> httpx.Response:
+        fail_attempts.append(1)
+        raise httpx.ReadTimeout("", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(always_timeout)) as http_client:
+        client = OpenWebUiClient(
+            http_client,
+            base_url="http://192.168.40.187:3000/api/chat/completions",
+            api_key=SecretStr("sk-test"),
+            model="qwen4-thinking",
+        )
+        with pytest.raises(LlmClientError, match="ReadTimeout"):
+            await client.complete([{"role": "user", "content": "ping"}])
+        assert len(fail_attempts) == 2
 
 
 def test_nickname_sampler_scales_amplitude_for_rating_4_vs_5(tmp_path: Path) -> None:

@@ -191,6 +191,7 @@ class SunshineLexicon(_LexiconSection):
     word_ratings_add_prompt: str = Field(min_length=1)
     word_ratings_added: str = Field(min_length=1)
     word_ratings_deleted: str = Field(min_length=1)
+    chat_agent_error: str = Field(min_length=1)
 
 
 class LexiconSchema(_LexiconSection):

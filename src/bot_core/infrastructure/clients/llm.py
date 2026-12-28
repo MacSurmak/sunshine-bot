@@ -22,6 +22,7 @@ Extension Point:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from collections.abc import Sequence
@@ -30,6 +31,7 @@ from http import HTTPStatus
 from typing import Final
 
 import httpx
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, SecretStr
 
 from bot_core.domain.exceptions import BotCoreError
@@ -209,7 +211,7 @@ class OpenWebUiClient:
         base_url: str,
         api_key: SecretStr,
         model: str,
-        timeout_sec: float = 120.0,
+        timeout_sec: float = 180.0,
     ) -> None:
         self._http = http_client
         self._base_url = base_url
@@ -242,16 +244,37 @@ class OpenWebUiClient:
             "Authorization": f"Bearer {self._api_key.get_secret_value()}",
             "Content-Type": "application/json",
         }
-        try:
-            response = await self._http.post(
-                self._base_url,
-                json=payload,
-                headers=headers,
-                timeout=self._timeout_sec,
-            )
-        except httpx.HTTPError as exc:
-            msg = f"OpenWebUI request failed: {exc}"
-            raise LlmClientError(msg) from exc
+        response: httpx.Response | None = None
+        last_exc: httpx.HTTPError | None = None
+        for attempt in range(2):
+            try:
+                response = await self._http.post(
+                    self._base_url,
+                    json=payload,
+                    headers=headers,
+                    timeout=self._timeout_sec,
+                )
+                break
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    detail = str(exc).strip()
+                    err_desc = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+                    logger.warning("OpenWebUI transient error ({}); retrying once", err_desc)
+                    await asyncio.sleep(2.0)
+                    continue
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                break
+
+        if response is None:
+            if last_exc is not None:
+                detail = str(last_exc).strip()
+                err_desc = f"{type(last_exc).__name__}: {detail}" if detail else type(last_exc).__name__
+                msg = f"OpenWebUI request failed ({err_desc})"
+                raise LlmClientError(msg) from last_exc
+            msg = "OpenWebUI request failed without a response"
+            raise LlmClientError(msg)
 
         if response.status_code != HTTPStatus.OK:
             msg = f"OpenWebUI returned HTTP {response.status_code}: {response.text[:300]}"

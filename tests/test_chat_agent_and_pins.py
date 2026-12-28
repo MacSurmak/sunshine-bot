@@ -32,6 +32,7 @@ from bot_core.domain.sunshine import ContextNote, WordRating
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
+    LlmClientError,
     LlmResponse,
     LlmToolCall,
     OpenWebUiClient,
@@ -912,3 +913,97 @@ async def test_chat_agent_edit_daily_plan_syncs_scheduler(
     assert len(synced) == 1
     assert synced[0].entries[0].run_at.strftime("%H:%M") == future_hhmm
     await fake_redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_msg_chat_agent_sends_both_weather_card_and_text_reply(
+    test_settings: Settings,
+) -> None:
+    """When chat agent returns both `weather_snapshot` and `text`, both cards are delivered."""
+    snap = WeatherSnapshot(
+        label="Москва",
+        city_name="Москва",
+        temp_c=-3,
+        feels_like_c=-7,
+        wind_speed_ms=4,
+        wind_advice_key="calm",
+        description="снег",
+        humidity_pct=80,
+        pressure_hpa=1012,
+        sunrise_utc=datetime(2026, 12, 28, 5, 55, tzinfo=UTC),
+        sunset_utc=datetime(2026, 12, 28, 13, 0, tzinfo=UTC),
+        daylight_hm="7 ч 05 мин",
+    )
+    mock_bot = MagicMock(spec=Bot)
+    mock_bot.send_chat_action = AsyncMock(return_value=True)
+
+    mock_msg = MagicMock()
+    mock_msg.text = "Запомни экзамен и скажи погоду"
+    mock_msg.bot = mock_bot
+    mock_msg.chat.id = 4242
+
+    mock_agent = MagicMock(spec=ChatAgentService)
+    mock_agent.handle_message = AsyncMock(
+        return_value=ChatAgentReply(
+            text="Заметку сохранил, и вот погода!",
+            weather_snapshot=snap,
+        )
+    )
+
+    l10n = load_lexicon(Path("locales"), languages=("ru",), default_language="ru").get("ru")
+    mock_responder = MagicMock()
+    mock_responder.lang = "ru"
+    mock_responder.l10n = l10n
+    mock_responder.send_card = AsyncMock()
+
+    await msg_chat_agent(
+        mock_msg,
+        session=MagicMock(),
+        settings=test_settings,
+        user=MagicMock(),
+        chat_agent=mock_agent,
+        responder=mock_responder,
+    )
+
+    assert mock_responder.send_card.await_count == 2
+    first_text = mock_responder.send_card.await_args_list[0].args[0]
+    second_text = mock_responder.send_card.await_args_list[1].args[0]
+    assert "Москва" in first_text
+    assert second_text == "Заметку сохранил, и вот погода!"
+
+
+@pytest.mark.asyncio
+async def test_msg_chat_agent_llm_error_uses_chat_agent_error_lexicon(
+    test_settings: Settings,
+) -> None:
+    """`LlmClientError` in chat agent renders `chat_agent_error` instead of `weather_error`."""
+    mock_bot = MagicMock(spec=Bot)
+    mock_bot.send_chat_action = AsyncMock(return_value=True)
+
+    mock_msg = MagicMock()
+    mock_msg.text = "Привет"
+    mock_msg.bot = mock_bot
+    mock_msg.chat.id = 4242
+
+    mock_agent = MagicMock(spec=ChatAgentService)
+    mock_agent.handle_message = AsyncMock(
+        side_effect=LlmClientError("OpenWebUI request failed: ReadTimeout")
+    )
+
+    l10n = load_lexicon(Path("locales"), languages=("ru",), default_language="ru").get("ru")
+    mock_responder = MagicMock()
+    mock_responder.lang = "ru"
+    mock_responder.l10n = l10n
+    mock_responder.show_screen = AsyncMock()
+
+    await msg_chat_agent(
+        mock_msg,
+        session=MagicMock(),
+        settings=test_settings,
+        user=MagicMock(),
+        chat_agent=mock_agent,
+        responder=mock_responder,
+    )
+
+    mock_responder.show_screen.assert_awaited_once()
+    assert mock_responder.show_screen.await_args.args[0] == l10n.sunshine.chat_agent_error

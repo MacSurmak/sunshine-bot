@@ -2,8 +2,8 @@
 
 Responsibility:
     Verifies:
-    1. 7-zone `classify_climate_zone` separating `POLAR_COLD` (Siberia/Alaska/Antarctica)
-       from `NORDIC_MARITIME` (Gulf Stream coasts) and `include_polar_stations=True`.
+    1. Spherical H3 `WorldCityCatalog` indexing, `include_polar_stations=True`, and
+       full-history `DigestHistory.counts_for(...)` aggregation.
     2. `ClimateAnomalyClient` 30-year Open-Meteo normal math, calendar year-wrap window,
        and per-instance memoization.
     3. `ImmichClient` metadata pagination, `shot_at` timestamp parsing, and JXL-to-JPEG transcoding.
@@ -69,10 +69,9 @@ from bot_core.application.pipeline.thematic_modifiers import (
     cluster_day_stay_points,
 )
 from bot_core.infrastructure.clients.geo import (
-    ClimateZone,
     WorldCity,
     WorldCityCatalog,
-    classify_climate_zone,
+    city_h3_cell,
     load_world_city_catalog,
 )
 from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient, ImmichClientError
@@ -178,20 +177,10 @@ def _make_ctx(
         session_factory=MagicMock(),
     )
 
-def test_climate_zone_v2_separates_polar_cold_from_nordic_and_injects_antarctica(
+def test_h3_catalog_injects_polar_stations_and_digest_history_counts_tags(
     tmp_path: Path,
 ) -> None:
-    """Verifies Siberia/Alaska/AQ land in POLAR_COLD while Norway lands in NORDIC_MARITIME."""
-    oymyakon = WorldCity(1, "Oymyakon", "RU", 63.46, 142.78, 500, 741)
-    fairbanks = WorldCity(2, "Fairbanks", "US", 64.84, -147.72, 32000, 136)
-    tromso = WorldCity(3, "Tromso", "NO", 69.65, 18.96, 77000, 10)
-    vostok = WorldCity(4, "Vostok Station", "AQ", -78.46, 106.84, 15, 3488)
-
-    assert classify_climate_zone(oymyakon) is ClimateZone.POLAR_COLD
-    assert classify_climate_zone(fairbanks) is ClimateZone.POLAR_COLD
-    assert classify_climate_zone(vostok) is ClimateZone.POLAR_COLD
-    assert classify_climate_zone(tromso) is ClimateZone.NORDIC_MARITIME
-
+    """Verifies polar station injection into H3 buckets and full-history tag counting."""
     tsv_gz = tmp_path / "cities.tsv.gz"
     with gzip.open(tsv_gz, "wt", encoding="utf-8") as fh:
         fh.write("1\tOymyakon\tRU\t63.46\t142.78\t500\t741\n")
@@ -200,6 +189,35 @@ def test_climate_zone_v2_separates_polar_cold_from_nordic_and_injects_antarctica
     catalog = load_world_city_catalog(tsv_gz, include_polar_stations=True)
     assert catalog.country_count == 3
     assert catalog.total_cities > 2
+    assert catalog.hex_count >= 3
+
+    rome_hex = city_h3_cell(41.9028, 12.4964)
+    blobs = [
+        json.dumps(
+            {
+                "modifiers": ["world_city"],
+                "history_tags": [
+                    {"key": "world_city_hex", "value": rome_hex},
+                    {"key": "world_city_country", "value": "IT"},
+                    {"key": "world_city_id", "value": "1"},
+                ],
+            }
+        ),
+        json.dumps(
+            {
+                "modifiers": ["world_city"],
+                "history_tags": [
+                    {"key": "world_city_hex", "value": rome_hex},
+                    {"key": "world_city_country", "value": "IT"},
+                    {"key": "world_city_id", "value": "2"},
+                ],
+            }
+        ),
+    ]
+    history = parse_digest_history(blobs)
+    assert history.counts_for("world_city_hex") == {rome_hex: 2}
+    assert history.counts_for("world_city_country") == {"IT": 2}
+    assert history.counts_for("world_city_id") == {"1": 1, "2": 1}
 
 
 @pytest.mark.asyncio

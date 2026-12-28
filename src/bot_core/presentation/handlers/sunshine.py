@@ -1670,7 +1670,7 @@ async def _execute_chat_turn(
         logger.warning("Chat agent LLM call failed: {}", exc)
         if chat_coordinator is None or chat_coordinator.is_epoch_current(user.telegram_id, turn_epoch):
             await responder.show_screen(
-                responder.l10n.sunshine.weather_error,
+                responder.l10n.sunshine.chat_agent_error,
                 reply_markup=back_to_main_kb(responder.l10n),
                 force_new=True,
             )
@@ -1698,7 +1698,6 @@ async def _execute_chat_turn(
             _format_weather_card(responder.l10n, reply.weather_snapshot),
             reply_markup=weather_card_kb(responder.l10n),
         )
-        return
 
     if reply.open_favorites:
         await _render_collection_page(
@@ -1708,7 +1707,6 @@ async def _execute_chat_turn(
             page=1,
             force_new=True,
         )
-        return
 
     if reply.text:
         await responder.send_card(markdown_to_telegram_html(reply.text))

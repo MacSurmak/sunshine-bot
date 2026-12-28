@@ -602,7 +602,6 @@ class DigestService:
         is_dry_run: bool = False,
     ) -> _GeneratedDigest:
         trace = DigestTraceRecorder()
-        now_utc = datetime.now(UTC)
 
         async def _notify(text: str) -> None:
             trace.record_step(text)
@@ -611,10 +610,9 @@ class DigestService:
 
         async with self._session_factory() as session:
             repo = SunshineRepository(session)
-            since_utc = now_utc - timedelta(days=self._settings.digest.history_context_days)
-            recent_digests = await repo.list_digests_since(since_utc)
+            all_blobs = await repo.list_all_weather_json_blobs()
 
-        history = parse_digest_history([item.weather_json for item in recent_digests])
+        history = parse_digest_history(all_blobs)
 
         adapters = self._registry.resolve(modifier_ids)
         if not adapters:

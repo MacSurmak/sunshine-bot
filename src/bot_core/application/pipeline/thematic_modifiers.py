@@ -77,9 +77,8 @@ from bot_core.application.pipeline.subagent_tools import (
 )
 from bot_core.domain.formatting import MONTHS_GENITIVE_RU, format_russian_date, haversine_meters
 from bot_core.infrastructure.clients.geo import (
-    ClimateZone,
     WorldCityCatalog,
-    classify_climate_zone,
+    city_h3_cell,
 )
 from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient, ImmichClientError
 from bot_core.infrastructure.clients.modifiers import (
@@ -94,8 +93,6 @@ from bot_core.infrastructure.clients.openalex import (
 )
 from bot_core.infrastructure.clients.searxng import SearxngClient
 
-_RECENT_ZONES_WINDOW: Final[int] = 2
-_RECENT_COUNTRIES_WINDOW: Final[int] = 5
 _RECENT_IMMICH_DAYS_WINDOW: Final[int] = 20
 _RECENT_DOIS_WINDOW: Final[int] = 20
 _RECENT_HISTORY_WINDOW: Final[int] = 20
@@ -333,27 +330,21 @@ class WorldCityModifier:
         return False
 
     async def run(self, ctx: PipelineContext) -> None:
-        history_zones: set[ClimateZone] = set()
-        for zone_raw in ctx.history.values_for("world_city_zone", limit=_RECENT_ZONES_WINDOW):
-            try:
-                history_zones.add(ClimateZone(zone_raw))
-            except ValueError:
-                continue
-        exclude_countries = ctx.history.values_for(
-            "world_city_country", limit=_RECENT_COUNTRIES_WINDOW
-        )
-
         city = self._world_cities.pick_random_city(
-            exclude_zones=frozenset(history_zones),
-            exclude_countries=exclude_countries,
+            hex_counts=ctx.history.counts_for("world_city_hex"),
+            country_counts=ctx.history.counts_for("world_city_country"),
+            city_counts=ctx.history.counts_for("world_city_id"),
         )
-        zone = classify_climate_zone(city)
+        hex_cell = city_h3_cell(
+            city.lat,
+            city.lon,
+            resolution=self._world_cities.h3_resolution,
+        )
 
         extra_meta = (
             f"страна: {city.country_code}, "
             f"население: ~{city.population:,}, "
-            f"высота: {city.elevation_m} м, "
-            f"климатический пояс: {zone.value}"
+            f"высота: {city.elevation_m} м"
         )
         verified_urls: set[str] = set()
         tools = (
@@ -374,7 +365,6 @@ class WorldCityModifier:
             f"Координаты: {city.lat:.4f}, {city.lon:.4f}\n"
             f"Население: ~{city.population:,}\n"
             f"Высота над уровнем моря: {city.elevation_m} м\n"
-            f"Климатический пояс: {zone.value}\n"
             "Собери достоверную и живую справку о стране, территории, самом населённом пункте, "
             "его истории, культуре, традициях и жизни людей (природу и климат дай кратко как фон) "
             "и вызови `submit_result`."
@@ -401,11 +391,15 @@ class WorldCityModifier:
         )
         ctx.bus.publish(
             HISTORY_TAGS,
+            HistoryTag(modifier_id=self.id, key="world_city_hex", value=hex_cell),
+        )
+        ctx.bus.publish(
+            HISTORY_TAGS,
             HistoryTag(modifier_id=self.id, key="world_city_country", value=city.country_code),
         )
         ctx.bus.publish(
             HISTORY_TAGS,
-            HistoryTag(modifier_id=self.id, key="world_city_zone", value=zone.value),
+            HistoryTag(modifier_id=self.id, key="world_city_id", value=str(city.geoname_id)),
         )
 
         map_block = build_map_block(
