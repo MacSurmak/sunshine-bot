@@ -3,8 +3,7 @@
 Responsibility:
     Exports the generic `ArtifactBus`, topological DAG scheduler, canonical
     typed artifacts, `SubagentRunner`, `RichMessage` builder, and
-    `ModifierRegistry`. Concrete modifier adapters live in `core_modifiers`
-    and `thematic_modifiers` to prevent circular imports with application helpers.
+    `ModifierRegistry`. Concrete modifier adapters live in `pipeline/modifiers/` to prevent circular imports with application helpers.
 """
 
 from __future__ import annotations

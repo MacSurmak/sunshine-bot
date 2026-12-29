@@ -22,7 +22,7 @@ from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import COMPOSER_BRIEFS, NICKNAME_SELECTIONS
 from bot_core.application.pipeline.bus import ArtifactBus
 from bot_core.application.pipeline.context import PipelineContext
-from bot_core.application.pipeline.core_modifiers import NicknameModifier
+from bot_core.application.pipeline.modifiers import NicknameModifier
 from bot_core.application.pipeline.subagent import SubagentRunner
 from bot_core.application.word_ratings import WordEmbedWorker, add_rated_words
 from bot_core.config.settings import Settings

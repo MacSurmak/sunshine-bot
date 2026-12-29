@@ -87,11 +87,16 @@ from bot_core.application.pipeline import (
     serialize_run_metadata,
 )
 from bot_core.application.pipeline.artifacts import NICKNAME_SELECTIONS, HistoryTag
-from bot_core.application.pipeline.core_modifiers import (
+from bot_core.application.pipeline.modifiers import (
+    EarthNewsModifier,
+    ImmichMemoryModifier,
     NicknameModifier,
     SavedPlacesModifier,
+    ThisDayInHistoryModifier,
     WeatherModifier,
+    WorldCityModifier,
     build_sampler_state,
+    format_place_from_levels,
     pick_weighted_favorite,
 )
 from bot_core.application.pipeline.photo_selection import (
@@ -107,13 +112,6 @@ from bot_core.application.pipeline.subagent_tools import (
     PhotoCaption,
     WorldCitySubagentOutput,
     make_searxng_search_tool,
-)
-from bot_core.application.pipeline.thematic_modifiers import (
-    EarthNewsModifier,
-    ImmichMemoryModifier,
-    ThisDayInHistoryModifier,
-    WorldCityModifier,
-    format_place_from_levels,
 )
 from bot_core.application.word_ratings import infer_russian_gender, resolve_word_gender
 from bot_core.config.settings import (
@@ -2047,7 +2045,7 @@ def test_weighted_favorite_sampling_prefers_rating_5_over_rating_4(monkeypatch: 
         return next(tickets) % n
 
     monkeypatch.setattr(
-        "bot_core.application.pipeline.core_modifiers.secrets.randbelow",
+        "bot_core.application.pipeline.modifiers.nickname.secrets.randbelow",
         _fake_randbelow,
     )
     picks = [pick_weighted_favorite((w5, w4)).word for _ in range(4)]

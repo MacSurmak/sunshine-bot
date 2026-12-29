@@ -57,10 +57,13 @@ from bot_core.application.pipeline import (
     ModifierRegistry,
     SubagentRunner,
 )
-from bot_core.application.pipeline.core_modifiers import (
+from bot_core.application.pipeline.modifiers import (
+    EarthNewsModifier,
+    ImmichMemoryModifier,
     NicknameModifier,
     NotesModifier,
     SavedPlacesModifier,
+    ThisDayInHistoryModifier,
     WeatherModifier,
     build_sampler_state,
 )
@@ -71,11 +74,6 @@ from bot_core.application.pipeline.subagent_tools import (
     ImmichMemorySubagentOutput,
     PhotoCaption,
     WorldCitySubagentOutput,
-)
-from bot_core.application.pipeline.thematic_modifiers import (
-    EarthNewsModifier,
-    ImmichMemoryModifier,
-    ThisDayInHistoryModifier,
 )
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole

@@ -1,27 +1,21 @@
-"""Foundational deterministic DAG modifiers: saved places, notes, and weather telemetry.
+"""Adaptive semantic nickname DAG modifier (`nickname`).
 
 Responsibility:
-    Implements the core data-producing and telemetry-enriching `ModifierAdapter`
-    plugins:
-    - `SavedPlacesModifier` (`saved_places`): loads DB `saved_places` -> `GEO_TARGETS`.
-    - `NotesModifier` (`notes`): loads active DB `ContextNote` reminders -> `COMPOSER_BRIEFS`.
-    - `WeatherModifier` (`weather_today` / `weather_tomorrow`): consumes `GEO_TARGETS`,
-      collects equal weather + AQI + daylight + 30-year ERA5 climate norm + Kp ->
-      `WEATHER_REPORTS` and `COMPOSER_BRIEFS` (so the composer weaves all figures
-      and climate norms organically into the letter without a raw table interrupting flow).
+    Implements `NicknameModifier` plus its deterministic helpers (`pick_weighted_favorite`,
+    `build_sampler_state`) for weighted-favorite reuse, Redis pinned nicknames, and
+    CSLS/LogSumExp shortlist exploration via `subagent_nickname`.
 
 Invariants:
     - Strictly implements `ModifierAdapter[PipelineContext]` with zero hidden flags.
-    - All DB access runs inside short-lived `async with ctx.session_factory()` blocks.
+    - Dry-run mode never consumes Redis pins or writes shortlist logs.
     - Zero `Any`, zero `object`, zero silent fallbacks.
 
 Dependencies:
-    typing, bot_core.application.city_telemetry, bot_core.application.pipeline.*,
-    bot_core.domain.formatting, bot_core.domain.sunshine,
-    bot_core.infrastructure.clients.*, bot_core.infrastructure.db.repos.sunshine_repo.
+    secrets, collections.abc, datetime, types, typing, pydantic,
+    bot_core.application.*, bot_core.domain.*, bot_core.infrastructure.*.
 
 Extension Point:
-    Add new deterministic core modifiers (e.g. calendar events) in this module.
+    Adjust shortlist exploration or gender-agreement rules here.
 """
 
 from __future__ import annotations
@@ -34,27 +28,20 @@ from typing import Final
 
 from pydantic import BaseModel, Field
 
-from bot_core.application.city_telemetry import collect_unified_weather_context
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
-    GEO_TARGETS,
     NICKNAME_SELECTIONS,
-    WEATHER_REPORTS,
     ComposerBrief,
-    GeoTarget,
     NicknameSelection,
 )
 from bot_core.application.pipeline.bus import ArtifactKey, ArtifactPayload
 from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.subagent import SubagentSpec, SubagentTool
 from bot_core.application.word_ratings import KNOWN_WORD_GENDERS, resolve_word_gender
-from bot_core.domain.formatting import WEEKDAYS_RU, JsonValue, format_russian_date
-from bot_core.domain.sunshine import ContextNote, DailyDigest, DigestReaction, WordRating
-from bot_core.infrastructure.clients.geo import GeoTelemetryClient
+from bot_core.domain.formatting import JsonValue
+from bot_core.domain.sunshine import DailyDigest, DigestReaction, WordRating
 from bot_core.infrastructure.clients.llm import ToolSchema
-from bot_core.infrastructure.clients.modifiers import ClimateAnomalyClient
-from bot_core.infrastructure.clients.openweather import OpenWeatherClient
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
     RATING_WEIGHTS,
@@ -68,8 +55,6 @@ from bot_core.infrastructure.nicknames.sampler import (
 )
 
 _PRIORITY_NICKNAME: Final[int] = 1
-_PRIORITY_WEATHER: Final[int] = 10
-_PRIORITY_NOTES: Final[int] = 90
 _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _MAX_SHORTLIST_CALLS: Final[int] = 4
 _NICKNAME_PROMPT_NAME: Final[str] = "subagent_nickname"
@@ -81,7 +66,6 @@ _GENDER_RU_LABELS: Final[MappingProxyType[str, str]] = MappingProxyType(
         "neut": "средний род",
     }
 )
-
 
 class _NicknameSubagentOutput(BaseModel):
     base_word: str = Field(min_length=1, max_length=64)
@@ -202,23 +186,6 @@ _WEATHER_GUIDANCE: Final[str] = (
     "влажность, световой день и магнитосферу упоминай только когда они примечательны или "
     "влияют на комфорт; ноль градусов пиши без знака плюс."
 )
-
-
-def _format_notes_brief(notes: list[ContextNote]) -> str:
-    """Formats active admin context notes into a clean Russian prompt block."""
-    lines: list[str] = []
-    for note in notes:
-        when_parts: list[str] = []
-        if note.event_date is not None:
-            when_parts.append(
-                f"{format_russian_date(note.event_date)} ({WEEKDAYS_RU[note.event_date.weekday()]})"
-            )
-        if note.event_time is not None:
-            when_parts.append(note.event_time.strftime("%H:%M"))
-        when_label = f" ({', '.join(when_parts)})" if when_parts else ""
-        lines.append(f"- {note.summary}{when_label}")
-    return "\n".join(lines)
-
 
 def _publish_nickname_brief(
     ctx: PipelineContext,
@@ -451,6 +418,26 @@ class NicknameModifier:
             now_utc=now_utc,
             word_ratings=all_word_ratings,
         )
+        selection = await self._run_nickname_subagent(ctx, base_state)
+        ctx.bus.publish(NICKNAME_SELECTIONS, selection)
+        resolved_gender = resolve_word_gender(selection.display_word, space=self._space)
+        if resolved_gender == "unknown":
+            resolved_gender = resolve_word_gender(selection.base_word, space=self._space)
+        _publish_nickname_brief(
+            ctx,
+            modifier_id=self.id,
+            raw_word=selection.display_word,
+            echo_instruction="предложение и один раз естественно перекликнись с ним в тексте",
+            summary_prefix="прозвище",
+            gender=resolved_gender,
+        )
+
+    async def _run_nickname_subagent(
+        self,
+        ctx: PipelineContext,
+        base_state: SamplerState,
+    ) -> NicknameSelection:
+        """Runs the blind shortlist subagent and returns the validated NicknameSelection."""
         already_offered: set[str] = set()
         offered_sources: dict[str, str] = {}
         batches: list[tuple[tuple[str, str], ...]] = []
@@ -553,28 +540,12 @@ class NicknameModifier:
         )
         base_word = result.base_word.strip()
         display_word = result.display_word.strip().lower()
-        word_source = offered_sources[base_word]
-
-        ctx.bus.publish(
-            NICKNAME_SELECTIONS,
-            NicknameSelection(
-                base_word=base_word,
-                display_word=display_word,
-                word_source=word_source,
-                offered_words=tuple(sorted(already_offered)),
-                batches=tuple(batches),
-            ),
-        )
-        resolved_gender = resolve_word_gender(display_word, space=self._space)
-        if resolved_gender == "unknown":
-            resolved_gender = resolve_word_gender(base_word, space=self._space)
-        _publish_nickname_brief(
-            ctx,
-            modifier_id=self.id,
-            raw_word=display_word,
-            echo_instruction="предложение и один раз естественно перекликнись с ним в тексте",
-            summary_prefix="прозвище",
-            gender=resolved_gender,
+        return NicknameSelection(
+            base_word=base_word,
+            display_word=display_word,
+            word_source=offered_sources[base_word],
+            offered_words=tuple(sorted(already_offered)),
+            batches=tuple(batches),
         )
 
     def _publish_selected(
@@ -615,163 +586,3 @@ class NicknameModifier:
             summary_prefix="прозвище",
             gender=resolved_gender,
         )
-
-
-class SavedPlacesModifier:
-    """Loads DB-backed `saved_places` and publishes them into `GEO_TARGETS`."""
-
-    @property
-    def id(self) -> str:
-        return "saved_places"
-
-    @property
-    def title_ru(self) -> str:
-        return "Мои города"
-
-    @property
-    def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (GEO_TARGETS,)
-
-    @property
-    def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return ()
-
-    @property
-    def auto_provide(self) -> bool:
-        return True
-
-    async def run(self, ctx: PipelineContext) -> None:
-        async with ctx.session_factory() as session:
-            repo = SunshineRepository(session)
-            places = await repo.list_places()
-        for place in places:
-            ctx.bus.publish(
-                GEO_TARGETS,
-                GeoTarget(
-                    label=place.name,
-                    lat=place.lat,
-                    lon=place.lon,
-                    query_city=place.query_city,
-                    role="current" if place.is_current else "saved",
-                    source_modifier=self.id,
-                ),
-            )
-
-
-class NotesModifier:
-    """Loads active upcoming reminders from PostgreSQL and publishes a `ComposerBrief`."""
-
-    @property
-    def id(self) -> str:
-        return "notes"
-
-    @property
-    def title_ru(self) -> str:
-        return "Заметки"
-
-    @property
-    def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (COMPOSER_BRIEFS,)
-
-    @property
-    def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return ()
-
-    @property
-    def auto_provide(self) -> bool:
-        return False
-
-    async def run(self, ctx: PipelineContext) -> None:
-        async with ctx.session_factory() as session:
-            repo = SunshineRepository(session)
-            notes = await repo.list_relevant_notes(
-                ref_date=ctx.local_today,
-                horizon_days=2,
-                now_local_time=ctx.reference_local_dt.time(),
-            )
-        if not notes:
-            return
-        ctx.bus.publish(
-            COMPOSER_BRIEFS,
-            ComposerBrief(
-                modifier_id=self.id,
-                heading="Активные заметки и напоминания",
-                body=f"{_NOTES_GUIDANCE}\n\n{_format_notes_brief(notes)}",
-                summary_label=f"заметки ({len(notes)})",
-                priority=_PRIORITY_NOTES,
-            ),
-        )
-
-
-class WeatherModifier:
-    """Consumes `GEO_TARGETS` and publishes equal weather telemetry into `COMPOSER_BRIEFS`."""
-
-    def __init__(
-        self,
-        *,
-        forecast_tomorrow: bool,
-        weather_client: OpenWeatherClient,
-        geo_client: GeoTelemetryClient | None = None,
-        climate_client: ClimateAnomalyClient | None = None,
-    ) -> None:
-        self._forecast_tomorrow = forecast_tomorrow
-        self._weather = weather_client
-        self._geo = geo_client
-        self._climate = climate_client
-
-    @property
-    def id(self) -> str:
-        return "weather_tomorrow" if self._forecast_tomorrow else "weather_today"
-
-    @property
-    def title_ru(self) -> str:
-        return "Погода на завтра" if self._forecast_tomorrow else "Погода сегодня"
-
-    @property
-    def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (WEATHER_REPORTS, COMPOSER_BRIEFS)
-
-    @property
-    def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (GEO_TARGETS,)
-
-    @property
-    def auto_provide(self) -> bool:
-        return False
-
-    async def run(self, ctx: PipelineContext) -> None:
-        targets = ctx.bus.get(GEO_TARGETS)
-        if not targets:
-            return
-
-        weather_ctx = await collect_unified_weather_context(
-            targets=targets,
-            forecast_tomorrow=self._forecast_tomorrow,
-            local_today=ctx.local_today,
-            weather_client=self._weather,
-            geo_client=self._geo,
-            climate_client=self._climate,
-        )
-        climate_ok, total_cities, detail = weather_ctx.describe_for_trace()
-        if total_cities > 0:
-            dedup_labels = ", ".join(city.report.label for city in weather_ctx.all_cities)
-            await ctx.report_progress(f"Телеметрия ({total_cities}): {dedup_labels}")
-            await ctx.report_progress(f"Клим. норма ({climate_ok}/{total_cities}): {detail}")
-
-        reports = tuple(city.report for city in weather_ctx.all_cities)
-        for report in reports:
-            ctx.bus.publish(WEATHER_REPORTS, report)
-
-        prompt_lines = weather_ctx.format_prompt_lines()
-        if prompt_lines:
-            horizon = "Прогноз погоды на завтра" if self._forecast_tomorrow else "Погода на сегодня"
-            ctx.bus.publish(
-                COMPOSER_BRIEFS,
-                ComposerBrief(
-                    modifier_id=self.id,
-                    heading=horizon,
-                    body=_WEATHER_GUIDANCE + "\n" + "\n".join(prompt_lines),
-                    summary_label=f"{self.title_ru} ({total_cities})",
-                    priority=_PRIORITY_WEATHER,
-                ),
-            )

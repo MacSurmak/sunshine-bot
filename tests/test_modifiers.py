@@ -53,6 +53,13 @@ from bot_core.application.pipeline import (
     parse_digest_history,
     run_modifier_dag,
 )
+from bot_core.application.pipeline.modifiers import (
+    EarthNewsModifier,
+    ImmichMemoryModifier,
+    ThisDayInHistoryModifier,
+    WorldCityModifier,
+    cluster_day_stay_points,
+)
 from bot_core.application.pipeline.subagent import SubagentSpec
 from bot_core.application.pipeline.subagent_tools import (
     EarthScienceSubagentOutput,
@@ -60,13 +67,6 @@ from bot_core.application.pipeline.subagent_tools import (
     ImmichMemorySubagentOutput,
     PhotoCaption,
     WorldCitySubagentOutput,
-)
-from bot_core.application.pipeline.thematic_modifiers import (
-    EarthNewsModifier,
-    ImmichMemoryModifier,
-    ThisDayInHistoryModifier,
-    WorldCityModifier,
-    cluster_day_stay_points,
 )
 from bot_core.infrastructure.clients.geo import (
     WorldCity,

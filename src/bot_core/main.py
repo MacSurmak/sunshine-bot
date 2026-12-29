@@ -55,20 +55,18 @@ from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
 from bot_core.application.pinned_nickname import PinnedNicknameStore
-from bot_core.application.pipeline.core_modifiers import (
+from bot_core.application.pipeline.modifiers import (
+    EarthNewsModifier,
+    ImmichMemoryModifier,
     NicknameModifier,
     NotesModifier,
     SavedPlacesModifier,
+    ThisDayInHistoryModifier,
     WeatherModifier,
+    WorldCityModifier,
 )
 from bot_core.application.pipeline.registry import ModifierRegistry
 from bot_core.application.pipeline.subagent import SubagentRunner
-from bot_core.application.pipeline.thematic_modifiers import (
-    EarthNewsModifier,
-    ImmichMemoryModifier,
-    ThisDayInHistoryModifier,
-    WorldCityModifier,
-)
 from bot_core.application.word_ratings import WordEmbedWorker
 from bot_core.bootstrap import (
     build_bot,

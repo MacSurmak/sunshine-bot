@@ -25,16 +25,14 @@ from bot_core.application.pipeline import (
     ModifierRegistry,
     SubagentRunner,
 )
-from bot_core.application.pipeline.core_modifiers import (
+from bot_core.application.pipeline.modifiers import (
+    EarthNewsModifier,
     NotesModifier,
     SavedPlacesModifier,
+    ThisDayInHistoryModifier,
     WeatherModifier,
 )
 from bot_core.application.pipeline.subagent import SubagentError
-from bot_core.application.pipeline.thematic_modifiers import (
-    EarthNewsModifier,
-    ThisDayInHistoryModifier,
-)
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
 from bot_core.domain.formatting import (
