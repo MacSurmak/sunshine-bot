@@ -45,7 +45,6 @@ from bot_core.application.digest_service import (
     DigestDeliveryResult,
     DigestGenerationError,
     DigestService,
-    sanitize_telegram_html,
 )
 from bot_core.application.digest_trace import (
     ProgressCallback,
@@ -81,6 +80,7 @@ from bot_core.application.pipeline.thematic_modifiers import (
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
 from bot_core.domain.sunshine import DigestReaction
+from bot_core.domain.telegram_html import sanitize_telegram_html
 from bot_core.infrastructure.clients.geo import (
     compute_daylight_delta_minutes,
     describe_kp_index,
@@ -125,6 +125,7 @@ from bot_core.presentation.handlers.sunshine import (
 )
 from bot_core.presentation.keyboards.common_kb import main_menu_kb
 from bot_core.presentation.keyboards.sunshine_kb import notes_kb, weather_menu_kb
+from bot_core.presentation.messaging.digest_delivery import TelegramDigestDelivery
 from bot_core.presentation.messaging.screen_manager import Responder, ScreenManager
 from bot_core.presentation.middlewares.callback_ack import InstantCallbackAckMiddleware
 from bot_core.presentation.middlewares.db import HandlerResult, MiddlewareData
@@ -427,7 +428,7 @@ def _build_v3_service(
         session_factory=db_manager.session_factory,
         llm_client=llm_client,
         prompt_loader=prompt_loader,
-        screen_manager=screen_manager,
+        delivery=TelegramDigestDelivery(screen_manager),
         settings=settings,
         registry=registry,
         subagent_runner=_make_mvp_subagent(),

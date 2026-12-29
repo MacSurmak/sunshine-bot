@@ -24,6 +24,7 @@ Extension Point:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Final
 from zoneinfo import ZoneInfo
@@ -77,24 +78,27 @@ _NOTE_TOOLS: Final[tuple[ToolSchema, ...]] = (
 )
 
 
-def parse_iso_date(raw: JsonValue) -> date | None:
-    """Parses an optional ISO-8601 date string (`YYYY-MM-DD`) into `date`."""
-    if not isinstance(raw, str) or not raw.strip():
+def _parse_iso_value[T](raw: JsonValue, parser: Callable[[str], T]) -> T | None:
+    """Parses a non-empty JSON string with an ISO-8601 stdlib parser, returning `None` on mismatch."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
         return None
     try:
-        return date.fromisoformat(raw.strip())
+        return parser(cleaned)
     except ValueError:
         return None
+
+
+def parse_iso_date(raw: JsonValue) -> date | None:
+    """Parses an optional ISO-8601 date string (`YYYY-MM-DD`) into `date`."""
+    return _parse_iso_value(raw, date.fromisoformat)
 
 
 def parse_iso_time(raw: JsonValue) -> time | None:
     """Parses an optional ISO-8601 time string (`HH:MM` or `HH:MM:SS`) into `time`."""
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        return time.fromisoformat(raw.strip())
-    except ValueError:
-        return None
+    return _parse_iso_value(raw, time.fromisoformat)
 
 
 def compute_note_expires_at(

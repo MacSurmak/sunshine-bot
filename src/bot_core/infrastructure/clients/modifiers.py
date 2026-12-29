@@ -38,6 +38,7 @@ import httpx
 from loguru import logger
 
 from bot_core.domain.formatting import JsonValue, format_temp_c
+from bot_core.infrastructure.clients._http import get_with_transient_retry
 
 _OPEN_METEO_ARCHIVE_URL: Final[str] = "https://archive-api.open-meteo.com/v1/archive"
 _CLIMATE_START_YEAR: Final[int] = 1991
@@ -135,46 +136,28 @@ class ClimateAnomalyClient:
         params: dict[str, str | float],
         log_context: str,
     ) -> httpx.Response | None:
-        """Executes a semaphore-guarded GET to Open-Meteo Archive with 1 retry on transient error."""
-        response: httpx.Response | None = None
+        """Executes a semaphore-guarded GET to Open-Meteo Archive with transient retry."""
         async with self._semaphore:
-            for attempt in range(1, _CLIMATE_MAX_ATTEMPTS + 1):
-                try:
-                    response = await self._http.get(
-                        _OPEN_METEO_ARCHIVE_URL,
-                        params=params,
-                        timeout=self._timeout_sec,
-                    )
-                    break
-                except (httpx.TimeoutException, httpx.ConnectError) as exc:
-                    if attempt < _CLIMATE_MAX_ATTEMPTS:
-                        logger.warning(
-                            "Open-Meteo {} timeout/connect error (attempt {}/{}): {}",
-                            log_context,
-                            attempt,
-                            _CLIMATE_MAX_ATTEMPTS,
-                            type(exc).__name__,
-                        )
-                        await asyncio.sleep(_CLIMATE_RETRY_BACKOFF_SEC)
-                        continue
-                    logger.warning(
-                        "Open-Meteo {} fetch failed: {}: {}",
-                        log_context,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return None
-                except httpx.HTTPError as exc:
-                    logger.warning(
-                        "Open-Meteo {} fetch failed: {}: {}",
-                        log_context,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return None
+            try:
+                response = await get_with_transient_retry(
+                    self._http,
+                    _OPEN_METEO_ARCHIVE_URL,
+                    params=params,
+                    timeout_sec=self._timeout_sec,
+                    max_attempts=_CLIMATE_MAX_ATTEMPTS,
+                    base_delay_sec=_CLIMATE_RETRY_BACKOFF_SEC,
+                    service_label=f"Open-Meteo {log_context}",
+                    linear_backoff=False,
+                )
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "Open-Meteo {} fetch failed: {}: {}",
+                    log_context,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
 
-        if response is None:
-            return None
         if response.status_code != HTTPStatus.OK:
             logger.warning("Open-Meteo {} returned HTTP {}", log_context, response.status_code)
             return None

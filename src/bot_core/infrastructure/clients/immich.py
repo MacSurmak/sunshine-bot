@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import io
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from http import HTTPStatus
@@ -96,13 +97,21 @@ def _parse_iso_datetime(raw: JsonValue) -> datetime | None:
         return None
 
 
-def _first_iso_datetime(*values: JsonValue) -> datetime | None:
-    """Returns the first valid ISO timestamp with time component from candidate fields."""
+def _first_parsed[T](
+    values: tuple[JsonValue, ...],
+    parser: Callable[[JsonValue], T | None],
+) -> T | None:
+    """Returns the first non-None result of applying `parser` across candidate JSON values."""
     for value in values:
-        parsed = _parse_iso_datetime(value)
+        parsed = parser(value)
         if parsed is not None:
             return parsed
     return None
+
+
+def _first_iso_datetime(*values: JsonValue) -> datetime | None:
+    """Returns the first valid ISO timestamp with time component from candidate fields."""
+    return _first_parsed(values, _parse_iso_datetime)
 
 
 def _parse_iso_date(raw: JsonValue) -> date | None:
@@ -123,11 +132,7 @@ def _parse_iso_date(raw: JsonValue) -> date | None:
 
 def _first_iso_date(*values: JsonValue) -> date | None:
     """Returns the first valid ISO calendar date from candidate metadata fields."""
-    for value in values:
-        parsed = _parse_iso_date(value)
-        if parsed is not None:
-            return parsed
-    return None
+    return _first_parsed(values, _parse_iso_date)
 
 
 def _parse_float(raw: JsonValue) -> float | None:

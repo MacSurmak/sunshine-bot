@@ -5,6 +5,7 @@ lint:
 
 typecheck:
 	mypy src tests
+	pyright src
 
 test:
 	pytest

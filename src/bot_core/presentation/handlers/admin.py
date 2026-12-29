@@ -337,17 +337,16 @@ async def cb_user_card(
     )
 
 
-@router.callback_query(AdminCb.filter(F.action == "toggle_ban"))
-async def cb_toggle_ban(
-    callback: CallbackQuery,
+async def _toggle_user_flag(
     callback_data: AdminCb,
     *,
     session: AsyncSession,
     settings: Settings,
     user: User,
     responder: Responder,
+    field_name: str,
 ) -> None:
-    """Toggles hard ban (`is_banned`) for the target user across all auth modes."""
+    """Toggles `is_banned` or `is_authorized` for a non-admin user and re-renders their card."""
     repo = UserRepository(session)
     target = await repo.get_by_telegram_id(callback_data.target_id)
     if target is None or target.is_admin:
@@ -359,20 +358,26 @@ async def cb_toggle_ban(
         )
         return
 
-    new_ban = not target.is_banned
-    await repo.set_banned(target.telegram_id, is_banned=new_ban)
-    target.is_banned = new_ban
+    if field_name == "is_banned":
+        new_val = not target.is_banned
+        await repo.set_banned(target.telegram_id, is_banned=new_val)
+        target.is_banned = new_val
+        status_label = (
+            responder.l10n.admin.status_banned if new_val else responder.l10n.admin.status_unbanned
+        )
+        notice_tpl = responder.l10n.admin.user_ban_updated
+    else:
+        new_val = not target.is_authorized
+        await repo.set_authorized(target.telegram_id, is_authorized=new_val)
+        target.is_authorized = new_val
+        status_label = (
+            responder.l10n.admin.status_active if new_val else responder.l10n.admin.status_blocked
+        )
+        notice_tpl = responder.l10n.admin.user_toggled
+
     await session.commit()
-    logger.info("Admin {} set is_banned={} for user {}", user.telegram_id, new_ban, target.telegram_id)
-    status_label = (
-        responder.l10n.admin.status_banned
-        if new_ban
-        else responder.l10n.admin.status_unbanned
-    )
-    notice = responder.l10n.admin.user_ban_updated.format(
-        target_id=target.telegram_id,
-        status=status_label,
-    )
+    logger.info("Admin {} set {}={} for user {}", user.telegram_id, field_name, new_val, target.telegram_id)
+    notice = notice_tpl.format(target_id=target.telegram_id, status=status_label)
     await _render_user_card(
         target=target,
         admin_user=user,
@@ -380,6 +385,28 @@ async def cb_toggle_ban(
         responder=responder,
         page=callback_data.page,
         notice=notice,
+    )
+
+
+@router.callback_query(AdminCb.filter(F.action == "toggle_ban"))
+async def cb_toggle_ban(
+    callback: CallbackQuery,
+    callback_data: AdminCb,
+    *,
+    session: AsyncSession,
+    settings: Settings,
+    user: User,
+    responder: Responder,
+) -> None:
+    """Toggles hard ban (`is_banned`) for the target user across all auth modes."""
+    _ = callback
+    await _toggle_user_flag(
+        callback_data,
+        session=session,
+        settings=settings,
+        user=user,
+        responder=responder,
+        field_name="is_banned",
     )
 
 
@@ -394,38 +421,14 @@ async def cb_toggle_user(
     responder: Responder,
 ) -> None:
     """Toggles `is_authorized` for the selected user and refreshes their card."""
-    repo = UserRepository(session)
-    target = await repo.get_by_telegram_id(callback_data.target_id)
-    if target is None or target.is_admin:
-        await _render_users_page(
-            session=session,
-            settings=settings,
-            responder=responder,
-            page=callback_data.page,
-        )
-        return
-
-    new_status = not target.is_authorized
-    await repo.set_authorized(target.telegram_id, is_authorized=new_status)
-    target.is_authorized = new_status
-    await session.commit()
-    logger.info("Admin {} set is_authorized={} for user {}", user.telegram_id, new_status, target.telegram_id)
-    status_label = (
-        responder.l10n.admin.status_active
-        if new_status
-        else responder.l10n.admin.status_blocked
-    )
-    notice = responder.l10n.admin.user_toggled.format(
-        target_id=target.telegram_id,
-        status=status_label,
-    )
-    await _render_user_card(
-        target=target,
-        admin_user=user,
+    _ = callback
+    await _toggle_user_flag(
+        callback_data,
+        session=session,
         settings=settings,
+        user=user,
         responder=responder,
-        page=callback_data.page,
-        notice=notice,
+        field_name="is_authorized",
     )
 
 

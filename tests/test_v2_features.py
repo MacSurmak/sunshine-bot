@@ -68,6 +68,7 @@ from bot_core.infrastructure.nicknames.sampler import (
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import LexiconRegistry
+from bot_core.presentation.messaging.digest_delivery import TelegramDigestDelivery
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 
@@ -351,7 +352,7 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
         session_factory=db_manager.session_factory,
         llm_client=mock_llm,
         prompt_loader=prompt_loader,
-        screen_manager=mock_screen,
+        delivery=TelegramDigestDelivery(mock_screen),
         settings=test_settings,
         registry=registry,
         subagent_runner=MagicMock(

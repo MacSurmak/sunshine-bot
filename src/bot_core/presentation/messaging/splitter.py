@@ -22,11 +22,10 @@ from __future__ import annotations
 from html.parser import HTMLParser
 from typing import Final
 
+from bot_core.domain.telegram_html import TELEGRAM_SUPPORTED_HTML_TAGS
+
 TELEGRAM_MAX_MESSAGE_LEN: Final[int] = 4096
 _DEFAULT_SAFE_CHUNK_LEN: Final[int] = 3900
-_SUPPORTED_TAGS: Final[frozenset[str]] = frozenset(
-    {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "blockquote", "tg-spoiler", "a"}
-)
 
 
 class _TagStackTracker(HTMLParser):
@@ -37,7 +36,7 @@ class _TagStackTracker(HTMLParser):
         self.open_tags: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag not in _SUPPORTED_TAGS:
+        if tag not in TELEGRAM_SUPPORTED_HTML_TAGS:
             return
         if attrs:
             rendered = " ".join(

@@ -70,8 +70,14 @@ from bot_core.application.pipeline.thematic_modifiers import (
     WorldCityModifier,
 )
 from bot_core.application.word_ratings import WordEmbedWorker
-from bot_core.bootstrap import build_bot, resolve_locales_dir, resolve_prompts_dir
-from bot_core.config.settings import Settings, load_settings
+from bot_core.bootstrap import (
+    build_bot,
+    build_http_client,
+    resolve_locales_dir,
+    resolve_prompts_dir,
+    run_cli_entrypoint,
+)
+from bot_core.config.settings import Settings
 from bot_core.domain.exceptions import StartupValidationError
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.geo import (
@@ -104,6 +110,7 @@ from bot_core.logging_setup import configure_logging
 from bot_core.presentation.handlers import build_root_router
 from bot_core.presentation.handlers.sunshine import router as sunshine_router
 from bot_core.presentation.keyboards.commands import set_bot_commands
+from bot_core.presentation.messaging.digest_delivery import TelegramDigestDelivery
 from bot_core.presentation.messaging.screen_manager import ScreenManager
 from bot_core.presentation.middlewares import (
     AuthMiddleware,
@@ -358,7 +365,7 @@ def _build_sunshine_bundle(
         session_factory=session_factory,
         llm_client=llm_client,
         prompt_loader=prompt_loader,
-        screen_manager=screen_manager,
+        delivery=TelegramDigestDelivery(screen_manager),
         settings=settings,
         registry=registry,
         subagent_runner=subagent_runner,
@@ -632,10 +639,7 @@ async def run_bot(settings: Settings) -> None:
         settings.secrets.redis_url.get_secret_value(),
         settings.redis,
     )
-    http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(15.0, connect=5.0),
-        follow_redirects=True,
-    )
+    http_client = build_http_client()
 
     await db_manager.verify_connectivity()
     await redis_manager.verify_connectivity()
@@ -766,14 +770,9 @@ async def run_bot(settings: Settings) -> None:
 
 def main() -> None:
     """CLI entrypoint with fail-fast startup error reporting."""
-    try:
-        settings = load_settings()
-        asyncio.run(run_bot(settings))
-    except StartupValidationError as exc:
-        logger.critical("Startup validation failed: {}", exc)
-        sys.exit(1)
-    except KeyboardInterrupt:
-        logger.info("Stopped via KeyboardInterrupt")
+    exit_code = run_cli_entrypoint(run_bot, component_label="Bot")
+    if exit_code != 0:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

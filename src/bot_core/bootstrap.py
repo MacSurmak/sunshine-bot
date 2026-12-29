@@ -19,15 +19,20 @@ Extension Point:
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+import httpx
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
+from loguru import logger
 
-from bot_core.config.settings import Settings
+from bot_core.config.settings import Settings, load_settings
+from bot_core.domain.exceptions import StartupValidationError
 
 
 def resolve_project_subdir(dirname: str) -> Path:
@@ -59,3 +64,28 @@ def build_bot(settings: Settings) -> Bot:
         )
         return Bot(token=token, session=session, default=defaults)
     return Bot(token=token, default=defaults)
+
+
+def build_http_client(*, timeout_sec: float = 15.0, connect_sec: float = 5.0) -> httpx.AsyncClient:
+    """Creates the shared outbound `httpx.AsyncClient` with standard timeouts and redirects."""
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout_sec, connect=connect_sec),
+        follow_redirects=True,
+    )
+
+
+def run_cli_entrypoint(
+    runner: Callable[[Settings], Awaitable[None]],
+    *,
+    component_label: str,
+) -> int:
+    """Runs an async service entrypoint and returns a process exit code (`0` or `1`)."""
+    try:
+        settings = load_settings()
+        asyncio.run(runner(settings))
+    except StartupValidationError as exc:
+        logger.critical("{} startup validation failed: {}", component_label, exc)
+        return 1
+    except KeyboardInterrupt:
+        logger.info("{} stopped via KeyboardInterrupt", component_label)
+    return 0

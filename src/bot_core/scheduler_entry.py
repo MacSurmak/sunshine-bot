@@ -24,12 +24,10 @@ import asyncio
 import signal
 import sys
 
-import httpx
 from loguru import logger
 
-from bot_core.bootstrap import build_bot, resolve_locales_dir
-from bot_core.config.settings import Settings, load_settings
-from bot_core.domain.exceptions import StartupValidationError
+from bot_core.bootstrap import build_bot, build_http_client, resolve_locales_dir, run_cli_entrypoint
+from bot_core.config.settings import Settings
 from bot_core.infrastructure.crypto.fernet import FernetVault
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.redis.client import RedisManager
@@ -61,10 +59,7 @@ async def run_scheduler(settings: Settings) -> None:
         settings.secrets.redis_url.get_secret_value(),
         settings.redis,
     )
-    http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(15.0, connect=5.0),
-        follow_redirects=True,
-    )
+    http_client = build_http_client()
     await db_manager.verify_connectivity()
     await redis_manager.verify_connectivity()
 
@@ -102,14 +97,9 @@ async def run_scheduler(settings: Settings) -> None:
 
 def main() -> None:
     """CLI entrypoint for standalone scheduler worker."""
-    try:
-        settings = load_settings()
-        asyncio.run(run_scheduler(settings))
-    except StartupValidationError as exc:
-        logger.critical("Scheduler startup validation failed: {}", exc)
-        sys.exit(1)
-    except KeyboardInterrupt:
-        logger.info("Scheduler stopped via KeyboardInterrupt")
+    exit_code = run_cli_entrypoint(run_scheduler, component_label="Scheduler")
+    if exit_code != 0:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

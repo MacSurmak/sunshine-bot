@@ -29,5 +29,8 @@ jobs:
       - name: Mypy strict type check
         run: .venv/bin/mypy src tests
 
+      - name: Pyright strict type check
+        run: .venv/bin/pyright src
+
       - name: Pytest with coverage
         run: .venv/bin/pytest --cov=bot_core --cov-report=term-missing

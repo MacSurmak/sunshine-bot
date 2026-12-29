@@ -31,7 +31,7 @@ Dependencies:
     typing, aiogram.types, loguru, sqlalchemy.ext.asyncio,
     bot_core.application.digest_trace, bot_core.application.pipeline.*,
     bot_core.config.settings, bot_core.domain.*, bot_core.infrastructure.*,
-    bot_core.presentation.*.
+    bot_core.domain.telegram_html.
 
 Extension Point:
     Register new `ModifierAdapter` plugins in `ModifierRegistry` and reference
@@ -40,16 +40,13 @@ Extension Point:
 
 from __future__ import annotations
 
-import html
 import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from html.parser import HTMLParser
-from types import MappingProxyType
-from typing import Final
+from typing import Final, Protocol
 
 from aiogram.types import InputRichMessage
 from loguru import logger
@@ -59,7 +56,6 @@ from bot_core.application.daily_planner import PlannedDigest, build_daily_plan
 from bot_core.application.digest_trace import (
     DigestTraceRecorder,
     TraceSnapshot,
-    format_admin_trace_html,
 )
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
@@ -84,6 +80,7 @@ from bot_core.application.pipeline.subagent import SubagentRunner
 from bot_core.config.settings import ModifierPlacement, Settings
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import JsonValue, format_russian_date
+from bot_core.domain.telegram_html import sanitize_telegram_html
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
     LlmClientError,
@@ -96,23 +93,50 @@ from bot_core.infrastructure.clients.llm import (
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.db.repos.user_repo import UserRepository
 from bot_core.infrastructure.prompts.loader import PromptLoader, PromptLoadError
-from bot_core.presentation.keyboards.sunshine_kb import (
-    digest_reaction_kb,
-    plain_digest_kb,
-    test_digest_result_kb,
-)
-from bot_core.presentation.messaging.screen_manager import ScreenManager
 
 _COMPOSER_PROMPT_NAME: Final[str] = "composer"
-_TRANSIENT_LLM_RETRIES: Final[int] = 1
 _MIN_DIGEST_TEXT_CHARS: Final[int] = 60
 
-_ALLOWED_HTML_TAGS: Final[frozenset[str]] = frozenset({"b", "i", "u", "s", "code", "tg-spoiler"})
-_TAG_ALIASES: Final[MappingProxyType[str, str]] = MappingProxyType(
-    {"strong": "b", "em": "i", "strike": "s", "del": "s"}
-)
-_SELF_CLOSING_BREAKS: Final[frozenset[str]] = frozenset({"br", "hr"})
-_BLOCK_BREAK_TAGS: Final[frozenset[str]] = frozenset({"p", "div"})
+
+class DigestDeliveryPort(Protocol):
+    """Presentation-layer delivery port keeping `DigestService` free of UI imports."""
+
+    async def send_prod_digest(
+        self,
+        *,
+        chat_id: int,
+        lang: str,
+        digest_id: int,
+        rich_message: InputRichMessage,
+        has_word: bool,
+        is_admin: bool,
+    ) -> int | None:
+        """Sends a production digest and returns the Telegram message ID if delivered."""
+
+    async def send_test_digest(
+        self,
+        *,
+        chat_id: int,
+        lang: str,
+        rich_message: InputRichMessage,
+    ) -> None:
+        """Sends a dry-run test digest to an admin chat."""
+
+    async def send_admin_trace(
+        self,
+        *,
+        chat_id: int,
+        lang: str,
+        slot_label: str,
+        is_test: bool,
+        base_word: str,
+        display_word: str,
+        word_source: str,
+        trace: TraceSnapshot,
+        slot_time_label: str,
+    ) -> None:
+        """Sends the formatted diagnostic trace to an admin chat."""
+
 
 _SUBMIT_DIGEST_TOOL_NAME: Final[str] = "submit_digest"
 
@@ -222,12 +246,6 @@ class _GeneratedDigest:
     slot_time_label: str
 
 
-_CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\s*```(?:html|markdown|text)?\s*\n?(.*?)\n?```\s*$",
-    re.DOTALL | re.IGNORECASE,
-)
-_MARKDOWN_BOLD_RE: Final[re.Pattern[str]] = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
-_RAG_CITATION_RE: Final[re.Pattern[str]] = re.compile(r"(?<!\[)\s*\[\d+(?:\s*,\s*\d+)*\](?!\])")
 _FIRST_PERSON_FEMININE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:"
     r"\bя\s+(?:тут\s+|сегодня\s+|вчера\s+|уже\s+|ещё\s+|еще\s+|тоже\s+|сама\s+|просто\s+|недавно\s+|только\s+что\s+)?"
@@ -238,73 +256,6 @@ _FIRST_PERSON_FEMININE_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
-
-class _TelegramHtmlSanitizer(HTMLParser):
-    """Strips unsupported HTML tags while preserving safe inline Telegram formatting."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
-        self._parts: list[str] = []
-        self._stack: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        normalized = _TAG_ALIASES.get(tag.lower(), tag.lower())
-        if normalized in _SELF_CLOSING_BREAKS:
-            self._parts.append("\n")
-        elif normalized == "a":
-            href = ""
-            for key, val in attrs:
-                if key.lower() == "href" and val is not None:
-                    href = val.strip()
-                    break
-            if href.startswith(("http://", "https://")):
-                self._stack.append("a")
-                self._parts.append(f'<a href="{html.escape(href, quote=True)}">')
-        elif normalized in _ALLOWED_HTML_TAGS:
-            self._stack.append(normalized)
-            self._parts.append(f"<{normalized}>")
-
-    def handle_endtag(self, tag: str) -> None:
-        normalized = _TAG_ALIASES.get(tag.lower(), tag.lower())
-        if normalized in _BLOCK_BREAK_TAGS:
-            self._parts.append("\n")
-        elif normalized in self._stack:
-            while self._stack:
-                top = self._stack.pop()
-                self._parts.append(f"</{top}>")
-                if top == normalized:
-                    break
-
-    def handle_data(self, data: str) -> None:
-        self._parts.append(html.escape(data, quote=False))
-
-    def handle_entityref(self, name: str) -> None:
-        self._parts.append(f"&{name};")
-
-    def handle_charref(self, name: str) -> None:
-        self._parts.append(f"&#{name};")
-
-    def finish(self) -> str:
-        while self._stack:
-            self._parts.append(f"</{self._stack.pop()}>")
-        return "".join(self._parts).strip()
-
-
-def sanitize_telegram_html(raw_text: str) -> str:
-    """Normalizes LLM-emitted HTML into clean inline Telegram HTML."""
-    text = raw_text.strip()
-    fence_match = _CODE_FENCE_RE.match(text)
-    if fence_match is not None:
-        text = fence_match.group(1)
-    text = _MARKDOWN_BOLD_RE.sub(r"<b>\1</b>", text)
-    text = _RAG_CITATION_RE.sub("", text)
-    parser = _TelegramHtmlSanitizer()
-    parser.feed(text)
-    parser.close()
-    cleaned = parser.finish()
-    while "\n\n\n" in cleaned:
-        cleaned = cleaned.replace("\n\n\n", "\n\n")
-    return cleaned
 
 
 def _format_composer_user_prompt(
@@ -443,7 +394,7 @@ class DigestService:
         session_factory: async_sessionmaker[AsyncSession],
         llm_client: OpenWebUiClient,
         prompt_loader: PromptLoader,
-        screen_manager: ScreenManager,
+        delivery: DigestDeliveryPort,
         settings: Settings,
         registry: ModifierRegistry,
         subagent_runner: SubagentRunner,
@@ -451,7 +402,7 @@ class DigestService:
         self._session_factory = session_factory
         self._llm = llm_client
         self._prompts = prompt_loader
-        self._screen_manager = screen_manager
+        self._delivery = delivery
         self._settings = settings
         self._registry = registry
         self._subagent = subagent_runner
@@ -501,27 +452,23 @@ class DigestService:
         history = parse_digest_history([item.weather_json for item in recent_digests])
         return history.recent_modifier_sets
 
-    async def _complete_with_retry(
+    async def _complete_composer(
         self,
         messages: list[ChatMessage],
         *,
         tools: Sequence[ToolSchema],
         on_llm_call: Callable[[], None] | None = None,
     ) -> LlmResponse:
-        last_error: LlmClientError | None = None
-        for attempt in range(_TRANSIENT_LLM_RETRIES + 1):
-            try:
-                if on_llm_call is not None:
-                    on_llm_call()
-                return await self._llm.complete(
-                    messages,
-                    tools=tools,
-                )
-            except LlmClientError as exc:
-                last_error = exc
-                logger.warning("Composer LLM attempt {} failed: {}", attempt + 1, exc)
-        msg = f"Composer LLM failed after retries: {last_error}"
-        raise DigestGenerationError(msg) from last_error
+        try:
+            if on_llm_call is not None:
+                on_llm_call()
+            return await self._llm.complete(
+                messages,
+                tools=tools,
+            )
+        except LlmClientError as exc:
+            msg = f"Composer LLM failed: {exc}"
+            raise DigestGenerationError(msg) from exc
 
     async def _load_composer_prompt(self) -> str:
         try:
@@ -554,7 +501,7 @@ class DigestService:
 
         for step in range(1, max_steps + 1):
             await _notify(f"Композитор (шаг {step}): запрос к LLM…")
-            response = await self._complete_with_retry(
+            response = await self._complete_composer(
                 messages,
                 tools=tools,
                 on_llm_call=trace.record_llm_call,
@@ -712,22 +659,15 @@ class DigestService:
         digest_id: int,
         generated: _GeneratedDigest,
     ) -> None:
-        l10n = self._screen_manager.lexicon_for(recipient.lang)
-        reply_markup = (
-            digest_reaction_kb(
-                l10n,
-                digest_id=digest_id,
-                is_admin=recipient.is_admin,
-            )
-            if generated.base_word
-            else plain_digest_kb(l10n, is_admin=recipient.is_admin)
-        )
-        sent = await self._screen_manager.send_rich_notice(
+        message_id = await self._delivery.send_prod_digest(
             chat_id=recipient.telegram_id,
+            lang=recipient.lang,
+            digest_id=digest_id,
             rich_message=generated.rich_message,
-            reply_markup=reply_markup,
+            has_word=bool(generated.base_word),
+            is_admin=recipient.is_admin,
         )
-        if sent is None:
+        if message_id is None:
             logger.warning("Rich digest delivery skipped/blocked for chat {}", recipient.telegram_id)
             return
 
@@ -736,7 +676,7 @@ class DigestService:
             await repo.record_delivery(
                 digest_id=digest_id,
                 chat_id=recipient.telegram_id,
-                message_id=sent.message_id,
+                message_id=message_id,
                 is_admin=recipient.is_admin,
                 lang=recipient.lang,
             )
@@ -750,9 +690,9 @@ class DigestService:
         generated: _GeneratedDigest,
         is_test: bool,
     ) -> None:
-        l10n = self._screen_manager.lexicon_for(lang)
-        trace_html = format_admin_trace_html(
-            l10n=l10n,
+        await self._delivery.send_admin_trace(
+            chat_id=admin_telegram_id,
+            lang=lang,
             slot_label=generated.slot_label,
             is_test=is_test,
             base_word=generated.base_word,
@@ -760,10 +700,6 @@ class DigestService:
             word_source=generated.word_source,
             trace=generated.trace,
             slot_time_label=generated.slot_time_label,
-        )
-        await self._screen_manager.send_notice(
-            chat_id=admin_telegram_id,
-            text=trace_html,
         )
 
     async def generate_test_digest(
@@ -793,11 +729,10 @@ class DigestService:
             admin_user = await user_repo.get_by_telegram_id(admin_telegram_id)
             lang = admin_user.lang if admin_user is not None else self._settings.telegram.default_language
 
-        l10n = self._screen_manager.lexicon_for(lang)
-        await self._screen_manager.send_rich_notice(
+        await self._delivery.send_test_digest(
             chat_id=admin_telegram_id,
+            lang=lang,
             rich_message=generated.rich_message,
-            reply_markup=test_digest_result_kb(l10n),
         )
         return DigestDeliveryResult(
             digest_id=None,
