@@ -38,7 +38,7 @@ from pydantic import BaseModel, Field, ValidationError
 from bot_core.application.daily_planner import (
     DailyPlanStore,
     build_daily_plan,
-    effective_weight,
+    effective_probability,
 )
 from bot_core.application.digest_service import (
     DigestGenerationError,
@@ -1199,7 +1199,7 @@ def _make_tiny_space(*, npz_path: Path | None = None) -> NicknameSpace:
 
 
 def test_slotless_daily_planner_guarantees_and_spacing() -> None:
-    """Slotless daily planner guarantees first-message required modifiers, spacing, and slot_cost."""
+    """Slotless daily planner guarantees first-message required modifiers, spacing, and slot weight."""
     tools = build_composer_tools()
     assert len(tools) == 1
     fn = tools[0]["function"]
@@ -1212,13 +1212,13 @@ def test_slotless_daily_planner_guarantees_and_spacing() -> None:
         min_gap_minutes=90,
         modifiers_per_message="1-2",
         modifiers={
-            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, weight=0),
             "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True),
-            "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, weight=2.0),
-            "notes": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=2.5, max_per_day=1),
-            "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=2.0, max_per_day=1),
-            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.5, max_per_day=1),
-            "earth_news": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.0, max_per_day=1),
+            "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, probability=0.7),
+            "notes": DigestModifierPolicy(placement=ModifierPlacement.ANY, probability=0.9, max_per_day=1),
+            "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, probability=0.7, max_per_day=1),
+            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, probability=0.5, max_per_day=1),
+            "earth_news": DigestModifierPolicy(placement=ModifierPlacement.ANY, probability=0.35, max_per_day=1),
         },
         space_path="data/nicknames_space.npz",
         taste_count=15,
@@ -1262,10 +1262,10 @@ async def test_daily_plan_store_persistence_and_reroll() -> None:
         min_gap_minutes=90,
         modifiers_per_message="1-2",
         modifiers={
-            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, weight=0),
             "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True),
-            "notes": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=2.0),
-            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.5),
+            "notes": DigestModifierPolicy(placement=ModifierPlacement.ANY, probability=0.7),
+            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, probability=0.5),
         },
         space_path="data/nicknames_space.npz",
         taste_count=15,
@@ -1571,7 +1571,7 @@ def test_daily_planner_first_and_last_placement_places_notes_in_both_edge_slots(
         edge_jitter_minutes=30,
         modifiers_per_message="1-2",
         modifiers={
-            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, weight=0),
             "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True),
             "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, required=True),
             "notes": DigestModifierPolicy(
@@ -1579,8 +1579,8 @@ def test_daily_planner_first_and_last_placement_places_notes_in_both_edge_slots(
                 required=True,
                 max_per_day=2,
             ),
-            "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.0),
-            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.0),
+            "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, probability=0.35),
+            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, probability=0.35),
         },
         space_path="data/nicknames_space.npz",
         taste_count=15,
@@ -1640,14 +1640,14 @@ def test_daily_planner_prevents_empty_slots_and_caps_by_content_capacity() -> No
         edge_jitter_minutes=30,
         modifiers_per_message="1-2",
         modifiers={
-            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
-            "notes": DigestModifierPolicy(placement=ModifierPlacement.FIRST_AND_LAST, required=True, max_per_day=2, slot_cost=0),
-            "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, slot_cost=1),
-            "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, required=True, slot_cost=1),
-            "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, slot_cost=1),
-            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, slot_cost=1),
-            "earth_news": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, slot_cost=1),
-            "this_day_in_history": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, slot_cost=1),
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, weight=0),
+            "notes": DigestModifierPolicy(placement=ModifierPlacement.FIRST_AND_LAST, required=True, max_per_day=2, weight=0),
+            "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, weight=1),
+            "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, required=True, weight=1),
+            "immich_memory": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, weight=1),
+            "world_city": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, weight=1),
+            "earth_news": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, weight=1),
+            "this_day_in_history": DigestModifierPolicy(placement=ModifierPlacement.ANY, max_per_day=1, weight=1),
         },
         space_path="data/nicknames_space.npz",
         taste_count=15,
@@ -1664,8 +1664,8 @@ def test_daily_planner_prevents_empty_slots_and_caps_by_content_capacity() -> No
         )
         assert len(plan.entries) == 6
         for entry in plan.entries:
-            slot_cost = sum(full_settings.modifiers[m].slot_cost for m in entry.modifier_ids)
-            assert slot_cost >= 1, f"Empty content slot detected: {entry.modifier_ids}"
+            slot_weight = sum(full_settings.modifiers[m].weight for m in entry.modifier_ids)
+            assert slot_weight >= 1, f"Empty content slot detected: {entry.modifier_ids}"
 
     # When only 2 optional modifiers are registered, count is capped at 1 (first) + 1 (last) + 2 = 4.
     small_reg = frozenset(
@@ -2167,27 +2167,26 @@ async def test_pinned_nickname_store_scans_beyond_7_days_and_prunes_stale_date_k
     assert await store.get_summary(today) == {}
 
 
-def test_daily_planner_exponential_renewal_weight_exact_formula() -> None:
-    """Recency weight follows exact parameter-free exponential renewal `w_m * (1 - exp(-p_m * d))`."""
-    policy = DigestModifierPolicy(weight=2.0)
-    total_w = 5.0
-    rate = 2.0 / 5.0
+def test_daily_planner_exponential_renewal_probability_exact_formula() -> None:
+    """Effective probability follows exact parameter-free `p_m * (1 - exp(-p_m * d_m))`; weight stays constant."""
+    policy = DigestModifierPolicy(weight=2, probability=0.6)
+    p = 0.6
 
-    assert effective_weight("immich_memory", policy, total_optional_weight=total_w, recent_sets=()) == pytest.approx(2.0)
-    w_d1 = effective_weight("immich_memory", policy, total_optional_weight=total_w, recent_sets=(frozenset({"immich_memory"}),))
-    w_d2 = effective_weight(
+    assert policy.weight == 2
+    assert effective_probability("immich_memory", policy, recent_sets=()) == pytest.approx(p)
+    p_d1 = effective_probability("immich_memory", policy, recent_sets=(frozenset({"immich_memory"}),))
+    p_d2 = effective_probability(
         "immich_memory",
         policy,
-        total_optional_weight=total_w,
         recent_sets=(frozenset({"world_city"}), frozenset({"immich_memory"})),
     )
-    assert w_d1 == pytest.approx(2.0 * (1.0 - math.exp(-rate * 1)))
-    assert w_d2 == pytest.approx(2.0 * (1.0 - math.exp(-rate * 2)))
-    assert 0.0 < w_d1 < w_d2 < 2.0
+    assert p_d1 == pytest.approx(p * (1.0 - math.exp(-p * 1)))
+    assert p_d2 == pytest.approx(p * (1.0 - math.exp(-p * 2)))
+    assert 0.0 < p_d1 < p_d2 < p
 
 
-def test_daily_planner_probability_and_slot_cost_budget() -> None:
-    """Bernoulli probability gates optional eligibility while slot_cost caps per-slot heaviness."""
+def test_daily_planner_weight_budget_and_probability_separation() -> None:
+    """Constant integer `weight` caps per-slot heaviness while `probability` drives selection."""
     settings = DigestSettings(
         window="09:00-22:00",
         daily_count="2",
@@ -2195,9 +2194,9 @@ def test_daily_planner_probability_and_slot_cost_budget() -> None:
         edge_jitter_minutes=0,
         modifiers_per_message="3",
         modifiers={
-            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
-            "heavy": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=5.0, probability=1.0, slot_cost=3, max_per_day=2),
-            "tiny": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.0, probability=0.000001, slot_cost=1, max_per_day=2),
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, weight=0),
+            "heavy": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=3, probability=1.0, max_per_day=2),
+            "light": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1, probability=0.2, max_per_day=2),
         },
         space_path="data/nicknames_space.npz",
         taste_count=5,
@@ -2208,12 +2207,12 @@ def test_daily_planner_probability_and_slot_cost_budget() -> None:
         plan_date=date(2026, 12, 29),
         tz=ZoneInfo("Europe/Moscow"),
         settings=settings,
-        registered_ids=frozenset({"nickname", "heavy", "tiny"}),
+        registered_ids=frozenset({"nickname", "heavy", "light"}),
     )
     assert len(plan.entries) == 2
     for entry in plan.entries:
-        total_cost = sum(settings.modifiers[m].slot_cost for m in entry.modifier_ids)
-        assert total_cost <= 3
+        total_weight = sum(settings.modifiers[m].weight for m in entry.modifier_ids)
+        assert total_weight <= 3
         assert "nickname" in entry.modifier_ids
 
 

@@ -702,6 +702,7 @@ async def run_bot(settings: Settings) -> None:
         reroll_plan_cb=reroll_today_plan,
         sync_plan_cb=sync_today_plan,
         registered_modifier_ids=frozenset(d.id for d in sunshine.digest_service.registered_modifiers()),
+        modifier_titles={d.id: d.title_ru for d in sunshine.digest_service.registered_modifiers()},
         redis_client=redis_manager.client,
     )
     dp = _build_dispatcher(

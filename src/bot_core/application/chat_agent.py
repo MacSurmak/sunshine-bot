@@ -25,6 +25,7 @@ import json
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from types import MappingProxyType
 from typing import Final
 
 from loguru import logger
@@ -208,6 +209,7 @@ class ChatAgentService:
         reroll_plan_cb: RerollPlanCallback | None = None,
         sync_plan_cb: SyncPlanCallback | None = None,
         registered_modifier_ids: frozenset[str] = frozenset(),
+        modifier_titles: Mapping[str, str] = MappingProxyType({}),
         redis_client: Redis | None = None,
     ) -> None:
         self._llm = llm_client
@@ -222,6 +224,7 @@ class ChatAgentService:
         self._reroll_cb = reroll_plan_cb
         self._sync_plan_cb = sync_plan_cb
         self._registered_modifiers = registered_modifier_ids
+        self._modifier_titles: Mapping[str, str] = dict(modifier_titles)
         self._history: ChatHistoryStore | None = (
             ChatHistoryStore(redis_client) if redis_client is not None else None
         )
@@ -676,21 +679,27 @@ class ChatAgentService:
         await session.commit()
         return {"status": "deleted" if ok else "not_found", "note_id": raw_id}
 
+    def _format_plan_entries(self, plan: DailyPlan) -> list[JsonValue]:
+        """Formats plan entries with human-readable Russian titles alongside modifier IDs."""
+        return [
+            {
+                "index": entry.index + 1,
+                "time": entry.run_at.strftime("%H:%M"),
+                "modifiers": [
+                    f"{self._modifier_titles[m]} ({m})" if m in self._modifier_titles else m
+                    for m in entry.modifier_ids
+                ],
+            }
+            for entry in plan.entries
+        ]
+
     async def _tool_get_plan(self, *, today: date) -> dict[str, JsonValue]:
         if self._plan_store is None:
             return {"error": "plan_store_unavailable"}
         plan = await self._plan_store.get_plan(today)
         if plan is None or not plan.entries:
             return {"date": today.isoformat(), "entries": []}
-        entries: list[JsonValue] = [
-            {
-                "index": entry.index + 1,
-                "time": entry.run_at.strftime("%H:%M"),
-                "modifiers": list(entry.modifier_ids),
-            }
-            for entry in plan.entries
-        ]
-        return {"date": today.isoformat(), "entries": entries}
+        return {"date": today.isoformat(), "entries": self._format_plan_entries(plan)}
 
     async def _tool_reroll_plan(self) -> dict[str, JsonValue]:
         if self._reroll_cb is None:
@@ -698,15 +707,7 @@ class ChatAgentService:
         updated = await self._reroll_cb()
         if updated is None:
             return {"status": "empty"}
-        entries: list[JsonValue] = [
-            {
-                "index": entry.index + 1,
-                "time": entry.run_at.strftime("%H:%M"),
-                "modifiers": list(entry.modifier_ids),
-            }
-            for entry in updated.entries
-        ]
-        return {"status": "ok", "entries": entries}
+        return {"status": "ok", "entries": self._format_plan_entries(updated)}
 
     async def _tool_edit_plan(
         self,
@@ -741,15 +742,7 @@ class ChatAgentService:
             return {"error": err or "edit_failed"}
         if self._sync_plan_cb is not None:
             await self._sync_plan_cb(updated)
-        entries: list[JsonValue] = [
-            {
-                "index": entry.index + 1,
-                "time": entry.run_at.strftime("%H:%M"),
-                "modifiers": list(entry.modifier_ids),
-            }
-            for entry in updated.entries
-        ]
-        return {"status": "ok", "entries": entries}
+        return {"status": "ok", "entries": self._format_plan_entries(updated)}
 
     async def _tool_list_recent_digests(
         self,

@@ -52,16 +52,16 @@ digest:
   min_gap_minutes: 90
   edge_jitter_minutes: 45
   modifiers_per_message: "1-2"
-  # Declarative placement, weight, probability (0..1), and slot_cost policies
+  # Declarative placement, slot weight (heaviness, int >= 0), and base probability (0..1]
   modifiers:
-    nickname:            { placement: every,       required: true,  slot_cost: 0 }
-    weather_today:       { placement: first,       required: true }
-    weather_tomorrow:    { placement: last,        required: true }
-    notes:               { placement: first_and_last, required: true, max_per_day: 2 }
-    immich_memory:       { placement: any,         weight: 2.0, max_per_day: 1 }
-    world_city:          { placement: any,         weight: 1.5, max_per_day: 1 }
-    earth_news:          { placement: any,         weight: 1.0, max_per_day: 1 }
-    this_day_in_history: { placement: any,         weight: 1.0, max_per_day: 1 }
+    nickname:            { placement: every,          required: true, weight: 0 }
+    weather_today:       { placement: first,          required: true, weight: 1 }
+    weather_tomorrow:    { placement: last,           required: true, weight: 1 }
+    notes:               { placement: first_and_last, required: true, weight: 1, max_per_day: 2 }
+    immich_memory:       { placement: any,            weight: 1, probability: 0.70, max_per_day: 1 }
+    world_city:          { placement: any,            weight: 1, probability: 0.50, max_per_day: 1 }
+    earth_news:          { placement: any,            weight: 1, probability: 0.35, max_per_day: 1 }
+    this_day_in_history: { placement: any,            weight: 1, probability: 0.35, max_per_day: 1 }
   # Precomputed OpenCorpora + Qwen3-Embedding-4B space (.npz, mounted via ./data:/app/data)
   space_path: "data/nicknames_space.npz"
   # Optional on-demand local embedding sidecar URL (e.g. "http://embedder:8090/v1/embeddings")
