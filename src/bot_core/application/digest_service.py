@@ -584,6 +584,12 @@ class DigestService:
         )
         dag_report = await run_modifier_dag(adapters, ctx)
         briefs = bus.get(COMPOSER_BRIEFS)
+        if not briefs:
+            msg = (
+                "Ни один из выбранных модификаторов не сформировал данные для дайджеста "
+                "(например, нет активных заметок или сохранённых городов)."
+            )
+            raise DigestGenerationError(msg)
         sections = bus.get(RICH_SECTIONS)
         history_tags = bus.get(HISTORY_TAGS)
         nicknames = bus.get(NICKNAME_SELECTIONS)

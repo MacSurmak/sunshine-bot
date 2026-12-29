@@ -62,7 +62,6 @@ from bot_core.application.pipeline.modifiers import (
     ImmichMemoryModifier,
     NicknameModifier,
     NotesModifier,
-    SavedPlacesModifier,
     ThisDayInHistoryModifier,
     WeatherModifier,
     build_sampler_state,
@@ -406,7 +405,6 @@ def _build_v3_service(
                 explore_count=settings.digest.explore_count,
                 history_context_days=settings.digest.history_context_days,
             ),
-            SavedPlacesModifier(),
             NotesModifier(),
             WeatherModifier(forecast_tomorrow=False, weather_client=weather_client),
             WeatherModifier(forecast_tomorrow=True, weather_client=weather_client),
@@ -1063,7 +1061,7 @@ async def testrun_admin_test_digest_preserves_profiling_via_notice_and_edits_in_
                 ),
             ),
             slot_time_label="09:00",
-            modifier_ids=("saved_places", "weather_today"),
+            modifier_ids=("weather_today",),
         )
 
     digest_service = MagicMock(spec=DigestService)
@@ -1431,7 +1429,7 @@ async def test_digest_service_never_substitutes_other_city_when_current_place_fa
         space=space,
     )
     await service.generate_test_digest(
-        9090, modifier_ids=("nickname", "saved_places", "weather_today")
+        9090, modifier_ids=("nickname", "weather_today")
     )
 
     mock_weather.get_air_quality.assert_awaited_once()

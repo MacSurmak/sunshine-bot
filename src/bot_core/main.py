@@ -60,7 +60,6 @@ from bot_core.application.pipeline.modifiers import (
     ImmichMemoryModifier,
     NicknameModifier,
     NotesModifier,
-    SavedPlacesModifier,
     ThisDayInHistoryModifier,
     WeatherModifier,
     WorldCityModifier,
@@ -247,7 +246,6 @@ def _build_modifier_registry(
     """Registers all active v3.0 DAG modifier adapters based on live configuration."""
     registry = ModifierRegistry(
         [
-            SavedPlacesModifier(),
             NotesModifier(),
             WeatherModifier(
                 forecast_tomorrow=False,

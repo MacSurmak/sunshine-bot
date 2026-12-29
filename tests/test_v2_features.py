@@ -28,7 +28,6 @@ from bot_core.application.pipeline import (
 from bot_core.application.pipeline.modifiers import (
     EarthNewsModifier,
     NotesModifier,
-    SavedPlacesModifier,
     ThisDayInHistoryModifier,
     WeatherModifier,
 )
@@ -338,7 +337,6 @@ async def test_scheduled_evening_sends_admin_trace_only_to_admin_and_test_uses_s
     prompt_loader = PromptLoader(prompts_dir)
     registry = ModifierRegistry(
         [
-            SavedPlacesModifier(),
             NotesModifier(),
             WeatherModifier(forecast_tomorrow=False, weather_client=mock_weather),
             WeatherModifier(forecast_tomorrow=True, weather_client=mock_weather),

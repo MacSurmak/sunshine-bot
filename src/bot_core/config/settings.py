@@ -186,13 +186,14 @@ class ModifierPlacement(StrEnum):
 
 
 class DigestModifierPolicy(_StrictModel):
-    """Declarative placement, requirement, weight, and quota policy for one modifier."""
+    """Declarative placement, requirement, weight, probability, and cost policy for one modifier."""
 
     placement: ModifierPlacement = ModifierPlacement.ANY
     required: bool = False
     weight: float = Field(default=1.0, gt=0.0, le=100.0)
+    probability: float = Field(default=1.0, gt=0.0, le=1.0)
     max_per_day: int = Field(default=1, ge=1, le=20)
-    slot_cost: int = Field(default=1, ge=0, le=5)
+    slot_cost: int = Field(default=1, ge=0, le=10)
 
 
 class DigestSettings(_StrictModel):

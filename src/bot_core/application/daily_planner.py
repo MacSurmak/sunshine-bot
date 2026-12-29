@@ -24,6 +24,7 @@ Dependencies:
 from __future__ import annotations
 
 import json
+import math
 import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -40,7 +41,7 @@ from bot_core.domain.formatting import JsonValue
 _PLAN_KEY_PREFIX: Final[str] = "sunshine:daily_plan:"
 _PLAN_TTL_SEC: Final[int] = 48 * 3600
 _WEIGHT_SCALE: Final[int] = 1000
-_RECENT_REPEAT_FACTOR: Final[float] = 0.5
+_PROB_SCALE: Final[int] = 1_000_000_000
 
 
 @dataclass(frozen=True)
@@ -196,14 +197,36 @@ def _weighted_pick(candidates: Sequence[tuple[str, float]]) -> str:
     return candidates[-1][0]
 
 
-def _effective_weight(
+def _recency_distance(mod_id: str, recent_sets: Sequence[frozenset[str]]) -> int | None:
+    """Returns 1-based digest distance since `mod_id` last appeared, or None if absent."""
+    for distance, mod_set in enumerate(recent_sets, start=1):
+        if mod_id in mod_set:
+            return distance
+    return None
+
+
+def effective_weight(
     mod_id: str,
     policy: DigestModifierPolicy,
-    recent_set: frozenset[str],
+    *,
+    total_optional_weight: float,
+    recent_sets: Sequence[frozenset[str]],
 ) -> float:
-    if mod_id in recent_set:
-        return max(0.05, policy.weight * _RECENT_REPEAT_FACTOR)
-    return policy.weight
+    """Parameter-free exponential renewal weight: `w_m * (1 - exp(-p_m * d_m))`."""
+    distance = _recency_distance(mod_id, recent_sets)
+    if distance is None or total_optional_weight <= 0.0:
+        return policy.weight
+    rate = policy.weight / total_optional_weight
+    return policy.weight * (1.0 - math.exp(-rate * distance))
+
+
+def _bernoulli_sample(probability: float) -> bool:
+    """Unbiased cryptographic Bernoulli trial with exact success rate `probability`."""
+    if probability >= 1.0:
+        return True
+    if probability <= 0.0:
+        return False
+    return secrets.randbelow(_PROB_SCALE) < round(probability * _PROB_SCALE)
 
 
 def _place_required_modifiers(
@@ -253,14 +276,18 @@ def _pick_optional_for_slot(
     count: int,
     remaining_budget: int,
     active_policies: dict[str, DigestModifierPolicy],
+    allowed_optional_ids: frozenset[str],
+    total_optional_weight: float,
     buckets: list[list[str]],
     usage: dict[str, int],
-    recent_set: frozenset[str],
+    recent_sets: Sequence[frozenset[str]],
     require_positive_cost: bool = False,
 ) -> int | None:
     eligible: list[tuple[str, float]] = []
     for mod_id, policy in active_policies.items():
-        if policy.required or mod_id in buckets[idx] or usage[mod_id] >= policy.max_per_day:
+        if policy.required or mod_id not in allowed_optional_ids:
+            continue
+        if mod_id in buckets[idx] or usage[mod_id] >= policy.max_per_day:
             continue
         if not _placement_matches(policy.placement, index=idx, total=count):
             continue
@@ -268,7 +295,13 @@ def _pick_optional_for_slot(
             continue
         if policy.slot_cost > remaining_budget:
             continue
-        eligible.append((mod_id, _effective_weight(mod_id, policy, recent_set)))
+        eff = effective_weight(
+            mod_id,
+            policy,
+            total_optional_weight=total_optional_weight,
+            recent_sets=recent_sets,
+        )
+        eligible.append((mod_id, eff))
     if not eligible:
         return None
     chosen = _weighted_pick(eligible)
@@ -284,28 +317,55 @@ def _fill_optional_modifiers(
     buckets: list[list[str]],
     usage: dict[str, int],
     per_msg_bounds: tuple[int, int],
-    recent_set: frozenset[str],
+    recent_sets: Sequence[frozenset[str]],
 ) -> None:
-    """Two-pass weighted allocation: guarantees every empty slot gets 1 topic before filling extras."""
+    """Two-pass weighted allocation with Bernoulli eligibility and exponential renewal cooldown."""
     lo_mods, hi_mods = per_msg_bounds
     targets = [_rand_inclusive(lo_mods, hi_mods) for _ in range(count)]
+
+    all_optional_ids = frozenset(
+        mod_id for mod_id, policy in active_policies.items() if not policy.required
+    )
+    sampled_optional_ids = frozenset(
+        mod_id
+        for mod_id in all_optional_ids
+        if _bernoulli_sample(active_policies[mod_id].probability)
+    )
+    total_optional_weight = sum(
+        active_policies[mod_id].weight for mod_id in all_optional_ids
+    )
 
     # Pass 1: prevent starvation of later slots by giving every zero-cost slot one content topic first.
     for idx in range(count):
         current_cost = sum(active_policies[m].slot_cost for m in buckets[idx])
         if current_cost == 0 and targets[idx] > 0:
-            _pick_optional_for_slot(
+            picked = _pick_optional_for_slot(
                 idx=idx,
                 count=count,
                 remaining_budget=targets[idx],
                 active_policies=active_policies,
+                allowed_optional_ids=sampled_optional_ids,
+                total_optional_weight=total_optional_weight,
                 buckets=buckets,
                 usage=usage,
-                recent_set=recent_set,
+                recent_sets=recent_sets,
                 require_positive_cost=True,
             )
+            if picked is None:
+                _pick_optional_for_slot(
+                    idx=idx,
+                    count=count,
+                    remaining_budget=targets[idx],
+                    active_policies=active_policies,
+                    allowed_optional_ids=all_optional_ids,
+                    total_optional_weight=total_optional_weight,
+                    buckets=buckets,
+                    usage=usage,
+                    recent_sets=recent_sets,
+                    require_positive_cost=True,
+                )
 
-    # Pass 2: top up remaining per-message budgets in slot order.
+    # Pass 2: top up remaining per-message budgets in slot order from today's sampled optional pool.
     for idx in range(count):
         current_cost = sum(active_policies[m].slot_cost for m in buckets[idx])
         while current_cost < targets[idx]:
@@ -314,9 +374,11 @@ def _fill_optional_modifiers(
                 count=count,
                 remaining_budget=targets[idx] - current_cost,
                 active_policies=active_policies,
+                allowed_optional_ids=sampled_optional_ids,
+                total_optional_weight=total_optional_weight,
                 buckets=buckets,
                 usage=usage,
-                recent_set=recent_set,
+                recent_sets=recent_sets,
             )
             if added_cost is None:
                 break
@@ -450,17 +512,13 @@ def build_daily_plan(
                 buckets[count - 1].append(mod_id)
                 usage[mod_id] += 1
 
-    empty_set: frozenset[str] = frozenset()
-    recent_union: frozenset[str] = (
-        empty_set.union(*recent_sets[:2]) if recent_sets else empty_set
-    )
     _fill_optional_modifiers(
         count=count,
         active_policies=active_policies,
         buckets=buckets,
         usage=usage,
         per_msg_bounds=settings.modifiers_per_message_bounds,
-        recent_set=recent_union,
+        recent_sets=recent_sets,
     )
 
     entries: list[PlannedDigest] = []

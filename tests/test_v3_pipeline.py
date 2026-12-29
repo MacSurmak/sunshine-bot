@@ -6,6 +6,7 @@ import importlib.util
 import io
 import itertools
 import json
+import math
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -37,8 +38,10 @@ from pydantic import BaseModel, Field, ValidationError
 from bot_core.application.daily_planner import (
     DailyPlanStore,
     build_daily_plan,
+    effective_weight,
 )
 from bot_core.application.digest_service import (
+    DigestGenerationError,
     DigestService,
     build_composer_tools,
     validate_submitted_digest,
@@ -91,7 +94,7 @@ from bot_core.application.pipeline.modifiers import (
     EarthNewsModifier,
     ImmichMemoryModifier,
     NicknameModifier,
-    SavedPlacesModifier,
+    NotesModifier,
     ThisDayInHistoryModifier,
     WeatherModifier,
     WorldCityModifier,
@@ -118,6 +121,7 @@ from bot_core.config.settings import (
     DigestModifierPolicy,
     DigestSettings,
     ModifierPlacement,
+    Settings,
 )
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import JsonValue
@@ -672,7 +676,7 @@ async def test_photo_selection_spreads_day_and_deduplicates_visually_similar_dha
 
 
 @pytest.mark.asyncio
-async def test_weather_modifier_publishes_zero_rich_sections() -> None:
+async def test_weather_modifier_publishes_zero_rich_sections(db_manager: DatabaseManager) -> None:
     """WeatherModifier feeds prose brief + WEATHER_REPORTS without emitting a raw weather_table."""
     mock_weather = MagicMock(spec=OpenWeatherClient)
     mock_weather.get_by_coords = AsyncMock(
@@ -695,10 +699,18 @@ async def test_weather_modifier_publishes_zero_rich_sections() -> None:
     )
     mock_weather.get_air_quality = AsyncMock(return_value="1/5")
 
-    ctx = _make_pipeline_ctx()
+    ctx = PipelineContext(
+        slot_id="morning",
+        slot_label="Утренний",
+        reference_local_dt=datetime(2026, 12, 21, 9, 0),
+        bus=ArtifactBus(),
+        subagent=MagicMock(spec=SubagentRunner),
+        history=parse_digest_history([]),
+        session_factory=db_manager.session_factory,
+    )
     ctx.bus.publish(
         GEO_TARGETS,
-        GeoTarget("МГУ", 55.70, 37.53, None, role="current", source_modifier="saved_places"),
+        GeoTarget("МГУ", 55.70, 37.53, None, role="current", source_modifier="world_city"),
     )
     mod = WeatherModifier(forecast_tomorrow=False, weather_client=mock_weather)
     await mod.run(ctx)
@@ -1285,17 +1297,16 @@ async def test_daily_plan_store_persistence_and_reroll() -> None:
         assert future_entry.run_at >= midday
 
 
-def test_registry_auto_pulls_saved_places_for_weather() -> None:
-    """ModifierRegistry.resolve automatically includes saved_places when weather_today is requested."""
+def test_registry_resolves_weather_directly_without_separate_saved_places() -> None:
+    """WeatherModifier loads saved_places internally; no separate saved_places modifier is needed."""
     weather_mock = AsyncMock()
     reg = ModifierRegistry(
         [
-            SavedPlacesModifier(),
             WeatherModifier(forecast_tomorrow=False, weather_client=weather_mock),
         ]
     )
     resolved = reg.resolve(["weather_today"])
-    assert [a.id for a in resolved] == ["saved_places", "weather_today"]
+    assert [a.id for a in resolved] == ["weather_today"]
 
 
 @pytest.mark.asyncio
@@ -1603,19 +1614,18 @@ def test_daily_planner_first_and_last_placement_places_notes_in_both_edge_slots(
     assert "notes" in midday_plan.entries[-1].modifier_ids
 
 
-def test_registry_resolve_auto_pulls_only_foundation_saved_places() -> None:
-    """ModifierRegistry.resolve auto-pulls only auto_provide foundation providers (never world_city/immich)."""
+def test_registry_resolve_never_auto_pulls_thematic_geo_providers() -> None:
+    """ModifierRegistry.resolve does not auto-pull world_city or immich_memory for weather_today."""
     weather = WeatherModifier(forecast_tomorrow=False, weather_client=MagicMock())
     world = WorldCityModifier(world_cities=MagicMock())
     immich = ImmichMemoryModifier(immich_client=MagicMock(), album_id="alb-1")
-    saved = SavedPlacesModifier()
-    reg = ModifierRegistry([saved, world, immich, weather])
+    reg = ModifierRegistry([world, immich, weather])
 
     resolved_weather_only = [m.id for m in reg.resolve(["weather_today"])]
-    assert resolved_weather_only == ["saved_places", "weather_today"]
+    assert resolved_weather_only == ["weather_today"]
 
     resolved_with_world = [m.id for m in reg.resolve(["weather_today", "world_city"])]
-    assert resolved_with_world == ["saved_places", "weather_today", "world_city"]
+    assert resolved_with_world == ["weather_today", "world_city"]
 
     resolved_world_only = [m.id for m in reg.resolve(["world_city"])]
     assert resolved_world_only == ["world_city"]
@@ -2155,3 +2165,84 @@ async def test_pinned_nickname_store_scans_beyond_7_days_and_prunes_stale_date_k
     deleted = await store.clear(scope="all", today=today)
     assert deleted == 2
     assert await store.get_summary(today) == {}
+
+
+def test_daily_planner_exponential_renewal_weight_exact_formula() -> None:
+    """Recency weight follows exact parameter-free exponential renewal `w_m * (1 - exp(-p_m * d))`."""
+    policy = DigestModifierPolicy(weight=2.0)
+    total_w = 5.0
+    rate = 2.0 / 5.0
+
+    assert effective_weight("immich_memory", policy, total_optional_weight=total_w, recent_sets=()) == pytest.approx(2.0)
+    w_d1 = effective_weight("immich_memory", policy, total_optional_weight=total_w, recent_sets=(frozenset({"immich_memory"}),))
+    w_d2 = effective_weight(
+        "immich_memory",
+        policy,
+        total_optional_weight=total_w,
+        recent_sets=(frozenset({"world_city"}), frozenset({"immich_memory"})),
+    )
+    assert w_d1 == pytest.approx(2.0 * (1.0 - math.exp(-rate * 1)))
+    assert w_d2 == pytest.approx(2.0 * (1.0 - math.exp(-rate * 2)))
+    assert 0.0 < w_d1 < w_d2 < 2.0
+
+
+def test_daily_planner_probability_and_slot_cost_budget() -> None:
+    """Bernoulli probability gates optional eligibility while slot_cost caps per-slot heaviness."""
+    settings = DigestSettings(
+        window="09:00-22:00",
+        daily_count="2",
+        min_gap_minutes=90,
+        edge_jitter_minutes=0,
+        modifiers_per_message="3",
+        modifiers={
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, slot_cost=0),
+            "heavy": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=5.0, probability=1.0, slot_cost=3, max_per_day=2),
+            "tiny": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1.0, probability=0.000001, slot_cost=1, max_per_day=2),
+        },
+        space_path="data/nicknames_space.npz",
+        taste_count=5,
+        explore_count=5,
+        history_context_days=7,
+    )
+    plan = build_daily_plan(
+        plan_date=date(2026, 12, 29),
+        tz=ZoneInfo("Europe/Moscow"),
+        settings=settings,
+        registered_ids=frozenset({"nickname", "heavy", "tiny"}),
+    )
+    assert len(plan.entries) == 2
+    for entry in plan.entries:
+        total_cost = sum(settings.modifiers[m].slot_cost for m in entry.modifier_ids)
+        assert total_cost <= 3
+        assert "nickname" in entry.modifier_ids
+
+
+@pytest.mark.asyncio
+async def test_digest_service_fails_fast_when_dag_produces_zero_briefs(
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    tmp_path: Path,
+) -> None:
+    """Empty COMPOSER_BRIEFS raises DigestGenerationError immediately with zero LLM calls."""
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "composer.md").write_text("Composer prompt", encoding="utf-8")
+
+    llm_mock = MagicMock()
+    llm_mock.complete = AsyncMock()
+    reg = ModifierRegistry([NotesModifier()])
+    service = DigestService(
+        session_factory=db_manager.session_factory,
+        llm_client=llm_mock,
+        prompt_loader=PromptLoader(prompts_dir),
+        delivery=MagicMock(),
+        settings=test_settings,
+        registry=reg,
+        subagent_runner=MagicMock(spec=SubagentRunner),
+    )
+    with pytest.raises(DigestGenerationError, match="не сформировал данные"):
+        await service.generate_test_digest(
+            1,
+            modifier_ids=("notes",),
+        )
+    llm_mock.complete.assert_not_called()

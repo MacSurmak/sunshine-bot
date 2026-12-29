@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from bot_core.application.pipeline.modifiers.core import (
     NotesModifier,
-    SavedPlacesModifier,
     WeatherModifier,
 )
 from bot_core.application.pipeline.modifiers.earth_news import EarthNewsModifier
@@ -42,7 +41,6 @@ __all__ = [
     "ImmichMemoryModifier",
     "NicknameModifier",
     "NotesModifier",
-    "SavedPlacesModifier",
     "ThisDayInHistoryModifier",
     "WeatherModifier",
     "WorldCityModifier",

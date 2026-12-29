@@ -52,7 +52,7 @@ digest:
   min_gap_minutes: 90
   edge_jitter_minutes: 45
   modifiers_per_message: "1-2"
-  # Declarative placement & priority policies (saved_places is auto-pulled by DAG dependencies)
+  # Declarative placement, weight, probability (0..1), and slot_cost policies
   modifiers:
     nickname:            { placement: every,       required: true,  slot_cost: 0 }
     weather_today:       { placement: first,       required: true }

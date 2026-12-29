@@ -1,7 +1,8 @@
-"""Foundational deterministic DAG modifiers: saved places, notes, and weather telemetry.
+"""Foundational deterministic DAG modifiers: notes and weather telemetry.
 
 Responsibility:
-    Implements `SavedPlacesModifier`, `NotesModifier`, and `WeatherModifier`
+    Implements `NotesModifier` and `WeatherModifier` (loading DB-backed
+    `saved_places` automatically and merging optional `GEO_TARGETS`)
     on top of `ArtifactBus`.
 
 Invariants:
@@ -73,47 +74,6 @@ def _format_notes_brief(notes: list[ContextNote]) -> str:
         when_label = f" ({', '.join(when_parts)})" if when_parts else ""
         lines.append(f"- {note.summary}{when_label}")
     return "\n".join(lines)
-
-class SavedPlacesModifier:
-    """Loads DB-backed `saved_places` and publishes them into `GEO_TARGETS`."""
-
-    @property
-    def id(self) -> str:
-        return "saved_places"
-
-    @property
-    def title_ru(self) -> str:
-        return "Мои города"
-
-    @property
-    def produces(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return (GEO_TARGETS,)
-
-    @property
-    def consumes(self) -> tuple[ArtifactKey[ArtifactPayload], ...]:
-        return ()
-
-    @property
-    def auto_provide(self) -> bool:
-        return True
-
-    async def run(self, ctx: PipelineContext) -> None:
-        async with ctx.session_factory() as session:
-            repo = SunshineRepository(session)
-            places = await repo.list_places()
-        for place in places:
-            ctx.bus.publish(
-                GEO_TARGETS,
-                GeoTarget(
-                    label=place.name,
-                    lat=place.lat,
-                    lon=place.lon,
-                    query_city=place.query_city,
-                    role="current" if place.is_current else "saved",
-                    source_modifier=self.id,
-                ),
-            )
-
 
 class NotesModifier:
     """Loads active upcoming reminders from PostgreSQL and publishes a `ComposerBrief`."""
@@ -197,7 +157,21 @@ class WeatherModifier:
         return False
 
     async def run(self, ctx: PipelineContext) -> None:
-        targets = ctx.bus.get(GEO_TARGETS)
+        async with ctx.session_factory() as session:
+            repo = SunshineRepository(session)
+            places = await repo.list_places()
+        saved_targets = tuple(
+            GeoTarget(
+                label=place.name,
+                lat=place.lat,
+                lon=place.lon,
+                query_city=place.query_city,
+                role="current" if place.is_current else "saved",
+                source_modifier=self.id,
+            )
+            for place in places
+        )
+        targets = saved_targets + ctx.bus.get(GEO_TARGETS)
         if not targets:
             return
 
