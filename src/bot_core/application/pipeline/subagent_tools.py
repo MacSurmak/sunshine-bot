@@ -112,6 +112,17 @@ class HistorySubagentOutput(BaseModel):
     source_url: str = ""
 
 
+class MuseumObjectSubagentOutput(BaseModel):
+    """Structured output returned by the `museum_object` curatorial subagent."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    title_ru: str = Field(min_length=2)
+    brief_summary: str = Field(min_length=30)
+    details_title: str = Field(min_length=3)
+    details_paragraphs: tuple[str, ...] = Field(min_length=1, max_length=3)
+
+
 def make_searxng_search_tool(
     searxng: SearxngClient,
     *,

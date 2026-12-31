@@ -93,6 +93,7 @@ from bot_core.application.pipeline.artifacts import NICKNAME_SELECTIONS, History
 from bot_core.application.pipeline.modifiers import (
     EarthNewsModifier,
     ImmichMemoryModifier,
+    MuseumObjectModifier,
     NicknameModifier,
     NotesModifier,
     ThisDayInHistoryModifier,
@@ -112,6 +113,7 @@ from bot_core.application.pipeline.subagent_tools import (
     EarthScienceSubagentOutput,
     HistorySubagentOutput,
     ImmichMemorySubagentOutput,
+    MuseumObjectSubagentOutput,
     PhotoCaption,
     WorldCitySubagentOutput,
     make_searxng_search_tool,
@@ -138,6 +140,7 @@ from bot_core.infrastructure.clients.llm import (
     ToolSchema,
     make_user_message,
 )
+from bot_core.infrastructure.clients.museum import MuseumArtifact, MuseumClient
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openalex import (
     OpenAlexClient,
@@ -2245,3 +2248,197 @@ async def test_digest_service_fails_fast_when_dag_produces_zero_briefs(
             modifier_ids=("notes",),
         )
     llm_mock.complete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_museum_client_fetches_met_and_aic_carousel_images_without_cropping() -> None:
+    """MuseumClient parses The Met + AIC public-domain artifacts, avoids excluded_ids, and keeps full frames."""
+    jpg_a = _make_synthetic_jpeg("h_grad")
+    jpg_b = _make_synthetic_jpeg("checker")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "collectionapi.metmuseum.org/public/collection/v1/search" in url:
+            return httpx.Response(200, json={"objectIDs": [101, 202]})
+        if "collectionapi.metmuseum.org/public/collection/v1/objects/202" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "objectID": 202,
+                    "isPublicDomain": True,
+                    "title": "Floral Porcelain Teapot",
+                    "objectDate": "ca. 1765",
+                    "culture": "Meissen",
+                    "country": "Germany",
+                    "artistDisplayName": "Meissen Manufactory",
+                    "medium": "Hard-paste porcelain",
+                    "dimensions": "12 x 18 cm",
+                    "department": "European Sculpture and Decorative Arts",
+                    "objectURL": "https://www.metmuseum.org/art/collection/search/202",
+                    "primaryImageSmall": "https://images.metmuseum.org/202_main.jpg",
+                    "additionalImages": ["https://images.metmuseum.org/202_side.jpg"],
+                },
+            )
+        if "api.artic.edu/api/v1/artworks/search" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "config": {"iiif_url": "https://www.artic.edu/iiif/2"},
+                    "data": [
+                        {
+                            "id": 555,
+                            "title": "Botanical Study",
+                            "date_display": "1820",
+                            "place_of_origin": "France",
+                            "artist_display": "Unknown",
+                            "medium_display": "Watercolor on paper",
+                            "dimensions": "20 x 15 cm",
+                            "department_title": "Prints and Drawings",
+                            "image_id": "img-main",
+                            "alt_image_ids": ["img-alt"],
+                        }
+                    ],
+                },
+            )
+        if "202_main.jpg" in url or "img-main" in url:
+            return httpx.Response(200, content=jpg_a)
+        if "202_side.jpg" in url or "img-alt" in url:
+            return httpx.Response(200, content=jpg_b)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = MuseumClient(http_client=http_client)
+        artifact = await client.pick_random_object(excluded_ids=("met:101",))
+        assert artifact.unique_id in ("met:202", "aic:555")
+        assert len(artifact.image_urls) == 2
+        imgs = await client.download_images(artifact.image_urls)
+        assert len(imgs) == 2
+        for raw in imgs:
+            with Image.open(io.BytesIO(raw)) as parsed:
+                assert parsed.size == (64, 64)
+
+
+@pytest.mark.asyncio
+async def test_museum_object_modifier_publishes_carousel_details_and_history_tag() -> None:
+    """MuseumObjectModifier publishes slideshow, collapsible details with museum link, brief, and history tag."""
+    jpg_a = _make_synthetic_jpeg("h_grad")
+    jpg_b = _make_synthetic_jpeg("checker")
+    mock_client = MagicMock(spec=MuseumClient)
+    mock_client.pick_random_object = AsyncMock(
+        return_value=MuseumArtifact(
+            unique_id="met:202",
+            museum_name="The Metropolitan Museum of Art",
+            title="Floral Porcelain Teapot",
+            date_display="ca. 1765",
+            origin="Meissen, Germany",
+            artist="Meissen Manufactory",
+            medium="Hard-paste porcelain",
+            dimensions="12 x 18 cm",
+            department="Decorative Arts",
+            object_url="https://www.metmuseum.org/art/collection/search/202",
+            image_urls=(
+                "https://images.metmuseum.org/202_main.jpg",
+                "https://images.metmuseum.org/202_side.jpg",
+            ),
+        )
+    )
+    mock_client.download_images = AsyncMock(return_value=(jpg_a, jpg_b))
+
+    subagent_mock = MagicMock(spec=SubagentRunner)
+    subagent_mock.run = AsyncMock(
+        return_value=MuseumObjectSubagentOutput(
+            title_ru="Фарфоровый чайник с цветочным узором",
+            brief_summary="Небольшой фарфоровый чайник середины XVIII века с тонкой цветочной росписью и аккуратным рельефом.",
+            details_title="Мейсен, около 1765 · фарфор",
+            details_paragraphs=(
+                "Твёрдый фарфор с ручной росписью, высота 12 см.",
+                "На втором ракурсе хорошо видно форму носика и крышки.",
+            ),
+        )
+    )
+    ctx = PipelineContext(
+        slot_id="morning",
+        slot_label="Утренний",
+        reference_local_dt=datetime(2026, 12, 31, 9, 0),
+        bus=ArtifactBus(),
+        subagent=subagent_mock,
+        history=parse_digest_history([]),
+        session_factory=MagicMock(),
+    )
+    mod = MuseumObjectModifier(museum_client=mock_client)
+    await mod.run(ctx)
+
+    sections = ctx.bus.get(RICH_SECTIONS)
+    assert len(sections) == 1
+    assert sections[0].section_id == "museum_object"
+    assert isinstance(sections[0].blocks[0], InputRichBlockSlideshow)
+    assert isinstance(sections[0].blocks[1], InputRichBlockDetails)
+
+    briefs = ctx.bus.get(COMPOSER_BRIEFS)
+    assert len(briefs) == 1
+    assert briefs[0].modifier_id == "museum_object"
+    assert "Фарфоровый чайник" in briefs[0].heading
+    assert "The Metropolitan Museum of Art" in briefs[0].body
+
+    tags = ctx.bus.get(HISTORY_TAGS)
+    assert tags == (HistoryTag(modifier_id="museum_object", key="museum_object_id", value="met:202"),)
+    assert len(ctx.bus.get(MEDIA_ASSETS)) == 2
+
+
+@pytest.mark.asyncio
+async def test_reroll_remaining_plan_respects_max_per_day_from_past_slots() -> None:
+    """Mid-day reroll accounts for modifiers already used in past slots when enforcing max_per_day."""
+    fake_redis = fakeredis.aioredis.FakeRedis()
+    tz = ZoneInfo("Europe/Moscow")
+    store = DailyPlanStore(fake_redis, tz=tz)
+    plan_day = date(2026, 12, 31)
+    settings = DigestSettings(
+        window="09:00-22:00",
+        daily_count="4",
+        min_gap_minutes=90,
+        edge_jitter_minutes=0,
+        modifiers_per_message="1",
+        modifiers={
+            "nickname": DigestModifierPolicy(placement=ModifierPlacement.EVERY, required=True, weight=0),
+            "weather_today": DigestModifierPolicy(placement=ModifierPlacement.FIRST, required=True, weight=1),
+            "weather_tomorrow": DigestModifierPolicy(placement=ModifierPlacement.LAST, required=True, weight=1),
+            "used_opt": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1, probability=1.0, max_per_day=1),
+            "fresh_opt": DigestModifierPolicy(placement=ModifierPlacement.ANY, weight=1, probability=0.5, max_per_day=1),
+        },
+        space_path="data/nicknames_space.npz",
+        taste_count=5,
+        explore_count=5,
+        history_context_days=7,
+    )
+    existing = build_daily_plan(
+        plan_date=plan_day,
+        tz=tz,
+        settings=settings,
+        registered_ids=frozenset(settings.modifiers.keys()),
+    )
+    # Force past entry at 12:00 to contain used_opt
+    forced_past = type(existing)(
+        plan_date=plan_day,
+        entries=(
+            type(existing.entries[0])(
+                index=0,
+                run_at=datetime(2026, 12, 31, 9, 0, tzinfo=tz),
+                modifier_ids=("nickname", "weather_today"),
+            ),
+            type(existing.entries[0])(
+                index=1,
+                run_at=datetime(2026, 12, 31, 12, 0, tzinfo=tz),
+                modifier_ids=("nickname", "used_opt"),
+            ),
+        ),
+    )
+    await store.save_plan(forced_past)
+
+    updated = await store.reroll_remaining_plan(
+        now_local=datetime(2026, 12, 31, 14, 0, tzinfo=tz),
+        settings=settings,
+        registered_ids=frozenset(settings.modifiers.keys()),
+    )
+    future_mods = [m for entry in updated.entries[2:] for m in entry.modifier_ids]
+    assert "used_opt" not in future_mods
+    assert "fresh_opt" in future_mods

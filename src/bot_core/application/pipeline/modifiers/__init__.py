@@ -28,6 +28,7 @@ from bot_core.application.pipeline.modifiers.immich_route import (
     cluster_day_stay_points,
     format_place_from_levels,
 )
+from bot_core.application.pipeline.modifiers.museum_object import MuseumObjectModifier
 from bot_core.application.pipeline.modifiers.nickname import (
     NicknameModifier,
     build_sampler_state,
@@ -39,6 +40,7 @@ __all__ = [
     "DayRouteStop",
     "EarthNewsModifier",
     "ImmichMemoryModifier",
+    "MuseumObjectModifier",
     "NicknameModifier",
     "NotesModifier",
     "ThisDayInHistoryModifier",

@@ -62,6 +62,7 @@ digest:
     world_city:          { placement: any,            weight: 1, probability: 0.50, max_per_day: 1 }
     earth_news:          { placement: any,            weight: 1, probability: 0.35, max_per_day: 1 }
     this_day_in_history: { placement: any,            weight: 1, probability: 0.35, max_per_day: 1 }
+    museum_object:       { placement: any,            weight: 1, probability: 0.55, max_per_day: 1 }
   # Precomputed OpenCorpora + Qwen3-Embedding-4B space (.npz, mounted via ./data:/app/data)
   space_path: "data/nicknames_space.npz"
   # Optional on-demand local embedding sidecar URL (e.g. "http://embedder:8090/v1/embeddings")

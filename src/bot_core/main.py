@@ -58,6 +58,7 @@ from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.modifiers import (
     EarthNewsModifier,
     ImmichMemoryModifier,
+    MuseumObjectModifier,
     NicknameModifier,
     NotesModifier,
     ThisDayInHistoryModifier,
@@ -85,6 +86,7 @@ from bot_core.infrastructure.clients.geo import (
 from bot_core.infrastructure.clients.immich import ImmichClient
 from bot_core.infrastructure.clients.llm import OpenWebUiClient
 from bot_core.infrastructure.clients.modifiers import ClimateAnomalyClient
+from bot_core.infrastructure.clients.museum import MuseumClient
 from bot_core.infrastructure.clients.nominatim import ReverseGeocoderClient
 from bot_core.infrastructure.clients.openalex import OpenAlexClient
 from bot_core.infrastructure.clients.openweather import OpenWeatherClient
@@ -241,6 +243,7 @@ def _build_modifier_registry(
     immich_client: ImmichClient | None,
     searxng_client: SearxngClient | None,
     openalex_client: OpenAlexClient,
+    museum_client: MuseumClient,
     pinned_store: PinnedNicknameStore,
 ) -> ModifierRegistry:
     """Registers all active v3.0 DAG modifier adapters based on live configuration."""
@@ -283,6 +286,7 @@ def _build_modifier_registry(
             )
         )
     registry.register(EarthNewsModifier(openalex_client=openalex_client))
+    registry.register(MuseumObjectModifier(museum_client=museum_client))
     registry.register(ThisDayInHistoryModifier(searxng_client=searxng_client))
     logger.info("Registered {} DAG modifiers: {}", len(registry.all_ids()), registry.all_ids())
     return registry
@@ -343,6 +347,7 @@ def _build_sunshine_bundle(
     )
     climate_client = ClimateAnomalyClient(http_client=http_client)
     openalex_client = OpenAlexClient(http_client=http_client)
+    museum_client = MuseumClient(http_client=http_client)
     registry = _build_modifier_registry(
         settings=settings,
         openweather_client=openweather_client,
@@ -354,6 +359,7 @@ def _build_sunshine_bundle(
         immich_client=immich_client,
         searxng_client=searxng_client,
         openalex_client=openalex_client,
+        museum_client=museum_client,
         pinned_store=pinned_store,
     )
     subagent_runner = SubagentRunner(llm_client=llm_client, prompt_loader=prompt_loader, max_concurrency=1)

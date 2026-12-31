@@ -26,9 +26,10 @@ from __future__ import annotations
 import json
 import math
 import secrets
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from types import MappingProxyType
 from typing import Final
 from zoneinfo import ZoneInfo
 
@@ -346,6 +347,7 @@ def _max_content_slot_capacity(
     active_policies: dict[str, DigestModifierPolicy],
     *,
     allow_first_placement: bool,
+    initial_usage: Mapping[str, int] = MappingProxyType({}),
 ) -> int | None:
     """Returns max slots that can carry >= 1 positive-weight modifier, or None if all weigh 0."""
     has_positive = any(p.weight > 0 for p in active_policies.values())
@@ -355,11 +357,12 @@ def _max_content_slot_capacity(
     last_covered = False
     extra_required_slots = 0
     optional_slots = 0
-    for policy in active_policies.values():
+    for mod_id, policy in active_policies.items():
         if policy.weight <= 0:
             continue
+        remaining_uses = max(0, policy.max_per_day - initial_usage.get(mod_id, 0))
         if not policy.required:
-            optional_slots += policy.max_per_day
+            optional_slots += remaining_uses
             continue
         if policy.placement == ModifierPlacement.FIRST and allow_first_placement:
             first_covered = True
@@ -404,6 +407,7 @@ def build_daily_plan(
     count_override: int | None = None,
     index_offset: int = 0,
     allow_first_placement: bool = True,
+    initial_usage: Mapping[str, int] = MappingProxyType({}),
 ) -> DailyPlan:
     """Builds a complete, spaced, priority-weighted daily plan for `plan_date`."""
     start_min = (
@@ -426,6 +430,7 @@ def build_daily_plan(
     content_capacity = _max_content_slot_capacity(
         active_policies,
         allow_first_placement=allow_first_placement,
+        initial_usage=initial_usage,
     )
     count = _resolve_plan_count(
         settings=settings,
@@ -448,7 +453,7 @@ def build_daily_plan(
     )
 
     buckets: list[list[str]] = [[] for _ in range(count)]
-    usage: dict[str, int] = {mod_id: 0 for mod_id in active_policies}
+    usage: dict[str, int] = {mod_id: initial_usage.get(mod_id, 0) for mod_id in active_policies}
 
     if allow_first_placement:
         _place_required_modifiers(
@@ -743,6 +748,11 @@ class DailyPlanStore:
         target_total = _rand_inclusive(lo_total, hi_total)
         remaining_count = max(1, target_total - len(past_entries))
 
+        past_usage: dict[str, int] = {}
+        for item in past_entries:
+            for mod_id in item.modifier_ids:
+                past_usage[mod_id] = past_usage.get(mod_id, 0) + 1
+
         tail = build_daily_plan(
             plan_date=today,
             tz=self._tz,
@@ -753,6 +763,7 @@ class DailyPlanStore:
             count_override=remaining_count,
             index_offset=len(past_entries),
             allow_first_placement=not past_entries,
+            initial_usage=past_usage,
         )
         combined = DailyPlan(plan_date=today, entries=past_entries + tail.entries)
         await self.save_plan(combined)
