@@ -1,6 +1,6 @@
 # On-demand local CPU embedding sidecar (~18 MB RAM idle; loads GGUF per request
 # in a short-lived llama-embedding subprocess so the OS reclaims 100% of RAM immediately).
-FROM ghcr.io/ggml-org/llama.cpp:full
+FROM ghcr.io/ggml-org/llama.cpp:full@sha256:ba48ffe5fc87f1d6810a4c918f07211c945b18c1bbb1dafd69428349a3feca80
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends python3 && \
