@@ -1326,7 +1326,7 @@ def test_registry_resolves_weather_directly_without_separate_saved_places() -> N
 async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_rated_favorites(
     db_manager: DatabaseManager,
 ) -> None:
-    """Unified NicknameModifier reuses today's 4/5-rated word, else samples from 4/5 word_ratings."""
+    """Unified NicknameModifier reuses today's ❤️-rated word (+1), else samples from ❤️ word_ratings."""
     tz = ZoneInfo("Europe/Moscow")
     now_local = datetime(2026, 12, 23, 15, 0, tzinfo=tz)
     space = _make_tiny_space()
@@ -1341,7 +1341,7 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
         session.add(user)
         await session.flush()
         repo = SunshineRepository(session)
-        await repo.upsert_word_rating(word="Солнышко", rating=5, gender="neut")
+        await repo.upsert_word_rating(word="Солнышко", rating=1, gender="neut")
         morning = await repo.create_digest(
             slot_id="plan_1",
             base_word="мандаринка",
@@ -1352,7 +1352,7 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
         )
         morning.created_at = datetime(2026, 12, 23, 6, 30, tzinfo=UTC)
         await repo.set_reaction(morning.id, DigestReaction.MEH, -1.0)
-        await repo.upsert_word_rating(word="Мандаринка", rating=2, lemma="мандаринка")
+        await repo.upsert_word_rating(word="Мандаринка", rating=-1, lemma="мандаринка")
         await session.commit()
 
     # Case 1: today's primary word rated < 4 -> picks from 4/5 word_ratings and publishes NicknameSelection
@@ -1379,7 +1379,7 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
     # Case 2: today's primary word upgraded to 5 -> reuses today's primary word
     async with db_manager.session_factory() as session:
         repo = SunshineRepository(session)
-        await repo.upsert_word_rating(word="Мандаринка", rating=5, lemma="мандаринка")
+        await repo.upsert_word_rating(word="Мандаринка", rating=1, lemma="мандаринка")
         await session.commit()
 
     bus2 = ArtifactBus()
@@ -1408,8 +1408,8 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
         space=space,
         now_utc=now_utc,
         word_ratings=[
-            WordRating(word=str(space.words[0]), lemma=str(space.words[0]), rating=5, gender="masc", updated_at=now_utc),
-            WordRating(word=str(space.words[1]), lemma=str(space.words[1]), rating=1, gender="femn", updated_at=now_utc),
+            WordRating(word=str(space.words[0]), lemma=str(space.words[0]), rating=1, gender="masc", updated_at=now_utc),
+            WordRating(word=str(space.words[1]), lemma=str(space.words[1]), rating=-1, gender="femn", updated_at=now_utc),
         ],
     )
     assert len(state.likes) == 1
@@ -1794,8 +1794,8 @@ async def test_nickname_modifier_avoids_back_to_back_repeats_via_db_and_emits_ge
         session.add(user)
         await session.flush()
         repo = SunshineRepository(session)
-        await repo.upsert_word_rating(word="пусяндрий", rating=5, gender="masc")
-        await repo.upsert_word_rating(word="муся", rating=5, gender="femn")
+        await repo.upsert_word_rating(word="пусяндрий", rating=1, gender="masc")
+        await repo.upsert_word_rating(word="муся", rating=1, gender="femn")
         morning = await repo.create_digest(
             slot_id="plan_1",
             base_word="кактус",
@@ -2058,10 +2058,10 @@ async def test_immich_memory_maps_captions_by_explicit_photo_index_and_validates
     assert validator(bad_oob) is not None
 
 
-def test_weighted_favorite_sampling_prefers_rating_5_over_rating_4(monkeypatch: pytest.MonkeyPatch) -> None:
-    """pick_weighted_favorite gives rating=5 exactly 3x weight over rating=4 and excludes last lemma."""
-    w5 = WordRating(word="пусяндрий", lemma="пусяндрий", rating=5, gender="masc")
-    w4 = WordRating(word="кнопа", lemma="кнопа", rating=4, gender="femn")
+def test_weighted_favorite_sampling_prefers_rating_1_over_rating_0(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pick_weighted_favorite gives rating=1 (❤️) exactly 3x weight over rating=0 (👌) and excludes last lemma."""
+    w5 = WordRating(word="пусяндрий", lemma="пусяндрий", rating=1, gender="masc")
+    w4 = WordRating(word="кнопа", lemma="кнопа", rating=0, gender="femn")
 
     tickets = itertools.cycle([0, 1, 2, 3])
     def _fake_randbelow(n: int) -> int:
@@ -2543,7 +2543,7 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
             is_authorized=True,
         )
         repo = SunshineRepository(session)
-        await repo.upsert_word_rating(word="малыш", rating=5, gender="masc", lemma="малыш")
+        await repo.upsert_word_rating(word="малыш", rating=1, gender="masc", lemma="малыш")
 
         fav_digest = await repo.create_digest(
             slot_id="plan_2",
@@ -2583,9 +2583,9 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
         assert saved_fav.reaction_weight == -1.0
         malysh_rating = await repo.get_word_rating("малыш")
         assert malysh_rating is not None
-        assert malysh_rating.rating == 5
+        assert malysh_rating.rating == 1
 
-        # Reacting LIKE to an explore-word digest records both digest reaction and 5-star word rating
+        # Single Source of Truth: digest reactions live strictly in daily_digests, never duplicated into word_ratings
         await cb_digest_reaction(
             MagicMock(),
             DigestReactCb(digest_id=new_digest.id, reaction=DigestReaction.LIKE.value),
@@ -2593,9 +2593,11 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
             user=partner,
             responder=mock_responder,
         )
-        luchik_rating = await repo.get_word_rating("лучик")
-        assert luchik_rating is not None
-        assert luchik_rating.rating == 5
+        saved_new = await repo.get_digest_by_id(new_digest.id)
+        assert saved_new is not None
+        assert saved_new.reaction == DigestReaction.LIKE.value
+        assert saved_new.reaction_weight == 1.0
+        assert await repo.get_word_rating("лучик") is None
 
 
 def test_bayesian_history_scores_and_adaptive_planner_probabilities() -> None:

@@ -71,8 +71,8 @@ from bot_core.infrastructure.prompts.loader import PromptLoader
 
 _PROMPT_NAME: Final[str] = "chat_agent"
 _MAX_TOOL_STEPS: Final[int] = 6
-_MIN_WORD_RATING: Final[int] = 1
-_MAX_WORD_RATING: Final[int] = 5
+_MIN_WORD_RATING: Final[int] = -1
+_MAX_WORD_RATING: Final[int] = 1
 _HISTORY_KEY_PREFIX: Final[str] = "sunshine:chat_history:"
 _HISTORY_TTL_SEC: Final[int] = 15 * 60
 _HISTORY_MAX_MESSAGES: Final[int] = 8
@@ -436,9 +436,9 @@ class ChatAgentService:
         words = normalize_words([item for item in raw_words if isinstance(item, str)])
         if not words:
             return {"error": "words list is empty"}
-        raw_rating = args.get("rating", 5)
+        raw_rating = args.get("rating", _MAX_WORD_RATING)
         if not isinstance(raw_rating, int) or isinstance(raw_rating, bool) or not (_MIN_WORD_RATING <= raw_rating <= _MAX_WORD_RATING):
-            return {"error": "rating must be an integer between 1 and 5"}
+            return {"error": "rating must be -1 (👎), 0 (👌), or 1 (❤️)"}
         raw_genders = args.get("genders")
         genders: dict[str, str] | None = (
             {

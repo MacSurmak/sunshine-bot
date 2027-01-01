@@ -5,7 +5,7 @@ Responsibility:
     - Parsing and normalizing word strings (`normalize_words`, `parse_words_text`).
     - Resolving grammatical gender (`infer_russian_gender`, `resolve_word_gender`).
     - Unified word persistence + embedding (`add_rated_words`): saves words into
-      `word_ratings` (default rating 5) and either enqueues OOV words to
+      `word_ratings` (default rating 1 = ❤️) and either enqueues OOV words to
       `WordEmbedWorker` (non-blocking) or embeds them synchronously via
       `EmbedderClient` when no background worker is attached.
     - Serialized background CPU embedding (`WordEmbedWorker`) that updates
@@ -346,7 +346,7 @@ class WordEmbedWorker:
 async def add_rated_words(
     *,
     words: Sequence[str],
-    rating: int = 5,
+    rating: int = 1,
     session: AsyncSession,
     space_store: NicknameSpaceStore | None,
     embed_worker: WordEmbedWorker | None = None,
@@ -354,7 +354,7 @@ async def add_rated_words(
     notify_chat_id: int | None = None,
     genders: Mapping[str, str] | None = None,
 ) -> WordAddResult:
-    """Persists words in `word_ratings` (default rating 5) and queues or computes OOV embeddings."""
+    """Persists words in `word_ratings` (default rating 1 = ❤️) and queues or computes OOV embeddings."""
     normalized = normalize_words(words)
     space = space_store.space if space_store is not None else None
     resolved_genders: dict[str, str] = {}

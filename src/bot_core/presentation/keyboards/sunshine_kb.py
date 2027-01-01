@@ -28,7 +28,13 @@ from typing import Final
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot_core.application.pipeline.registry import ModifierDescriptor
-from bot_core.domain.sunshine import ContextNote, DigestReaction, SavedPlace, WordRating
+from bot_core.domain.sunshine import (
+    WORD_RATING_EMOJI,
+    ContextNote,
+    DigestReaction,
+    SavedPlace,
+    WordRating,
+)
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openweather import GeoCandidate
 from bot_core.lexicon.schema import LexiconSchema
@@ -574,7 +580,7 @@ def word_ratings_kb(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"🗑 {item.word} ({item.rating}★){badge}",
+                    text=f"🗑 {item.word} ({WORD_RATING_EMOJI.get(item.rating, '👌')}){badge}",
                     callback_data=SunshineCb(
                         action="word_del",
                         item_id=item.id,

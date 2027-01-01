@@ -72,8 +72,8 @@ class _NicknameSubagentOutput(BaseModel):
     display_word: str = Field(min_length=1, max_length=64)
 
 
-_FAVORITE_RATING_WEIGHTS: Final[MappingProxyType[int, int]] = MappingProxyType({5: 3, 4: 1})
-_LIKED_MIN_RATING: Final[int] = 4
+_FAVORITE_RATING_WEIGHTS: Final[MappingProxyType[int, int]] = MappingProxyType({1: 3, 0: 1})
+_LIKED_MIN_RATING: Final[int] = 1
 _DIGEST_REACTION_WEIGHT: Final[float] = 1.0
 
 
@@ -82,7 +82,7 @@ def pick_weighted_favorite(
     *,
     exclude_lemma: str | None = None,
 ) -> WordRating:
-    """Samples one 4/5-rated word with rating-5 weighted 3x over rating-4, avoiding immediate repeat."""
+    """Samples one liked word (`1` weighted 3x over `0`), avoiding immediate repeat."""
     pool = (
         [item for item in favorites if item.lemma != exclude_lemma]
         if len(favorites) > 1 and exclude_lemma is not None
@@ -125,11 +125,11 @@ def build_sampler_state(
             updated = updated.replace(tzinfo=UTC)
         age_days = max(0.0, (now_utc - updated).total_seconds() / 86400.0)
         rating_key = str(record.rating)
-        if record.rating in (4, 5):
+        if record.rating == _LIKED_MIN_RATING:
             likes.append(
                 ReactionRecord(word_index=idx, weight=RATING_WEIGHTS[rating_key], age_days=age_days)
             )
-        elif record.rating in (1, 2):
+        elif record.rating == -1:
             dislikes.append(
                 ReactionRecord(word_index=idx, weight=RATING_WEIGHTS[rating_key], age_days=age_days)
             )
@@ -331,9 +331,8 @@ class NicknameModifier:
 
         primary_record = await repo.get_word_rating(primary_today.base_word)
         primary_liked = (
-            primary_record.rating >= _LIKED_MIN_RATING
-            if primary_record is not None
-            else primary_today.reaction == DigestReaction.LIKE.value
+            primary_today.reaction == DigestReaction.LIKE.value
+            or (primary_record is not None and primary_record.rating >= _LIKED_MIN_RATING)
         )
         if primary_liked:
             base_word = primary_today.base_word.strip().lower()
@@ -353,7 +352,7 @@ class NicknameModifier:
             )
             return True
 
-        favorites = await repo.list_word_ratings(min_rating=4)
+        favorites = await repo.list_word_ratings(min_rating=_LIKED_MIN_RATING)
         if not favorites:
             return False
         last_word = await repo.get_last_digest_word()

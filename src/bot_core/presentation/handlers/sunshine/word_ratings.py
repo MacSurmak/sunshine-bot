@@ -32,7 +32,7 @@ from bot_core.application.word_ratings import (
     parse_words_text,
 )
 from bot_core.domain.models import User
-from bot_core.domain.sunshine import WordRating
+from bot_core.domain.sunshine import WORD_RATING_EMOJI, WORD_RATING_LIKE, WordRating
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
@@ -86,7 +86,8 @@ def _format_word_ratings_html(
             vec_badge = "⏳"
         else:
             vec_badge = "○"
-        lines.append(f"• {vec_badge} <b>{html.escape(item.word)}</b> — {item.rating}★")
+        rating_badge = WORD_RATING_EMOJI.get(item.rating, "👌")
+        lines.append(f"• {vec_badge} <b>{html.escape(item.word)}</b> — {rating_badge}")
     return "\n".join(lines)
 
 
@@ -147,7 +148,7 @@ async def _save_and_embed_words(
 
     result = await add_rated_words(
         words=words,
-        rating=5,
+        rating=WORD_RATING_LIKE,
         session=session,
         space_store=nickname_space_store,
         embed_worker=embed_worker,

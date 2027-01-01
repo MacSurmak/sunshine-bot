@@ -36,8 +36,8 @@ from bot_core.domain.sunshine import (
     WordRating,
 )
 
-_MIN_WORD_RATING: Final[int] = 1
-_MAX_WORD_RATING: Final[int] = 5
+_MIN_WORD_RATING: Final[int] = -1
+_MAX_WORD_RATING: Final[int] = 1
 
 
 class SunshineRepository:
@@ -424,9 +424,9 @@ class SunshineRepository:
         gender: str = "unknown",
         lemma: str | None = None,
     ) -> tuple[WordRating, bool]:
-        """Inserts or updates a unified `WordRating` (1..5), returning `(record, created)`."""
+        """Inserts or updates a `WordRating` (`-1`, `0`, `1`), returning `(record, created)`."""
         if rating < _MIN_WORD_RATING or rating > _MAX_WORD_RATING:
-            msg = f"Word rating must be between 1 and 5, got {rating}"
+            msg = f"Word rating must be between -1 and 1, got {rating}"
             raise ValueError(msg)
         cleaned = word.strip()
         resolved_lemma = (lemma.strip().lower() if lemma is not None and lemma.strip() else cleaned.lower())

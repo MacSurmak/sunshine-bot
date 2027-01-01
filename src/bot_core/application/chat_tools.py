@@ -71,8 +71,9 @@ def build_admin_tools() -> list[ToolSchema]:
         _tool_def(
             name="add_words",
             description=(
-                "Добавить одно или несколько слов в единый словарь с оценкой (по умолчанию 5) "
-                "в именительном падеже ед. ч.; векторы для новых слов считаются в фоне."
+                "Добавить одно или несколько слов в словарь с оценкой "
+                "(-1=👎, 0=👌, 1=❤️; по умолчанию 1) в именительном падеже ед. ч.; "
+                "векторы для новых слов считаются в фоне."
             ),
             properties={
                 "words": {
@@ -82,9 +83,9 @@ def build_admin_tools() -> list[ToolSchema]:
                 },
                 "rating": {
                     "type": "integer",
-                    "minimum": 1,
-                    "maximum": 5,
-                    "description": "Оценка слова от 1 до 5 (по умолчанию 5).",
+                    "minimum": -1,
+                    "maximum": 1,
+                    "description": "Оценка слова: -1 (👎), 0 (👌) или 1 (❤️, по умолчанию 1).",
                 },
                 "genders": {
                     "type": "object",
@@ -107,7 +108,7 @@ def build_admin_tools() -> list[ToolSchema]:
         ),
         _tool_def(
             name="list_word_ratings",
-            description="Показать все оценённые слова (1–5) и статус их векторов в словаре.",
+            description="Показать все оценённые слова (-1=👎, 0=👌, 1=❤️) и статус их векторов в словаре.",
             properties={},
         ),
         _tool_def(
@@ -240,7 +241,7 @@ def build_admin_tools() -> list[ToolSchema]:
         ),
         _tool_def(
             name="list_recent_digests",
-            description="Показать последние отправленные дайджесты с датой, прозвищем и оценкой (1..5).",
+            description="Показать последние отправленные дайджесты с датой, прозвищем и реакцией (-1/0/1: meh/ok/like).",
             properties={
                 "limit": {
                     "type": "integer",

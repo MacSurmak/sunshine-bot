@@ -254,7 +254,7 @@ async def test_chat_agent_admin_adds_word_rating_embeds_and_pins_tomorrow(
         )
         assert "пусяндрий" in reply.text
         rated_items = await SunshineRepository(session).list_word_ratings()
-        assert [(p.word, p.rating) for p in rated_items] == [("пусяндрий", 5)]
+        assert [(p.word, p.rating) for p in rated_items] == [("пусяндрий", 1)]
 
     assert "пусяндрий" in space_store.space.word_to_index
     embedder.embed_texts.assert_awaited_once_with([_TEST_TEMPLATE.format(word="пусяндрий")], expected_dim=2)
@@ -484,7 +484,7 @@ async def test_word_embed_worker_saves_immediately_and_embeds_async(
         async with db_manager.session_factory() as session:
             result = await add_rated_words(
                 words=["пусяндрий", "солнышко"],
-                rating=5,
+                rating=1,
                 session=session,
                 space_store=space_store,
                 embed_worker=worker,
@@ -741,8 +741,8 @@ def test_ssot_paginator_and_list_keyboards_are_uniform() -> None:
     assert all(len(row) == 1 for row in n_kb.inline_keyboard[:3])
 
     ratings = [
-        WordRating(id=1, word="пусяндрий", lemma="пусяндрий", rating=5, gender="masc", created_at=now_utc),
-        WordRating(id=2, word="муся", lemma="муся", rating=4, gender="femn", created_at=now_utc),
+        WordRating(id=1, word="пусяндрий", lemma="пусяндрий", rating=1, gender="masc", created_at=now_utc),
+        WordRating(id=2, word="муся", lemma="муся", rating=0, gender="femn", created_at=now_utc),
     ]
     p_kb = word_ratings_kb(
         l10n,

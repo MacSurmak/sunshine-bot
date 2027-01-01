@@ -94,11 +94,9 @@ SOURCE_EXPLORE: Final[str] = "explore"
 
 RATING_WEIGHTS: Final[MappingProxyType[str, float]] = MappingProxyType(
     {
+        "-1": 1.0,
+        "0": 0.0,
         "1": 1.0,
-        "2": 0.45,
-        "3": 0.0,
-        "4": 0.45,
-        "5": 1.0,
     }
 )
 

@@ -258,7 +258,7 @@ def test_nickname_sampler_blind_shortlist(tmp_path: Path) -> None:
     state = SamplerState(
         shown_indices=(0, 1),
         shown_age_days=(2.0, 1.0),
-        likes=(ReactionRecord(0, RATING_WEIGHTS["5"], 2.0),),
+        likes=(ReactionRecord(0, RATING_WEIGHTS["1"], 2.0),),
         dislikes=(ReactionRecord(1, 1.0, 1.0),),
         session_excluded=frozenset({2, 3}),
     )
@@ -406,8 +406,8 @@ async def test_openwebui_client_retries_once_on_timeout_and_names_exception(
         assert len(fail_attempts) == 2
 
 
-def test_nickname_sampler_scales_amplitude_for_rating_4_vs_5(tmp_path: Path) -> None:
-    """A lone rating-4 reaction pulls strictly weaker than a lone rating-5 reaction."""
+def test_nickname_sampler_scales_amplitude_for_weaker_vs_full_weight(tmp_path: Path) -> None:
+    """A weaker reaction weight pulls strictly weaker than a full +1 like weight."""
     rng = np.random.default_rng(7)
     n_words = 60
     dim = 16
@@ -444,14 +444,14 @@ def test_nickname_sampler_scales_amplitude_for_rating_4_vs_5(tmp_path: Path) -> 
     state_4 = SamplerState(
         shown_indices=(0,),
         shown_age_days=(1.0,),
-        likes=(ReactionRecord(0, RATING_WEIGHTS["4"], 1.0),),
+        likes=(ReactionRecord(0, 0.45, 1.0),),
         dislikes=(),
         session_excluded=frozenset(),
     )
     state_5 = SamplerState(
         shown_indices=(0,),
         shown_age_days=(1.0,),
-        likes=(ReactionRecord(0, RATING_WEIGHTS["5"], 1.0),),
+        likes=(ReactionRecord(0, RATING_WEIGHTS["1"], 1.0),),
         dislikes=(),
         session_excluded=frozenset(),
     )

@@ -10,7 +10,7 @@ Invariants:
     - All timestamps are stored strictly in timezone-aware UTC (`DateTime(timezone=True)`).
     - `DailyDigest` stores both `base_word` (exact lemma from `.npz`
       for sampler learning) and `display_word` (adapted form used in the message).
-    - `WordRating` is the single unified table for all rated words (1..5),
+    - `WordRating` stores manual word seeds on the universal `-1 / 0 / 1` scale,
       whether rated via digest buttons or added directly (default rating 5).
     - `SavedPlace` stores user-managed locations (coordinates or city query) with
       a single active `is_current=True` focus location for morning digests.
@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, time
 from enum import StrEnum
+from types import MappingProxyType
+from typing import Final
 
 from sqlalchemy import (
     BigInteger,
@@ -138,8 +140,20 @@ class SavedPlace(TimestampMixin, Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
+WORD_RATING_MEH: Final[int] = -1
+WORD_RATING_OK: Final[int] = 0
+WORD_RATING_LIKE: Final[int] = 1
+WORD_RATING_EMOJI: Final[MappingProxyType[int, str]] = MappingProxyType(
+    {
+        WORD_RATING_MEH: "👎",
+        WORD_RATING_OK: "👌",
+        WORD_RATING_LIKE: "❤️",
+    }
+)
+
+
 class WordRating(TimestampMixin, Base):
-    """Unified rated word record (1..5) serving sampler taste learning and daytime selection."""
+    """Manual rated word seed (`-1`=👎, `0`=👌, `1`=❤️) complementing `daily_digests` SSOT."""
 
     __tablename__ = "word_ratings"
 
