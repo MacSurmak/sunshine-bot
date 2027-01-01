@@ -286,7 +286,7 @@ def _build_modifier_registry(
             )
         )
     registry.register(EarthNewsModifier(openalex_client=openalex_client))
-    registry.register(MuseumObjectModifier(museum_client=museum_client))
+    registry.register(MuseumObjectModifier(museum_client=museum_client, searxng_client=searxng_client))
     registry.register(ThisDayInHistoryModifier(searxng_client=searxng_client))
     logger.info("Registered {} DAG modifiers: {}", len(registry.all_ids()), registry.all_ids())
     return registry

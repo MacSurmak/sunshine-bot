@@ -1,34 +1,44 @@
-"""Open-access museum collection client (The Met + Art Institute of Chicago).
+"""Global museum & folk-craft discovery via Wikimedia Commons Category Random Walk.
 
 Responsibility:
-    Discovers public-domain museum artifacts with verified high-resolution photography
-    (including additional real angles for swipeable carousels, strictly without
-    artificial cropping) and downloads Telegram-safe JPEG bytes.
+    Performs true cryptographic (`secrets.randbelow`) random walks down the live
+    Wikimedia Commons category tree across balanced Russian (including Russian
+    North folk crafts & wooden architecture) and worldwide decorative-arts root
+    categories — with zero hardcoded museum names and zero API keys — fetches
+    high-resolution full-frame photographs with `extmetadata`, and downloads
+    Telegram-safe image bytes strictly without cropping.
 
 Invariants:
-    - Reuses `get_with_transient_retry` from `clients/_http.py` (no duplicate retry loops).
-    - Never fabricates metadata or image URLs; strictly validates JSON payload types.
-    - Never crops museum photos; only downscales oversized images proportionally to fit
-      Telegram limits while preserving the full artifact composition.
+    - Zero hardcoded museum names; collections/museums emerge organically from
+      Wikimedia Commons categories and file `extmetadata`.
+    - Balances `russia` (~1/3) vs `world` (~2/3) and root categories using
+      historical occurrence counts rather than trusting LLM randomness.
+    - Reuses `get_with_transient_retry` from `clients/_http.py` and always sends
+      an explicit Wikimedia-compliant `User-Agent` header.
+    - Never crops photographs; only downscales oversized images proportionally.
     - Zero `Any`, zero `object`, zero silent `except Exception`.
 
 Dependencies:
-    asyncio, io, secrets, collections.abc, dataclasses, typing, httpx, loguru, PIL,
-    bot_core.domain.exceptions, bot_core.infrastructure.clients._http.
+    asyncio, html, io, re, secrets, urllib.parse, collections.abc, dataclasses,
+    typing, httpx, loguru, PIL, bot_core.domain.exceptions,
+    bot_core.domain.formatting, bot_core.infrastructure.clients._http.
 
 Extension Point:
-    Add new open-access museum providers (e.g. Rijksmuseum, Europeana) alongside
-    `_pick_from_met` and `_pick_from_aic`.
+    Adjust root category pools or subcategory stop-words here without modifying
+    the modifier or subagent pipeline.
 """
 
 from __future__ import annotations
 
 import asyncio
+import html
 import io
+import re
 import secrets
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
+from urllib.parse import quote
 
 import httpx
 from loguru import logger
@@ -38,86 +48,180 @@ from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import JsonValue
 from bot_core.infrastructure.clients._http import get_with_transient_retry
 
-_MET_BASE_URL: Final[str] = "https://collectionapi.metmuseum.org/public/collection/v1"
-_AIC_BASE_URL: Final[str] = "https://api.artic.edu/api/v1"
-_AIC_DEFAULT_IIIF: Final[str] = "https://www.artic.edu/iiif/2"
+_COMMONS_API_URL: Final[str] = "https://commons.wikimedia.org/w/api.php"
+_COMMONS_WIKI_BASE: Final[str] = "https://commons.wikimedia.org/wiki/"
+_WIKIMEDIA_USER_AGENT: Final[str] = (
+    "SunshineBot/3.2 (https://github.com/MacSurmak/sunshine-bot; personal non-commercial digest)"
+)
+
 _DEFAULT_TIMEOUT_SEC: Final[float] = 15.0
 _IMAGE_TIMEOUT_SEC: Final[float] = 20.0
 _MAX_ATTEMPTS: Final[int] = 2
 _RETRY_DELAY_SEC: Final[float] = 1.0
-_MIN_CAROUSEL_IMAGES: Final[int] = 2
 _MAX_CAROUSEL_IMAGES: Final[int] = 4
-_MAX_CANDIDATE_PROBES: Final[int] = 8
+_SUBCAT_LIMIT: Final[int] = 50
+_FILE_BATCH_LIMIT: Final[int] = 24
+_THUMB_WIDTH_PX: Final[int] = 1280
+_MIN_SOURCE_EDGE_PX: Final[int] = 600
 _MIN_IMAGE_EDGE_PX: Final[int] = 64
 _MAX_IMAGE_EDGE_PX: Final[int] = 2048
 _MAX_IMAGE_BYTES: Final[int] = 4 * 1024 * 1024
 _JPEG_QUALITY: Final[int] = 88
-_HTTP_OK: Final[int] = 200
+_MAX_METADATA_CHARS: Final[int] = 900
+_MIN_WALK_DEPTH: Final[int] = 1
+_MAX_WALK_DEPTH: Final[int] = 3
+_MAX_WALK_ATTEMPTS: Final[int] = 5
+_RUSSIA_TARGET_SHARE: Final[float] = 1.0 / 3.0
+_BALANCE_ROLL_SCALE: Final[int] = 100
+_RUSSIA_BOOST_PERCENT: Final[int] = 75
+_RUSSIA_DAMPEN_PERCENT: Final[int] = 15
+_RUSSIA_BASE_PERCENT: Final[int] = 34
 
-_CURATED_TOPICS: Final[tuple[str, ...]] = (
-    "porcelain floral",
-    "folk ornament",
-    "botanical print",
-    "embroidered textile",
-    "painted ceramic",
-    "book illustration",
-    "miniature toy",
-    "lacquer box",
-    "folk embroidery",
-    "ceramic figurine",
-    "woodblock flower",
-    "tapestry bird",
-    "floral glass vase",
-    "enamel ornament",
-    "delftware tile",
-    "cloisonne floral",
-    "lace textile",
-    "dollhouse miniature",
-    "illuminated manuscript",
-    "folk woodcarving",
-    "kimono pattern",
-    "painted wooden box",
+_ALLOWED_MIMES: Final[frozenset[str]] = frozenset(
+    {"image/jpeg", "image/png", "image/webp"}
 )
 
-_AIC_FIELDS: Final[str] = (
-    "id,title,date_display,place_of_origin,artist_display,"
-    "medium_display,dimensions,department_title,image_id,alt_image_ids"
+_HTML_TAG_RE: Final[re.Pattern[str]] = re.compile(r"<[^>]+>")
+_WHITESPACE_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
+
+_RUSSIA_ROOT_CATEGORIES: Final[tuple[str, ...]] = (
+    "Russian folk art",
+    "Russian folk crafts",
+    "Russian peasant domestic objects",
+    "Wooden architecture in Russia",
+    "Lacquerware of Russia",
+    "Porcelain of Russia",
+)
+
+_WORLD_ROOT_CATEGORIES: Final[tuple[str, ...]] = (
+    "Folk art",
+    "Decorative arts",
+    "Embroidery",
+    "Botanical illustrations",
+    "Illuminated manuscripts by place of creation",
+    "Dollhouses",
+    "Porcelain plates",
+    "Lacquerware of Japan",
+    "Ceramics",
+    "Woodcarving",
+    "Traditional textiles",
+    "Lace",
+)
+
+_SUBCAT_BLOCKLIST: Final[tuple[str, ...]] = (
+    "by year",
+    "by decade",
+    "by century",
+    "by date",
+    "by artist",
+    "by creator",
+    "by maker",
+    "by illustrator",
+    "by patron",
+    "by owner",
+    "by receiver",
+    "stub",
+    "maintenance",
+    "needing",
+    "svg",
+    "icons",
+    "logos",
+    "maps",
+    "diagrams",
+    "wikipedia",
+    "commons",
+    "categories",
+    "users",
+    "videos",
+    "audio",
+    "flags",
+    "stamps",
+    "coins",
+    "templates",
+    "black and white",
+    "monochrome",
+    "people",
+    "portraits",
+    "books about",
+    "exhibitions",
+    "stalinist",
+    "proverbs",
+    "chastushka",
+    "ded moroz",
 )
 
 
 class MuseumClientError(BotCoreError):
-    """Raised when museum discovery or image retrieval fails across all providers."""
+    """Raised when Wikimedia Commons category discovery or image retrieval fails."""
 
 
 @dataclass(frozen=True)
-class MuseumArtifact:
-    """Verified public-domain museum artifact with 1..N real photo URLs."""
+class CommonsMediaItem:
+    """Single verified public Wikimedia Commons photograph with extracted `extmetadata`."""
+
+    page_id: int
+    title: str
+    image_url: str
+    page_url: str
+    description: str
+    artist: str
+    date_display: str
+    institution: str
+    credit: str
+    license_name: str
+
+
+@dataclass(frozen=True)
+class MuseumDiscovery:
+    """Result of a random walk to one specific Commons category with 1..4 real photos."""
 
     unique_id: str
-    museum_name: str
-    title: str
-    date_display: str
-    origin: str
-    artist: str
-    medium: str
-    dimensions: str
-    department: str
-    object_url: str
-    image_urls: tuple[str, ...]
+    region_bucket: str
+    root_category: str
+    leaf_category: str
+    category_path: tuple[str, ...]
+    category_url: str
+    items: tuple[CommonsMediaItem, ...]
 
 
 def _as_clean_str(raw: JsonValue) -> str:
     return raw.strip() if isinstance(raw, str) else ""
 
 
-def _parse_str_list(raw: JsonValue) -> tuple[str, ...]:
-    if not isinstance(raw, list):
-        return ()
-    out: list[str] = []
-    for item in raw:
-        if isinstance(item, str) and item.strip():
-            out.append(item.strip())
-    return tuple(out)
+def _strip_html(raw: JsonValue) -> str:
+    text = _as_clean_str(raw)
+    if not text:
+        return ""
+    no_tags = _HTML_TAG_RE.sub(" ", text)
+    unescaped = html.unescape(no_tags)
+    collapsed = _WHITESPACE_RE.sub(" ", unescaped).strip()
+    if len(collapsed) > _MAX_METADATA_CHARS:
+        return collapsed[:_MAX_METADATA_CHARS].rstrip() + "…"
+    return collapsed
+
+
+def _extract_meta_field(extmeta: dict[str, JsonValue], key: str) -> str:
+    entry = extmeta.get(key)
+    if isinstance(entry, dict):
+        return _strip_html(entry.get("value"))
+    return ""
+
+
+def _clean_category_name(raw_title: str) -> str:
+    cleaned = raw_title.strip()
+    if cleaned.startswith("Category:"):
+        return cleaned.removeprefix("Category:").strip()
+    return cleaned
+
+
+def _category_url(category_name: str) -> str:
+    slug = quote(category_name.replace(" ", "_"), safe=":/(),-")
+    return f"{_COMMONS_WIKI_BASE}Category:{slug}"
+
+
+def _is_clean_subcategory(name: str) -> bool:
+    lowered = name.casefold()
+    return not any(token in lowered for token in _SUBCAT_BLOCKLIST)
 
 
 def _normalize_image_bytes(raw_bytes: bytes) -> bytes:
@@ -145,84 +249,85 @@ def _normalize_image_bytes(raw_bytes: bytes) -> bytes:
         raise MuseumClientError(msg) from exc
 
 
-def _parse_met_object(payload: dict[str, JsonValue]) -> MuseumArtifact | None:
-    if payload.get("isPublicDomain") is not True:
-        return None
-    raw_id = payload.get("objectID")
-    if not isinstance(raw_id, int):
-        return None
-    primary = _as_clean_str(payload.get("primaryImageSmall")) or _as_clean_str(payload.get("primaryImage"))
-    if not primary:
-        return None
-    extras = _parse_str_list(payload.get("additionalImages"))
-    deduped_urls: list[str] = [primary]
-    for url in extras:
-        if url not in deduped_urls:
-            deduped_urls.append(url)
-        if len(deduped_urls) >= _MAX_CAROUSEL_IMAGES:
-            break
-
-    title = _as_clean_str(payload.get("title"))
-    if not title:
-        return None
-    origin_parts = [
-        part
-        for part in (
-            _as_clean_str(payload.get("culture")),
-            _as_clean_str(payload.get("country")),
-        )
-        if part
-    ]
-    object_url = _as_clean_str(payload.get("objectURL")) or f"https://www.metmuseum.org/art/collection/search/{raw_id}"
-    return MuseumArtifact(
-        unique_id=f"met:{raw_id}",
-        museum_name="The Metropolitan Museum of Art",
-        title=title,
-        date_display=_as_clean_str(payload.get("objectDate")),
-        origin=", ".join(dict.fromkeys(origin_parts)),
-        artist=_as_clean_str(payload.get("artistDisplayName")),
-        medium=_as_clean_str(payload.get("medium")),
-        dimensions=_as_clean_str(payload.get("dimensions")),
-        department=_as_clean_str(payload.get("department")),
-        object_url=object_url,
-        image_urls=tuple(deduped_urls),
-    )
+def _pick_region_bucket(region_counts: Mapping[str, int]) -> str:
+    """Balances `russia` (~1/3) and `world` (~2/3) deterministically against history."""
+    r_cnt = region_counts.get("russia", 0)
+    w_cnt = region_counts.get("world", 0)
+    total = r_cnt + w_cnt
+    if total == 0:
+        threshold = _RUSSIA_BASE_PERCENT
+    else:
+        current_share = r_cnt / total
+        if current_share < _RUSSIA_TARGET_SHARE:
+            threshold = _RUSSIA_BOOST_PERCENT
+        else:
+            threshold = _RUSSIA_DAMPEN_PERCENT
+    return "russia" if secrets.randbelow(_BALANCE_ROLL_SCALE) < threshold else "world"
 
 
-def _parse_aic_item(item: dict[str, JsonValue], *, iiif_base: str) -> MuseumArtifact | None:
-    raw_id = item.get("id")
-    if not isinstance(raw_id, int):
+def _pick_balanced_root(
+    roots: tuple[str, ...],
+    *,
+    root_counts: Mapping[str, int],
+) -> str:
+    min_count = min(root_counts.get(cat, 0) for cat in roots)
+    least_used = [cat for cat in roots if root_counts.get(cat, 0) == min_count]
+    return least_used[secrets.randbelow(len(least_used))]
+
+
+def _parse_commons_page(
+    page: dict[str, JsonValue],
+    *,
+    excluded_ids: frozenset[str],
+) -> CommonsMediaItem | None:
+    raw_pid = page.get("pageid")
+    info_list = page.get("imageinfo")
+    if (
+        not isinstance(raw_pid, int)
+        or f"commons:{raw_pid}" in excluded_ids
+        or not isinstance(info_list, list)
+        or not info_list
+        or not isinstance(info_list[0], dict)
+    ):
         return None
-    image_id = _as_clean_str(item.get("image_id"))
-    title = _as_clean_str(item.get("title"))
-    if not image_id or not title:
+    first_info = info_list[0]
+    mime = _as_clean_str(first_info.get("mime")).casefold()
+    width = first_info.get("width")
+    height = first_info.get("height")
+    image_url = _as_clean_str(first_info.get("thumburl")) or _as_clean_str(first_info.get("url"))
+    page_url = _as_clean_str(first_info.get("descriptionurl"))
+    if (
+        mime not in _ALLOWED_MIMES
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+        or width < _MIN_SOURCE_EDGE_PX
+        or height < _MIN_SOURCE_EDGE_PX
+        or not image_url
+        or not page_url
+    ):
         return None
-    alt_ids = _parse_str_list(item.get("alt_image_ids"))
-    image_ids: list[str] = [image_id]
-    for alt in alt_ids:
-        if alt not in image_ids:
-            image_ids.append(alt)
-        if len(image_ids) >= _MAX_CAROUSEL_IMAGES:
-            break
-    base = iiif_base.rstrip("/")
-    image_urls = tuple(f"{base}/{img_id}/full/843,/0/default.jpg" for img_id in image_ids)
-    return MuseumArtifact(
-        unique_id=f"aic:{raw_id}",
-        museum_name="Art Institute of Chicago",
-        title=title,
-        date_display=_as_clean_str(item.get("date_display")),
-        origin=_as_clean_str(item.get("place_of_origin")),
-        artist=_as_clean_str(item.get("artist_display")),
-        medium=_as_clean_str(item.get("medium_display")),
-        dimensions=_as_clean_str(item.get("dimensions")),
-        department=_as_clean_str(item.get("department_title")),
-        object_url=f"https://www.artic.edu/artworks/{raw_id}",
-        image_urls=image_urls,
+    raw_title = _as_clean_str(page.get("title")).removeprefix("File:").strip()
+
+    raw_ext = first_info.get("extmetadata")
+    extmeta: dict[str, JsonValue] = raw_ext if isinstance(raw_ext, dict) else {}
+    obj_name = _extract_meta_field(extmeta, "ObjectName")
+    desc = _extract_meta_field(extmeta, "ImageDescription")
+    return CommonsMediaItem(
+        page_id=raw_pid,
+        title=obj_name or raw_title,
+        image_url=image_url,
+        page_url=page_url,
+        description=desc,
+        artist=_extract_meta_field(extmeta, "Artist"),
+        date_display=_extract_meta_field(extmeta, "DateTimeOriginal"),
+        institution=_extract_meta_field(extmeta, "Institution"),
+        credit=_extract_meta_field(extmeta, "Credit"),
+        license_name=_extract_meta_field(extmeta, "LicenseShortName"),
     )
 
 
 class MuseumClient:
-    """Async open-access museum discovery and image download client."""
+    """Async global Wikimedia Commons random-walk discovery and image download client."""
 
     def __init__(
         self,
@@ -233,137 +338,178 @@ class MuseumClient:
         self._http = http_client
         self._timeout = timeout_sec
 
-    async def _pick_from_met(
-        self,
-        *,
-        query: str,
-        excluded_ids: frozenset[str],
-    ) -> MuseumArtifact | None:
+    async def _list_subcategories(self, category_name: str) -> list[str]:
         resp = await get_with_transient_retry(
             self._http,
-            f"{_MET_BASE_URL}/search",
-            params={"hasImages": "true", "q": query},
-            timeout_sec=self._timeout,
-            max_attempts=_MAX_ATTEMPTS,
-            base_delay_sec=_RETRY_DELAY_SEC,
-            service_label="MetMuseum search",
-        )
-        resp.raise_for_status()
-        raw_payload: JsonValue = resp.json()
-        if not isinstance(raw_payload, dict):
-            return None
-        raw_ids = raw_payload.get("objectIDs")
-        if not isinstance(raw_ids, list) or not raw_ids:
-            return None
-        int_ids = [
-            oid
-            for oid in raw_ids
-            if isinstance(oid, int) and f"met:{oid}" not in excluded_ids
-        ]
-        if not int_ids:
-            return None
-
-        best_single: MuseumArtifact | None = None
-        pool = list(int_ids)
-        probes = min(_MAX_CANDIDATE_PROBES, len(pool))
-        for _ in range(probes):
-            oid = pool.pop(secrets.randbelow(len(pool)))
-            obj_resp = await get_with_transient_retry(
-                self._http,
-                f"{_MET_BASE_URL}/objects/{oid}",
-                params={},
-                timeout_sec=self._timeout,
-                max_attempts=_MAX_ATTEMPTS,
-                base_delay_sec=_RETRY_DELAY_SEC,
-                service_label="MetMuseum object",
-            )
-            if obj_resp.status_code != _HTTP_OK:
-                continue
-            obj_payload: JsonValue = obj_resp.json()
-            if not isinstance(obj_payload, dict):
-                continue
-            artifact = _parse_met_object(obj_payload)
-            if artifact is None:
-                continue
-            if len(artifact.image_urls) >= _MIN_CAROUSEL_IMAGES:
-                return artifact
-            if best_single is None:
-                best_single = artifact
-        return best_single
-
-    async def _pick_from_aic(
-        self,
-        *,
-        query: str,
-        excluded_ids: frozenset[str],
-    ) -> MuseumArtifact | None:
-        resp = await get_with_transient_retry(
-            self._http,
-            f"{_AIC_BASE_URL}/artworks/search",
+            _COMMONS_API_URL,
             params={
-                "q": query,
-                "query[term][is_public_domain]": "true",
-                "fields": _AIC_FIELDS,
-                "limit": 25,
+                "action": "query",
+                "list": "categorymembers",
+                "cmtitle": f"Category:{category_name}",
+                "cmtype": "subcat",
+                "cmlimit": _SUBCAT_LIMIT,
+                "format": "json",
+                "formatversion": "2",
             },
+            headers={"User-Agent": _WIKIMEDIA_USER_AGENT},
             timeout_sec=self._timeout,
             max_attempts=_MAX_ATTEMPTS,
             base_delay_sec=_RETRY_DELAY_SEC,
-            service_label="ArtInstituteChicago search",
+            service_label="WikimediaCommons subcats",
         )
         resp.raise_for_status()
-        raw_payload: JsonValue = resp.json()
-        if not isinstance(raw_payload, dict):
-            return None
-        cfg = raw_payload.get("config")
-        iiif_base = (
-            _as_clean_str(cfg.get("iiif_url"))
-            if isinstance(cfg, dict)
-            else ""
-        ) or _AIC_DEFAULT_IIIF
-        raw_data = raw_payload.get("data")
-        if not isinstance(raw_data, list):
-            return None
-
-        candidates: list[MuseumArtifact] = []
-        for entry in raw_data:
+        payload: JsonValue = resp.json()
+        if not isinstance(payload, dict):
+            return []
+        query_block = payload.get("query")
+        if not isinstance(query_block, dict):
+            return []
+        members = query_block.get("categorymembers")
+        if not isinstance(members, list):
+            return []
+        out: list[str] = []
+        for entry in members:
             if not isinstance(entry, dict):
                 continue
-            artifact = _parse_aic_item(entry, iiif_base=iiif_base)
-            if artifact is not None and artifact.unique_id not in excluded_ids:
-                candidates.append(artifact)
-        if not candidates:
-            return None
-        multi = [item for item in candidates if len(item.image_urls) >= _MIN_CAROUSEL_IMAGES]
-        pool = multi if multi else candidates
-        return pool[secrets.randbelow(len(pool))]
+            name = _clean_category_name(_as_clean_str(entry.get("title")))
+            if name and _is_clean_subcategory(name):
+                out.append(name)
+        return out
 
-    async def pick_random_object(
+    async def _fetch_category_files(
+        self,
+        category_name: str,
+        *,
+        excluded_ids: frozenset[str],
+    ) -> list[CommonsMediaItem]:
+        resp = await get_with_transient_retry(
+            self._http,
+            _COMMONS_API_URL,
+            params={
+                "action": "query",
+                "generator": "categorymembers",
+                "gcmtitle": f"Category:{category_name}",
+                "gcmtype": "file",
+                "gcmlimit": _FILE_BATCH_LIMIT,
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime|extmetadata",
+                "iiurlwidth": _THUMB_WIDTH_PX,
+                "format": "json",
+                "formatversion": "2",
+            },
+            headers={"User-Agent": _WIKIMEDIA_USER_AGENT},
+            timeout_sec=self._timeout,
+            max_attempts=_MAX_ATTEMPTS,
+            base_delay_sec=_RETRY_DELAY_SEC,
+            service_label="WikimediaCommons files",
+        )
+        resp.raise_for_status()
+        payload: JsonValue = resp.json()
+        if not isinstance(payload, dict):
+            return []
+        query_block = payload.get("query")
+        if not isinstance(query_block, dict):
+            return []
+        pages = query_block.get("pages")
+        if not isinstance(pages, list):
+            return []
+        items: list[CommonsMediaItem] = []
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            parsed = _parse_commons_page(page, excluded_ids=excluded_ids)
+            if parsed is not None:
+                items.append(parsed)
+        return items
+
+    async def _walk_from_root(
+        self,
+        *,
+        region_bucket: str,
+        root_category: str,
+        excluded_ids: frozenset[str],
+        excluded_categories: frozenset[str],
+    ) -> MuseumDiscovery | None:
+        trail: list[str] = [root_category]
+        target_depth = _MIN_WALK_DEPTH + secrets.randbelow(_MAX_WALK_DEPTH - _MIN_WALK_DEPTH + 1)
+        current = root_category
+        for _ in range(target_depth):
+            subcats = await self._list_subcategories(current)
+            fresh = [
+                cat for cat in subcats if cat not in trail and cat not in excluded_categories
+            ]
+            if not fresh:
+                break
+            current = fresh[secrets.randbelow(len(fresh))]
+            trail.append(current)
+
+        # Backtrack up the trail if the deepest leaf has no eligible images.
+        for depth_idx in range(len(trail) - 1, -1, -1):
+            candidate_cat = trail[depth_idx]
+            if depth_idx > 0 and candidate_cat in excluded_categories:
+                continue
+            files = await self._fetch_category_files(candidate_cat, excluded_ids=excluded_ids)
+            if not files:
+                continue
+            pool = list(files)
+            chosen: list[CommonsMediaItem] = []
+            for _ in range(min(_MAX_CAROUSEL_IMAGES, len(pool))):
+                chosen.append(pool.pop(secrets.randbelow(len(pool))))
+            effective_path = tuple(trail[: depth_idx + 1])
+            return MuseumDiscovery(
+                unique_id=f"commons_cat:{candidate_cat}",
+                region_bucket=region_bucket,
+                root_category=root_category,
+                leaf_category=candidate_cat,
+                category_path=effective_path,
+                category_url=_category_url(candidate_cat),
+                items=tuple(chosen),
+            )
+        return None
+
+    async def discover_random_object(
         self,
         *,
         excluded_ids: Iterable[str] = (),
-    ) -> MuseumArtifact:
-        """Selects one verified public-domain museum artifact avoiding `excluded_ids`."""
-        excluded = frozenset(excluded_ids)
-        topics = list(_CURATED_TOPICS)
-        providers = [self._pick_from_met, self._pick_from_aic]
-        if secrets.randbelow(2) == 1:
-            providers.reverse()
+        excluded_categories: Iterable[str] = (),
+        region_counts: Mapping[str, int] | None = None,
+        root_counts: Mapping[str, int] | None = None,
+    ) -> MuseumDiscovery:
+        """Runs a balanced cryptographic random walk over Wikimedia Commons categories."""
+        ex_ids = frozenset(excluded_ids)
+        ex_cats = frozenset(excluded_categories)
+        reg_counts: Mapping[str, int] = region_counts if region_counts is not None else {}
+        rt_counts: Mapping[str, int] = root_counts if root_counts is not None else {}
 
         errors: list[str] = []
-        for provider in providers:
-            query = topics[secrets.randbelow(len(topics))]
+        tried_roots: set[str] = set()
+        for attempt in range(_MAX_WALK_ATTEMPTS):
+            bucket = _pick_region_bucket(reg_counts)
+            roots = _RUSSIA_ROOT_CATEGORIES if bucket == "russia" else _WORLD_ROOT_CATEGORIES
+            remaining = tuple(cat for cat in roots if cat not in tried_roots)
+            root_cat = _pick_balanced_root(remaining or roots, root_counts=rt_counts)
+            tried_roots.add(root_cat)
             try:
-                artifact = await provider(query=query, excluded_ids=excluded)
+                discovery = await self._walk_from_root(
+                    region_bucket=bucket,
+                    root_category=root_cat,
+                    excluded_ids=ex_ids,
+                    excluded_categories=ex_cats,
+                )
             except (httpx.HTTPError, ValueError) as exc:
-                logger.warning("Museum provider {} failed for '{}': {}", provider.__name__, query, exc)
-                errors.append(f"{provider.__name__}: {exc}")
+                logger.warning(
+                    "Wikimedia Commons walk failed (attempt {}, root='{}'): {}",
+                    attempt + 1,
+                    root_cat,
+                    exc,
+                )
+                errors.append(f"{root_cat}: {exc}")
                 continue
-            if artifact is not None:
-                return artifact
+            if discovery is not None:
+                return discovery
 
-        detail = "; ".join(errors) if errors else "no matching public-domain objects found"
-        msg = f"Failed to discover a museum artifact: {detail}"
+        detail = "; ".join(errors) if errors else "no eligible categories with high-res photos found"
+        msg = f"Failed to discover a museum/craft item via Wikimedia Commons: {detail}"
         raise MuseumClientError(msg)
 
     async def download_images(
@@ -381,10 +527,11 @@ class MuseumClient:
                     self._http,
                     url,
                     params={},
+                    headers={"User-Agent": _WIKIMEDIA_USER_AGENT},
                     timeout_sec=_IMAGE_TIMEOUT_SEC,
                     max_attempts=_MAX_ATTEMPTS,
                     base_delay_sec=_RETRY_DELAY_SEC,
-                    service_label="Museum image download",
+                    service_label="WikimediaCommons image download",
                 )
                 resp.raise_for_status()
                 normalized = await asyncio.to_thread(_normalize_image_bytes, resp.content)
@@ -393,6 +540,38 @@ class MuseumClient:
                 logger.warning("Skipping museum image {}: {}", url, exc)
                 continue
         if not out:
-            msg = "Failed to download any valid museum artifact image"
+            msg = "Failed to download any valid museum/craft image"
+            raise MuseumClientError(msg)
+        return tuple(out)
+
+    async def download_discovery_images(
+        self,
+        items: Iterable[CommonsMediaItem],
+        *,
+        max_images: int = _MAX_CAROUSEL_IMAGES,
+    ) -> tuple[tuple[CommonsMediaItem, bytes], ...]:
+        """Downloads full-frame images for `items` without cropping, preserving item pairing."""
+        selected = list(items)[:max_images]
+        out: list[tuple[CommonsMediaItem, bytes]] = []
+        for item in selected:
+            try:
+                resp = await get_with_transient_retry(
+                    self._http,
+                    item.image_url,
+                    params={},
+                    headers={"User-Agent": _WIKIMEDIA_USER_AGENT},
+                    timeout_sec=_IMAGE_TIMEOUT_SEC,
+                    max_attempts=_MAX_ATTEMPTS,
+                    base_delay_sec=_RETRY_DELAY_SEC,
+                    service_label="WikimediaCommons image download",
+                )
+                resp.raise_for_status()
+                normalized = await asyncio.to_thread(_normalize_image_bytes, resp.content)
+                out.append((item, normalized))
+            except (httpx.HTTPError, MuseumClientError) as exc:
+                logger.warning("Skipping museum image {}: {}", item.image_url, exc)
+                continue
+        if not out:
+            msg = "Failed to download any valid museum/craft image"
             raise MuseumClientError(msg)
         return tuple(out)

@@ -36,6 +36,7 @@ async def get_with_transient_retry(
     max_attempts: int,
     base_delay_sec: float,
     service_label: str,
+    headers: Mapping[str, str] | None = None,
     linear_backoff: bool = True,
 ) -> httpx.Response:
     """Executes an `httpx.AsyncClient.get` call with retry on transient timeout/connect errors."""
@@ -45,6 +46,7 @@ async def get_with_transient_retry(
             return await http.get(
                 url,
                 params=params,
+                headers=headers,
                 timeout=timeout_sec,
             )
         except (httpx.TimeoutException, httpx.ConnectError) as exc:

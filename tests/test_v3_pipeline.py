@@ -140,7 +140,7 @@ from bot_core.infrastructure.clients.llm import (
     ToolSchema,
     make_user_message,
 )
-from bot_core.infrastructure.clients.museum import MuseumArtifact, MuseumClient
+from bot_core.infrastructure.clients.museum import CommonsMediaItem, MuseumClient, MuseumDiscovery
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openalex import (
     OpenAlexClient,
@@ -2251,138 +2251,210 @@ async def test_digest_service_fails_fast_when_dag_produces_zero_briefs(
 
 
 @pytest.mark.asyncio
-async def test_museum_client_fetches_met_and_aic_carousel_images_without_cropping() -> None:
-    """MuseumClient parses The Met + AIC public-domain artifacts, avoids excluded_ids, and keeps full frames."""
+async def test_museum_client_walks_commons_categories_filters_junk_and_downloads_full_frame() -> None:
+    """MuseumClient performs random walk on Wikimedia Commons, skips junk subcats, balances Russia/World, and never crops."""
     jpg_a = _make_synthetic_jpeg("h_grad")
     jpg_b = _make_synthetic_jpeg("checker")
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if "collectionapi.metmuseum.org/public/collection/v1/search" in url:
-            return httpx.Response(200, json={"objectIDs": [101, 202]})
-        if "collectionapi.metmuseum.org/public/collection/v1/objects/202" in url:
+        assert "SunshineBot" in request.headers.get("User-Agent", "")
+        if "list=categorymembers" in url:
+            if "Permogorsk" in url:
+                return httpx.Response(200, json={"query": {"categorymembers": []}})
             return httpx.Response(
                 200,
                 json={
-                    "objectID": 202,
-                    "isPublicDomain": True,
-                    "title": "Floral Porcelain Teapot",
-                    "objectDate": "ca. 1765",
-                    "culture": "Meissen",
-                    "country": "Germany",
-                    "artistDisplayName": "Meissen Manufactory",
-                    "medium": "Hard-paste porcelain",
-                    "dimensions": "12 x 18 cm",
-                    "department": "European Sculpture and Decorative Arts",
-                    "objectURL": "https://www.metmuseum.org/art/collection/search/202",
-                    "primaryImageSmall": "https://images.metmuseum.org/202_main.jpg",
-                    "additionalImages": ["https://images.metmuseum.org/202_side.jpg"],
+                    "query": {
+                        "categorymembers": [
+                            {"pageid": 1, "ns": 14, "title": "Category:Russian folk art by year"},
+                            {"pageid": 2, "ns": 14, "title": "Category:SVG logos of folk art"},
+                            {"pageid": 3, "ns": 14, "title": "Category:Permogorsk painting"},
+                        ]
+                    }
                 },
             )
-        if "api.artic.edu/api/v1/artworks/search" in url:
+        if "generator=categorymembers" in url:
             return httpx.Response(
                 200,
                 json={
-                    "config": {"iiif_url": "https://www.artic.edu/iiif/2"},
-                    "data": [
-                        {
-                            "id": 555,
-                            "title": "Botanical Study",
-                            "date_display": "1820",
-                            "place_of_origin": "France",
-                            "artist_display": "Unknown",
-                            "medium_display": "Watercolor on paper",
-                            "dimensions": "20 x 15 cm",
-                            "department_title": "Prints and Drawings",
-                            "image_id": "img-main",
-                            "alt_image_ids": ["img-alt"],
-                        }
-                    ],
+                    "query": {
+                        "pages": [
+                            {
+                                "pageid": 1001,
+                                "title": "File:Tiny_icon.png",
+                                "imageinfo": [
+                                    {
+                                        "url": "https://upload.wikimedia.org/tiny.png",
+                                        "descriptionurl": "https://commons.wikimedia.org/wiki/File:Tiny_icon.png",
+                                        "width": 120,
+                                        "height": 120,
+                                        "mime": "image/png",
+                                    }
+                                ],
+                            },
+                            {
+                                "pageid": 1002,
+                                "title": "File:Permogorsk_distaff_1.jpg",
+                                "imageinfo": [
+                                    {
+                                        "url": "https://upload.wikimedia.org/perm_1_full.jpg",
+                                        "thumburl": "https://upload.wikimedia.org/perm_1_1280.jpg",
+                                        "descriptionurl": "https://commons.wikimedia.org/wiki/File:Permogorsk_distaff_1.jpg",
+                                        "width": 1600,
+                                        "height": 2000,
+                                        "mime": "image/jpeg",
+                                        "extmetadata": {
+                                            "ObjectName": {"value": "Permogorsk painted distaff"},
+                                            "ImageDescription": {"value": "<p>Northern Dvina painted wooden distaff, 19th century.</p>"},
+                                            "Institution": {"value": "Russian Museum"},
+                                            "DateTimeOriginal": {"value": "1880s"},
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "pageid": 1003,
+                                "title": "File:Permogorsk_distaff_2.jpg",
+                                "imageinfo": [
+                                    {
+                                        "url": "https://upload.wikimedia.org/perm_2_full.jpg",
+                                        "thumburl": "https://upload.wikimedia.org/perm_2_1280.jpg",
+                                        "descriptionurl": "https://commons.wikimedia.org/wiki/File:Permogorsk_distaff_2.jpg",
+                                        "width": 1400,
+                                        "height": 1800,
+                                        "mime": "image/jpeg",
+                                        "extmetadata": {
+                                            "ImageDescription": {"value": "Detail of Sirin bird motif on white ground."},
+                                        },
+                                    }
+                                ],
+                            },
+                        ]
+                    }
                 },
             )
-        if "202_main.jpg" in url or "img-main" in url:
+        if "perm_1_1280.jpg" in url:
             return httpx.Response(200, content=jpg_a)
-        if "202_side.jpg" in url or "img-alt" in url:
+        if "perm_2_1280.jpg" in url:
             return httpx.Response(200, content=jpg_b)
         return httpx.Response(404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         client = MuseumClient(http_client=http_client)
-        artifact = await client.pick_random_object(excluded_ids=("met:101",))
-        assert artifact.unique_id in ("met:202", "aic:555")
-        assert len(artifact.image_urls) == 2
-        imgs = await client.download_images(artifact.image_urls)
-        assert len(imgs) == 2
-        for raw in imgs:
+        discovery = await client.discover_random_object(
+            region_counts={"russia": 0, "world": 10},
+        )
+        assert discovery.leaf_category == "Permogorsk painting"
+        assert len(discovery.items) == 2
+        assert all("<p>" not in item.description for item in discovery.items)
+        downloaded = await client.download_discovery_images(discovery.items)
+        assert len(downloaded) == 2
+        for _, raw in downloaded:
             with Image.open(io.BytesIO(raw)) as parsed:
                 assert parsed.size == (64, 64)
 
 
 @pytest.mark.asyncio
-async def test_museum_object_modifier_publishes_carousel_details_and_history_tag() -> None:
-    """MuseumObjectModifier publishes slideshow, collapsible details with museum link, brief, and history tag."""
+async def test_museum_object_modifier_filters_frames_with_vlm_uses_searxng_and_tags_history() -> None:
+    """MuseumObjectModifier passes all frames to VLM + SearXNG, keeps only VLM-selected frames, and records 4 history tags."""
     jpg_a = _make_synthetic_jpeg("h_grad")
     jpg_b = _make_synthetic_jpeg("checker")
+    item_1 = CommonsMediaItem(
+        page_id=1002,
+        title="Permogorsk painted distaff",
+        image_url="https://upload.wikimedia.org/perm_1_1280.jpg",
+        page_url="https://commons.wikimedia.org/wiki/File:Permogorsk_distaff_1.jpg",
+        description="Northern Dvina painted wooden distaff, 19th century.",
+        artist="",
+        date_display="1880s",
+        institution="Russian Museum",
+        credit="",
+        license_name="CC0",
+    )
+    item_2 = CommonsMediaItem(
+        page_id=1003,
+        title="Museum plaque text",
+        image_url="https://upload.wikimedia.org/perm_2_1280.jpg",
+        page_url="https://commons.wikimedia.org/wiki/File:Permogorsk_distaff_2.jpg",
+        description="Information sign.",
+        artist="",
+        date_display="",
+        institution="",
+        credit="",
+        license_name="CC0",
+    )
     mock_client = MagicMock(spec=MuseumClient)
-    mock_client.pick_random_object = AsyncMock(
-        return_value=MuseumArtifact(
-            unique_id="met:202",
-            museum_name="The Metropolitan Museum of Art",
-            title="Floral Porcelain Teapot",
-            date_display="ca. 1765",
-            origin="Meissen, Germany",
-            artist="Meissen Manufactory",
-            medium="Hard-paste porcelain",
-            dimensions="12 x 18 cm",
-            department="Decorative Arts",
-            object_url="https://www.metmuseum.org/art/collection/search/202",
-            image_urls=(
-                "https://images.metmuseum.org/202_main.jpg",
-                "https://images.metmuseum.org/202_side.jpg",
-            ),
+    mock_client.discover_random_object = AsyncMock(
+        return_value=MuseumDiscovery(
+            unique_id="commons_cat:Permogorsk painting",
+            region_bucket="russia",
+            root_category="Russian folk art",
+            leaf_category="Permogorsk painting",
+            category_path=("Russian folk art", "Permogorsk painting"),
+            category_url="https://commons.wikimedia.org/wiki/Category:Permogorsk_painting",
+            items=(item_1, item_2),
         )
     )
-    mock_client.download_images = AsyncMock(return_value=(jpg_a, jpg_b))
+    mock_client.download_discovery_images = AsyncMock(return_value=((item_1, jpg_a), (item_2, jpg_b)))
+    mock_searxng = MagicMock(spec=SearxngClient)
 
     subagent_mock = MagicMock(spec=SubagentRunner)
     subagent_mock.run = AsyncMock(
         return_value=MuseumObjectSubagentOutput(
-            title_ru="Фарфоровый чайник с цветочным узором",
-            brief_summary="Небольшой фарфоровый чайник середины XVIII века с тонкой цветочной росписью и аккуратным рельефом.",
-            details_title="Мейсен, около 1765 · фарфор",
-            details_paragraphs=(
-                "Твёрдый фарфор с ручной росписью, высота 12 см.",
-                "На втором ракурсе хорошо видно форму носика и крышки.",
+            title_ru="Пермогорская роспись на северодвинской прялке",
+            brief_summary=(
+                "Расписная деревянная прялка XIX века с берегов Северной Двины: тонкий графичный контур, "
+                "белый фон и ало-зелёные побеги с птицей Сирин. Промысел сложился в деревнях Пермогорья."
             ),
+            details_title="Русский Север · пермогорская роспись",
+            details_paragraphs=(
+                "Пермогорская роспись появилась в деревнях по берегам Северной Двины в Архангельской губернии.",
+                "По белому грунту пером и тонкой кистью выводили вьющиеся стебли, ягоды и сказочную птицу Сирин.",
+            ),
+            selected_photo_indices=(1,),
+            photo_captions=(
+                PhotoCaption(photo_index=1, caption="Лопасть прялки с растительным орнаментом на белом фоне"),
+            ),
+            source_label="",
+            source_url="",
         )
     )
     ctx = PipelineContext(
         slot_id="morning",
         slot_label="Утренний",
-        reference_local_dt=datetime(2026, 12, 31, 9, 0),
+        reference_local_dt=datetime(2027, 1, 1, 9, 0),
         bus=ArtifactBus(),
         subagent=subagent_mock,
         history=parse_digest_history([]),
         session_factory=MagicMock(),
     )
-    mod = MuseumObjectModifier(museum_client=mock_client)
+    mod = MuseumObjectModifier(museum_client=mock_client, searxng_client=mock_searxng)
     await mod.run(ctx)
+
+    call_args = subagent_mock.run.call_args
+    assert call_args is not None
+    spec_arg = call_args.args[0]
+    assert any(tool.name == "search_web" for tool in spec_arg.tools)
+    assert len(call_args.kwargs["labeled_images"]) == 2
+    assert "Permogorsk painting" in call_args.kwargs["user_prompt"]
+
+    # VLM kept only frame 1 (filtered out plaque frame 2)
+    assets = ctx.bus.get(MEDIA_ASSETS)
+    assert len(assets) == 1
+    assert assets[0].asset_id == "commons:1002"
+    assert "прялки" in assets[0].caption
 
     sections = ctx.bus.get(RICH_SECTIONS)
     assert len(sections) == 1
     assert sections[0].section_id == "museum_object"
-    assert isinstance(sections[0].blocks[0], InputRichBlockSlideshow)
     assert isinstance(sections[0].blocks[1], InputRichBlockDetails)
 
-    briefs = ctx.bus.get(COMPOSER_BRIEFS)
-    assert len(briefs) == 1
-    assert briefs[0].modifier_id == "museum_object"
-    assert "Фарфоровый чайник" in briefs[0].heading
-    assert "The Metropolitan Museum of Art" in briefs[0].body
-
     tags = ctx.bus.get(HISTORY_TAGS)
-    assert tags == (HistoryTag(modifier_id="museum_object", key="museum_object_id", value="met:202"),)
-    assert len(ctx.bus.get(MEDIA_ASSETS)) == 2
+    assert HistoryTag(modifier_id="museum_object", key="museum_object_id", value="commons:1002") in tags
+    assert HistoryTag(modifier_id="museum_object", key="museum_leaf_category", value="Permogorsk painting") in tags
+    assert HistoryTag(modifier_id="museum_object", key="museum_root_category", value="Russian folk art") in tags
+    assert HistoryTag(modifier_id="museum_object", key="museum_region_bucket", value="russia") in tags
 
 
 @pytest.mark.asyncio

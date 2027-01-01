@@ -113,14 +113,18 @@ class HistorySubagentOutput(BaseModel):
 
 
 class MuseumObjectSubagentOutput(BaseModel):
-    """Structured output returned by the `museum_object` curatorial subagent."""
+    """Structured output returned by the multimodal `museum_object` curatorial subagent."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     title_ru: str = Field(min_length=2)
-    brief_summary: str = Field(min_length=30)
+    brief_summary: str = Field(min_length=40)
     details_title: str = Field(min_length=3)
-    details_paragraphs: tuple[str, ...] = Field(min_length=1, max_length=3)
+    details_paragraphs: tuple[str, ...] = Field(min_length=2, max_length=4)
+    selected_photo_indices: tuple[int, ...] = Field(min_length=1, max_length=4)
+    photo_captions: tuple[PhotoCaption, ...] = Field(min_length=1, max_length=4)
+    source_label: str = ""
+    source_url: str = ""
 
 
 def make_searxng_search_tool(
