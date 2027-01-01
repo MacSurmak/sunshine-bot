@@ -72,10 +72,16 @@ _MIN_WALK_DEPTH: Final[int] = 1
 _MAX_WALK_DEPTH: Final[int] = 3
 _MAX_WALK_ATTEMPTS: Final[int] = 5
 _RUSSIA_TARGET_SHARE: Final[float] = 1.0 / 3.0
+_MIN_RUSSIA_TARGET_SHARE: Final[float] = 0.20
+_MAX_RUSSIA_TARGET_SHARE: Final[float] = 0.55
+_REGION_SCORE_SHIFT_MAX: Final[float] = 0.15
 _BALANCE_ROLL_SCALE: Final[int] = 100
 _RUSSIA_BOOST_PERCENT: Final[int] = 75
 _RUSSIA_DAMPEN_PERCENT: Final[int] = 15
-_RUSSIA_BASE_PERCENT: Final[int] = 34
+_SCORE_WEIGHT_GAIN: Final[float] = 0.5
+_MIN_SCORE_MULTIPLIER: Final[float] = 0.5
+_MAX_SCORE_MULTIPLIER: Final[float] = 1.5
+_WEIGHT_TICKET_SCALE: Final[int] = 1000
 
 _ALLOWED_MIMES: Final[frozenset[str]] = frozenset(
     {"image/jpeg", "image/png", "image/webp"}
@@ -249,30 +255,53 @@ def _normalize_image_bytes(raw_bytes: bytes) -> bytes:
         raise MuseumClientError(msg) from exc
 
 
-def _pick_region_bucket(region_counts: Mapping[str, int]) -> str:
-    """Balances `russia` (~1/3) and `world` (~2/3) deterministically against history."""
+def _pick_region_bucket(
+    region_counts: Mapping[str, int],
+    *,
+    region_scores: Mapping[str, float] | None = None,
+) -> str:
+    """Balances `russia` and `world` against history with gentle feedback-driven shift."""
+    r_score = region_scores.get("russia", 0.0) if region_scores is not None else 0.0
+    w_score = region_scores.get("world", 0.0) if region_scores is not None else 0.0
+    target_share = max(
+        _MIN_RUSSIA_TARGET_SHARE,
+        min(_MAX_RUSSIA_TARGET_SHARE, _RUSSIA_TARGET_SHARE + (r_score - w_score) * _REGION_SCORE_SHIFT_MAX),
+    )
     r_cnt = region_counts.get("russia", 0)
     w_cnt = region_counts.get("world", 0)
     total = r_cnt + w_cnt
     if total == 0:
-        threshold = _RUSSIA_BASE_PERCENT
+        threshold = round(target_share * _BALANCE_ROLL_SCALE)
+    elif (r_cnt / total) < target_share:
+        threshold = _RUSSIA_BOOST_PERCENT
     else:
-        current_share = r_cnt / total
-        if current_share < _RUSSIA_TARGET_SHARE:
-            threshold = _RUSSIA_BOOST_PERCENT
-        else:
-            threshold = _RUSSIA_DAMPEN_PERCENT
+        threshold = _RUSSIA_DAMPEN_PERCENT
     return "russia" if secrets.randbelow(_BALANCE_ROLL_SCALE) < threshold else "world"
 
 
-def _pick_balanced_root(
+def pick_balanced_root(
     roots: tuple[str, ...],
     *,
     root_counts: Mapping[str, int],
+    root_scores: Mapping[str, float] | None = None,
 ) -> str:
-    min_count = min(root_counts.get(cat, 0) for cat in roots)
-    least_used = [cat for cat in roots if root_counts.get(cat, 0) == min_count]
-    return least_used[secrets.randbelow(len(least_used))]
+    """Weighted cryptographic root pick combining anti-repeat balance and reaction feedback."""
+    tickets: list[int] = []
+    for cat in roots:
+        usage_weight = 1.0 / float(1 + root_counts.get(cat, 0))
+        score = root_scores.get(cat, 0.0) if root_scores is not None else 0.0
+        mult = max(
+            _MIN_SCORE_MULTIPLIER,
+            min(_MAX_SCORE_MULTIPLIER, 1.0 + _SCORE_WEIGHT_GAIN * score),
+        )
+        tickets.append(max(1, round(usage_weight * mult * _WEIGHT_TICKET_SCALE)))
+    draw = secrets.randbelow(sum(tickets))
+    acc = 0
+    for cat, ticket in zip(roots, tickets, strict=True):
+        acc += ticket
+        if draw < acc:
+            return cat
+    return roots[-1]
 
 
 def _parse_commons_page(
@@ -474,6 +503,8 @@ class MuseumClient:
         excluded_categories: Iterable[str] = (),
         region_counts: Mapping[str, int] | None = None,
         root_counts: Mapping[str, int] | None = None,
+        region_scores: Mapping[str, float] | None = None,
+        root_scores: Mapping[str, float] | None = None,
     ) -> MuseumDiscovery:
         """Runs a balanced cryptographic random walk over Wikimedia Commons categories."""
         ex_ids = frozenset(excluded_ids)
@@ -484,10 +515,11 @@ class MuseumClient:
         errors: list[str] = []
         tried_roots: set[str] = set()
         for attempt in range(_MAX_WALK_ATTEMPTS):
-            bucket = _pick_region_bucket(reg_counts)
+            bucket = _pick_region_bucket(reg_counts, region_scores=region_scores)
             roots = _RUSSIA_ROOT_CATEGORIES if bucket == "russia" else _WORLD_ROOT_CATEGORIES
             remaining = tuple(cat for cat in roots if cat not in tried_roots)
-            root_cat = _pick_balanced_root(remaining or roots, root_counts=rt_counts)
+            pool = remaining if remaining else roots
+            root_cat = pick_balanced_root(pool, root_counts=rt_counts, root_scores=root_scores)
             tried_roots.add(root_cat)
             try:
                 discovery = await self._walk_from_root(

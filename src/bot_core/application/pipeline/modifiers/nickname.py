@@ -74,6 +74,7 @@ class _NicknameSubagentOutput(BaseModel):
 
 _FAVORITE_RATING_WEIGHTS: Final[MappingProxyType[int, int]] = MappingProxyType({5: 3, 4: 1})
 _LIKED_MIN_RATING: Final[int] = 4
+_DIGEST_REACTION_WEIGHT: Final[float] = 1.0
 
 
 def pick_weighted_favorite(
@@ -145,20 +146,14 @@ def build_sampler_state(
         shown_ages.append(age_days)
         if idx in rated_indices:
             continue
-        if digest.reaction in (DigestReaction.RATE_5.value, DigestReaction.RATE_4.value):
-            weight = (
-                digest.reaction_weight
-                if digest.reaction_weight > 0.0
-                else RATING_WEIGHTS[digest.reaction]
+        if digest.reaction == DigestReaction.LIKE.value:
+            likes.append(
+                ReactionRecord(word_index=idx, weight=_DIGEST_REACTION_WEIGHT, age_days=age_days)
             )
-            likes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
-        elif digest.reaction in (DigestReaction.RATE_1.value, DigestReaction.RATE_2.value):
-            weight = (
-                digest.reaction_weight
-                if digest.reaction_weight > 0.0
-                else RATING_WEIGHTS[digest.reaction]
+        elif digest.reaction == DigestReaction.MEH.value:
+            dislikes.append(
+                ReactionRecord(word_index=idx, weight=_DIGEST_REACTION_WEIGHT, age_days=age_days)
             )
-            dislikes.append(ReactionRecord(word_index=idx, weight=weight, age_days=age_days))
 
     excluded = frozenset(
         space.word_to_index[word] for word in cooldown_words if word in space.word_to_index
@@ -335,16 +330,12 @@ class NicknameModifier:
             return False
 
         primary_record = await repo.get_word_rating(primary_today.base_word)
-        primary_rating = (
-            primary_record.rating
+        primary_liked = (
+            primary_record.rating >= _LIKED_MIN_RATING
             if primary_record is not None
-            else (
-                int(primary_today.reaction)
-                if primary_today.reaction in ("1", "2", "3", "4", "5")
-                else 0
-            )
+            else primary_today.reaction == DigestReaction.LIKE.value
         )
-        if primary_rating >= _LIKED_MIN_RATING:
+        if primary_liked:
             base_word = primary_today.base_word.strip().lower()
             stripped_display = primary_today.display_word.strip()
             display_word = (stripped_display if stripped_display else base_word).lower()

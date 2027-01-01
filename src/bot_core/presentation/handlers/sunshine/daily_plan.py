@@ -83,13 +83,14 @@ async def _render_daily_plan(
     force_new: bool = False,
 ) -> None:
     now_local = datetime.now(settings.tz)
-    recent_sets = await digest_service.recent_modifier_sets()
+    history = await digest_service.planner_history()
     registered_ids = frozenset(desc.id for desc in digest_service.registered_modifiers())
     plan = await daily_plan_store.get_or_create_plan(
         plan_date=now_local.date(),
         settings=settings.digest,
         registered_ids=registered_ids,
-        recent_sets=recent_sets,
+        recent_sets=history.recent_modifier_sets,
+        modifier_scores=history.modifier_scores,
     )
     body = _format_daily_plan_html(
         plan=plan,

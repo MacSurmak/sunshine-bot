@@ -187,12 +187,10 @@ def test_digest_entry_row(l10n: LexiconSchema) -> list[InlineKeyboardButton]:
     ]
 
 
-_RATING_CHOICES: Final[tuple[DigestReaction, ...]] = (
-    DigestReaction.RATE_1,
-    DigestReaction.RATE_2,
-    DigestReaction.RATE_3,
-    DigestReaction.RATE_4,
-    DigestReaction.RATE_5,
+_REACTION_CHOICES: Final[tuple[tuple[DigestReaction, str], ...]] = (
+    (DigestReaction.LIKE, "❤️"),
+    (DigestReaction.OK, "👌"),
+    (DigestReaction.MEH, "👎"),
 )
 
 
@@ -202,17 +200,17 @@ def digest_reaction_kb(
     digest_id: int,
     is_admin: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Five-point rating buttons (`1`..`5`) plus quick nav and admin test builder entry."""
+    """Three-tier whole-digest reaction buttons (`❤️`, `👌`, `👎`) plus quick nav."""
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                text=choice.value,
+                text=label,
                 callback_data=DigestReactCb(
                     digest_id=digest_id,
                     reaction=choice.value,
                 ).pack(),
             )
-            for choice in _RATING_CHOICES
+            for choice, label in _REACTION_CHOICES
         ],
         [
             InlineKeyboardButton(
@@ -224,29 +222,6 @@ def digest_reaction_kb(
                 callback_data=MenuCb(action="main").pack(),
             ),
         ],
-    ]
-    if is_admin:
-        rows.append(test_digest_entry_row(l10n))
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def plain_digest_kb(
-    l10n: LexiconSchema,
-    *,
-    is_admin: bool = False,
-) -> InlineKeyboardMarkup:
-    """Navigation keyboard below a delivered digest without nickname rating buttons."""
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=l10n.sunshine.btn_weather,
-                callback_data=SunshineCb(action="weather").pack(),
-            ),
-            InlineKeyboardButton(
-                text=l10n.common.btn_back_main,
-                callback_data=MenuCb(action="main").pack(),
-            ),
-        ]
     ]
     if is_admin:
         rows.append(test_digest_entry_row(l10n))

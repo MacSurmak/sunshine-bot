@@ -42,6 +42,9 @@ from bot_core.domain.formatting import JsonValue
 _PLAN_KEY_PREFIX: Final[str] = "sunshine:daily_plan:"
 _PLAN_TTL_SEC: Final[int] = 48 * 3600
 _WEIGHT_SCALE: Final[int] = 1000
+_FEEDBACK_MULTIPLIER_GAIN: Final[float] = 0.5
+_MIN_ADAPTIVE_PROBABILITY: Final[float] = 0.05
+_MAX_ADAPTIVE_PROBABILITY: Final[float] = 0.95
 
 
 @dataclass(frozen=True)
@@ -210,12 +213,20 @@ def effective_probability(
     policy: DigestModifierPolicy,
     *,
     recent_sets: Sequence[frozenset[str]],
+    modifier_scores: Mapping[str, float] | None = None,
 ) -> float:
-    """Parameter-free exponential renewal probability: `p_m * (1 - exp(-p_m * d_m))`."""
+    """Feedback-adapted exponential renewal probability: `p_adj * (1 - exp(-p_adj * d_m))`."""
+    p = policy.probability
+    if modifier_scores is not None:
+        score = modifier_scores.get(mod_id, 0.0)
+        if score != 0.0:
+            p = max(
+                _MIN_ADAPTIVE_PROBABILITY,
+                min(_MAX_ADAPTIVE_PROBABILITY, p * (1.0 + _FEEDBACK_MULTIPLIER_GAIN * score)),
+            )
     distance = _recency_distance(mod_id, recent_sets)
     if distance is None:
-        return policy.probability
-    p = policy.probability
+        return p
     return p * (1.0 - math.exp(-p * distance))
 
 
@@ -269,6 +280,7 @@ def _pick_optional_for_slot(
     buckets: list[list[str]],
     usage: dict[str, int],
     recent_sets: Sequence[frozenset[str]],
+    modifier_scores: Mapping[str, float] = MappingProxyType({}),
     require_positive_weight: bool = False,
 ) -> int | None:
     eligible: list[tuple[str, float]] = []
@@ -287,6 +299,7 @@ def _pick_optional_for_slot(
             mod_id,
             policy,
             recent_sets=recent_sets,
+            modifier_scores=modifier_scores,
         )
         eligible.append((mod_id, eff_p))
     if not eligible:
@@ -305,8 +318,9 @@ def _fill_optional_modifiers(
     usage: dict[str, int],
     per_msg_bounds: tuple[int, int],
     recent_sets: Sequence[frozenset[str]],
+    modifier_scores: Mapping[str, float] = MappingProxyType({}),
 ) -> None:
-    """Two-pass slot-weight allocation driven by exponential-renewal effective probabilities."""
+    """Two-pass slot-weight allocation driven by feedback-adapted exponential renewal."""
     lo_mods, hi_mods = per_msg_bounds
     targets = [_rand_inclusive(lo_mods, hi_mods) for _ in range(count)]
 
@@ -322,6 +336,7 @@ def _fill_optional_modifiers(
                 buckets=buckets,
                 usage=usage,
                 recent_sets=recent_sets,
+                modifier_scores=modifier_scores,
                 require_positive_weight=True,
             )
 
@@ -337,6 +352,7 @@ def _fill_optional_modifiers(
                 buckets=buckets,
                 usage=usage,
                 recent_sets=recent_sets,
+                modifier_scores=modifier_scores,
             )
             if added_weight is None:
                 break
@@ -403,6 +419,7 @@ def build_daily_plan(
     settings: DigestSettings,
     registered_ids: frozenset[str],
     recent_sets: Sequence[frozenset[str]] = (),
+    modifier_scores: Mapping[str, float] = MappingProxyType({}),
     start_minute_override: int | None = None,
     count_override: int | None = None,
     index_offset: int = 0,
@@ -481,6 +498,7 @@ def build_daily_plan(
         usage=usage,
         per_msg_bounds=settings.modifiers_per_message_bounds,
         recent_sets=recent_sets,
+        modifier_scores=modifier_scores,
     )
 
     entries: list[PlannedDigest] = []
@@ -706,6 +724,7 @@ class DailyPlanStore:
         settings: DigestSettings,
         registered_ids: frozenset[str],
         recent_sets: Sequence[frozenset[str]] = (),
+        modifier_scores: Mapping[str, float] = MappingProxyType({}),
     ) -> DailyPlan:
         """Loads today's plan if already created, otherwise builds and persists a fresh one."""
         existing = await self.get_plan(plan_date)
@@ -717,6 +736,7 @@ class DailyPlanStore:
             settings=settings,
             registered_ids=registered_ids,
             recent_sets=recent_sets,
+            modifier_scores=modifier_scores,
         )
         await self.save_plan(plan)
         return plan
@@ -728,6 +748,7 @@ class DailyPlanStore:
         settings: DigestSettings,
         registered_ids: frozenset[str],
         recent_sets: Sequence[frozenset[str]] = (),
+        modifier_scores: Mapping[str, float] = MappingProxyType({}),
     ) -> DailyPlan:
         """Keeps already-past entries for today and re-rolls all remaining future entries."""
         today = now_local.date()
@@ -759,6 +780,7 @@ class DailyPlanStore:
             settings=settings,
             registered_ids=registered_ids,
             recent_sets=recent_sets,
+            modifier_scores=modifier_scores,
             start_minute_override=start_min,
             count_override=remaining_count,
             index_offset=len(past_entries),

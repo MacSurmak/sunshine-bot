@@ -1,21 +1,26 @@
-"""Digest five-point rating callback handlers and badge formatting.
+"""Digest three-tier reaction callback handlers and badge formatting.
 
 Responsibility:
-    Presentation handlers for sunshine-bot `reactions` flows.
+    Presentation handlers for sunshine-bot whole-digest `reactions` flows.
 
 Invariants:
-    - Zero hardcoded UI strings (strictly `responder.l10n`).
-    - All screens rendered via `responder.show_screen(...)`.
+    - Zero hardcoded UI strings (strictly `responder.l10n` or emoji reaction badges).
+    - Whole-digest reactions (`like`, `ok`, `meh`) are always persisted on `DailyDigest`.
+    - `word_ratings` is updated ONLY when `digest.word_source` is `"taste"` or `"explore"`
+      so favorite/pinned/reused nicknames are never overwritten by reactions to other topics.
 
 Dependencies:
-    aiogram, bot_core.application.*, bot_core.domain.*, bot_core.presentation.*.
+    typing, aiogram, loguru, sqlalchemy, bot_core.application.*, bot_core.domain.*,
+    bot_core.infrastructure.*, bot_core.presentation.*.
 
 Extension Point:
     Add new `reactions` handlers to this module.
 """
 
-
 from __future__ import annotations
+
+from types import MappingProxyType
+from typing import Final
 
 from aiogram import F
 from aiogram.types import CallbackQuery, Message
@@ -29,7 +34,6 @@ from bot_core.domain.models import User
 from bot_core.domain.sunshine import DigestReaction
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
-    RATING_WEIGHTS,
     NicknameSpaceStore,
 )
 from bot_core.presentation.callbacks import (
@@ -45,6 +49,16 @@ from bot_core.presentation.keyboards.sunshine_kb import (
 )
 from bot_core.presentation.messaging.screen_manager import Responder
 
+# Maps reaction string -> (enum, reaction_weight, emoji_badge, word_rating_for_new_words)
+_REACTION_META: Final[MappingProxyType[str, tuple[DigestReaction, float, str, int]]] = MappingProxyType(
+    {
+        DigestReaction.LIKE.value: (DigestReaction.LIKE, 1.0, "❤️", 5),
+        DigestReaction.OK.value: (DigestReaction.OK, 0.0, "👌", 4),
+        DigestReaction.MEH.value: (DigestReaction.MEH, -1.0, "👎", 2),
+    }
+)
+_RATEABLE_WORD_SOURCES: Final[frozenset[str]] = frozenset({"taste", "explore"})
+
 
 @router.callback_query(SunshineCb.filter(F.action == "noop"))
 async def cb_noop(callback: CallbackQuery) -> None:
@@ -56,8 +70,10 @@ def _reaction_badge_text(
     reaction: DigestReaction,
     actor_raw: str,
 ) -> str:
-    """Builds a read-only inline button label confirming the recorded 5-point rating."""
-    return f"⭐ {reaction.value}/5 · {actor_raw}"
+    """Builds a read-only inline button label confirming the recorded 3-tier reaction."""
+    meta = _REACTION_META.get(reaction.value)
+    emoji = meta[2] if meta is not None else "👌"
+    return f"{emoji} · {actor_raw}"
 
 
 @router.callback_query(DigestReactCb.filter())
@@ -70,19 +86,12 @@ async def cb_digest_reaction(
     responder: Responder,
     nickname_space_store: NicknameSpaceStore | None = None,
 ) -> None:
-    """Persists a 5-point digest rating and updates only reply_markup to preserve Rich Message blocks."""
-    reaction_map: dict[str, tuple[DigestReaction, float]] = {
-        DigestReaction.RATE_1.value: (DigestReaction.RATE_1, RATING_WEIGHTS["1"]),
-        DigestReaction.RATE_2.value: (DigestReaction.RATE_2, RATING_WEIGHTS["2"]),
-        DigestReaction.RATE_3.value: (DigestReaction.RATE_3, RATING_WEIGHTS["3"]),
-        DigestReaction.RATE_4.value: (DigestReaction.RATE_4, RATING_WEIGHTS["4"]),
-        DigestReaction.RATE_5.value: (DigestReaction.RATE_5, RATING_WEIGHTS["5"]),
-    }
-    matched = reaction_map.get(callback_data.reaction)
+    """Persists a 3-tier whole-digest reaction and updates only reply_markup in place."""
+    matched = _REACTION_META.get(callback_data.reaction)
     if matched is None:
         return
 
-    reaction_enum, weight = matched
+    reaction_enum, weight, _, word_rating = matched
     repo = SunshineRepository(session)
     digest = await repo.set_reaction(callback_data.digest_id, reaction_enum, weight)
     if digest is None:
@@ -92,22 +101,24 @@ async def cb_digest_reaction(
         )
         return
 
-    if digest.base_word.strip():
-        word_label = digest.display_word.strip() or digest.base_word.strip()
+    if digest.base_word.strip() and digest.word_source in _RATEABLE_WORD_SOURCES:
+        stripped_display = digest.display_word.strip()
+        word_label = stripped_display if stripped_display else digest.base_word.strip()
         space = nickname_space_store.space if nickname_space_store is not None else None
         gender = resolve_word_gender(digest.base_word, space=space)
         await repo.upsert_word_rating(
             word=word_label,
-            rating=int(reaction_enum.value),
+            rating=word_rating,
             gender=gender,
             lemma=digest.base_word,
         )
     deliveries = await repo.list_deliveries(digest.id)
     await session.commit()
     logger.info(
-        "Digest rating saved: digest_id={}, word={}, rating={}, weight={}, actor={}",
+        "Digest reaction saved: digest_id={}, word={}, word_source={}, reaction={}, weight={}, actor={}",
         digest.id,
         digest.base_word,
+        digest.word_source,
         reaction_enum.value,
         weight,
         user.telegram_id,
@@ -139,5 +150,3 @@ async def cb_digest_reaction(
                 reaction_badge=badge,
             ),
         )
-
-

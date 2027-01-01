@@ -146,6 +146,8 @@ class MuseumObjectModifier:
             excluded_categories=excluded_categories,
             region_counts=ctx.history.counts_for("museum_region_bucket"),
             root_counts=ctx.history.counts_for("museum_root_category"),
+            region_scores=ctx.history.scores_for("museum_region_bucket"),
+            root_scores=ctx.history.scores_for("museum_root_category"),
         )
         downloaded_tuple = await self._museum.download_discovery_images(discovery.items)
         labeled_images = tuple(

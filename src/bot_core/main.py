@@ -489,13 +489,14 @@ async def _ensure_and_schedule_today_plan(
 ) -> DailyPlan:
     """Loads or generates today's plan in Redis and schedules upcoming APScheduler jobs."""
     now_local = datetime.now(settings.tz)
-    recent_sets = await digest_service.recent_modifier_sets()
+    history = await digest_service.planner_history()
     registered_ids = frozenset(desc.id for desc in digest_service.registered_modifiers())
     plan = await daily_plan_store.get_or_create_plan(
         plan_date=now_local.date(),
         settings=settings.digest,
         registered_ids=registered_ids,
-        recent_sets=recent_sets,
+        recent_sets=history.recent_modifier_sets,
+        modifier_scores=history.modifier_scores,
     )
     if scheduler_manager is not None:
         _schedule_daily_plan_jobs(
@@ -600,13 +601,14 @@ async def _reroll_plan_and_sync(
     digest_service: DigestService,
 ) -> DailyPlan:
     now_local = datetime.now(settings.tz)
-    recent_sets = await digest_service.recent_modifier_sets()
+    history = await digest_service.planner_history()
     registered_ids = frozenset(desc.id for desc in digest_service.registered_modifiers())
     updated = await daily_plan_store.reroll_remaining_plan(
         now_local=now_local,
         settings=settings.digest,
         registered_ids=registered_ids,
-        recent_sets=recent_sets,
+        recent_sets=history.recent_modifier_sets,
+        modifier_scores=history.modifier_scores,
     )
     await _sync_plan_to_scheduler(
         updated,

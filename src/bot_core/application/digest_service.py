@@ -45,7 +45,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime
 from typing import Final, Protocol
 
 from aiogram.types import InputRichMessage
@@ -63,6 +63,7 @@ from bot_core.application.pipeline.artifacts import (
     NICKNAME_SELECTIONS,
     RICH_SECTIONS,
     ComposerBrief,
+    DigestHistory,
     RichSection,
     parse_digest_history,
     serialize_run_metadata,
@@ -108,7 +109,6 @@ class DigestDeliveryPort(Protocol):
         lang: str,
         digest_id: int,
         rich_message: InputRichMessage,
-        has_word: bool,
         is_admin: bool,
     ) -> int | None:
         """Sends a production digest and returns the Telegram message ID if delivered."""
@@ -441,16 +441,15 @@ class DigestService:
         """Returns the human-readable Russian title for `mod_id`."""
         return self._registry.title_for(mod_id)
 
-    async def recent_modifier_sets(self) -> tuple[frozenset[str], ...]:
-        """Returns recent delivered modifier sets for daily-planner anti-repeat weighting."""
+    async def planner_history(self) -> DigestHistory:
+        """Returns full digest history (recency sets + Bayesian reaction scores) for planning."""
         async with self._session_factory() as session:
             repo = SunshineRepository(session)
-            since_utc = datetime.now(UTC) - timedelta(
-                days=self._settings.digest.history_context_days
-            )
-            recent_digests = await repo.list_digests_since(since_utc)
-        history = parse_digest_history([item.weather_json for item in recent_digests])
-        return history.recent_modifier_sets
+            all_meta = await repo.list_all_digest_metadata()
+        return parse_digest_history(
+            [blob for blob, _ in all_meta],
+            reactions=[reaction for _, reaction in all_meta],
+        )
 
     async def _complete_composer(
         self,
@@ -557,9 +556,12 @@ class DigestService:
 
         async with self._session_factory() as session:
             repo = SunshineRepository(session)
-            all_blobs = await repo.list_all_weather_json_blobs()
+            all_meta = await repo.list_all_digest_metadata()
 
-        history = parse_digest_history(all_blobs)
+        history = parse_digest_history(
+            [blob for blob, _ in all_meta],
+            reactions=[reaction for _, reaction in all_meta],
+        )
 
         adapters = self._registry.resolve(modifier_ids)
         if not adapters:
@@ -670,7 +672,6 @@ class DigestService:
             lang=recipient.lang,
             digest_id=digest_id,
             rich_message=generated.rich_message,
-            has_word=bool(generated.base_word),
             is_admin=recipient.is_admin,
         )
         if message_id is None:

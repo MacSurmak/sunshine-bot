@@ -125,6 +125,7 @@ from bot_core.config.settings import (
     ModifierPlacement,
     Settings,
 )
+from bot_core.domain.enums import UserRole
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import JsonValue
 from bot_core.domain.models import User
@@ -140,7 +141,12 @@ from bot_core.infrastructure.clients.llm import (
     ToolSchema,
     make_user_message,
 )
-from bot_core.infrastructure.clients.museum import CommonsMediaItem, MuseumClient, MuseumDiscovery
+from bot_core.infrastructure.clients.museum import (
+    CommonsMediaItem,
+    MuseumClient,
+    MuseumDiscovery,
+    pick_balanced_root,
+)
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openalex import (
     OpenAlexClient,
@@ -152,6 +158,7 @@ from bot_core.infrastructure.clients.openweather import OpenWeatherClient, Weath
 from bot_core.infrastructure.clients.searxng import SearchSnippet, SearxngClient
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
+from bot_core.infrastructure.db.repos.user_repo import UserRepository
 from bot_core.infrastructure.nicknames.sampler import (
     GENDER_LABELS,
     NicknameSpace,
@@ -164,6 +171,7 @@ from bot_core.infrastructure.nicknames.sampler import (
 )
 from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import LexiconRegistry
+from bot_core.presentation.callbacks import DigestReactCb
 from bot_core.presentation.callbacks import TestBuilderCb as BuilderCb
 from bot_core.presentation.filters import IsAdminFilter
 from bot_core.presentation.handlers.admin import router as admin_panel_router
@@ -173,7 +181,9 @@ from bot_core.presentation.handlers.sunshine import (
     cb_test_builder_run,
     cb_test_builder_toggle,
 )
+from bot_core.presentation.handlers.sunshine.reactions import cb_digest_reaction
 from bot_core.presentation.keyboards.sunshine_kb import test_builder_kb as make_builder_kb
+from bot_core.presentation.messaging.screen_manager import Responder
 
 
 @dataclass(frozen=True)
@@ -1341,7 +1351,7 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
             weather_json="{}",
         )
         morning.created_at = datetime(2026, 12, 23, 6, 30, tzinfo=UTC)
-        await repo.set_reaction(morning.id, DigestReaction.RATE_2, 0.5)
+        await repo.set_reaction(morning.id, DigestReaction.MEH, -1.0)
         await repo.upsert_word_rating(word="Мандаринка", rating=2, lemma="мандаринка")
         await session.commit()
 
@@ -2514,3 +2524,134 @@ async def test_reroll_remaining_plan_respects_max_per_day_from_past_slots() -> N
     future_mods = [m for entry in updated.entries[2:] for m in entry.modifier_ids]
     assert "used_opt" not in future_mods
     assert "fresh_opt" in future_mods
+
+
+@pytest.mark.asyncio
+async def test_reaction_protects_favorite_nickname_and_rates_new_word(
+    db_manager: DatabaseManager,
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Whole-digest `meh`/`ok` on a favorite/today_liked digest must NEVER overwrite `word_ratings`."""
+    async with db_manager.session_factory() as session:
+        user_repo = UserRepository(session)
+        partner = await user_repo.create(
+            telegram_id=9101,
+            username="arina_protect",
+            full_name="Арина",
+            role=UserRole.USER,
+            lang="ru",
+            is_authorized=True,
+        )
+        repo = SunshineRepository(session)
+        await repo.upsert_word_rating(word="малыш", rating=5, gender="masc", lemma="малыш")
+
+        fav_digest = await repo.create_digest(
+            slot_id="plan_2",
+            base_word="малыш",
+            display_word="малыш",
+            word_source="favorite",
+            html_text="Привет, малыш! Сегодня про Оберри.",
+            weather_json="{}",
+        )
+        new_digest = await repo.create_digest(
+            slot_id="plan_1",
+            base_word="лучик",
+            display_word="лучик",
+            word_source="explore",
+            html_text="Привет, лучик!",
+            weather_json="{}",
+        )
+        await session.commit()
+
+        mock_responder = MagicMock(spec=Responder)
+        mock_responder.l10n = test_lexicon.get("ru")
+        mock_responder.l10n_for.return_value = test_lexicon.get("ru")
+        mock_responder.show_screen = AsyncMock()
+        mock_responder.edit_reply_markup = AsyncMock()
+
+        # Reacting MEH to a favorite-word digest records digest reaction but keeps малыш at 5!
+        await cb_digest_reaction(
+            MagicMock(),
+            DigestReactCb(digest_id=fav_digest.id, reaction=DigestReaction.MEH.value),
+            session=session,
+            user=partner,
+            responder=mock_responder,
+        )
+        saved_fav = await repo.get_digest_by_id(fav_digest.id)
+        assert saved_fav is not None
+        assert saved_fav.reaction == DigestReaction.MEH.value
+        assert saved_fav.reaction_weight == -1.0
+        malysh_rating = await repo.get_word_rating("малыш")
+        assert malysh_rating is not None
+        assert malysh_rating.rating == 5
+
+        # Reacting LIKE to an explore-word digest records both digest reaction and 5-star word rating
+        await cb_digest_reaction(
+            MagicMock(),
+            DigestReactCb(digest_id=new_digest.id, reaction=DigestReaction.LIKE.value),
+            session=session,
+            user=partner,
+            responder=mock_responder,
+        )
+        luchik_rating = await repo.get_word_rating("лучик")
+        assert luchik_rating is not None
+        assert luchik_rating.rating == 5
+
+
+def test_bayesian_history_scores_and_adaptive_planner_probabilities() -> None:
+    """parse_digest_history computes Bayesian scores that smoothly scale daily_planner probabilities."""
+    blob_museum = serialize_run_metadata(
+        modifier_ids=("museum_object", "nickname"),
+        history_tags=(
+            HistoryTag(modifier_id="museum_object", key="museum_root_category", value="Russian folk art"),
+            HistoryTag(modifier_id="museum_object", key="museum_region_bucket", value="russia"),
+        ),
+    )
+    blob_city = serialize_run_metadata(
+        modifier_ids=("world_city", "nickname"),
+        history_tags=(),
+    )
+    blobs = [blob_museum, blob_museum, blob_museum, blob_city, blob_city, blob_city]
+    reactions = [
+        DigestReaction.LIKE.value,
+        DigestReaction.LIKE.value,
+        DigestReaction.LIKE.value,
+        DigestReaction.MEH.value,
+        DigestReaction.MEH.value,
+        DigestReaction.MEH.value,
+    ]
+    history = parse_digest_history(blobs, reactions=reactions)
+
+    # 3 likes / (3 + 5) = +0.375; 3 mehs -> -0.375
+    assert history.modifier_scores["museum_object"] == pytest.approx(3.0 / 8.0)
+    assert history.modifier_scores["world_city"] == pytest.approx(-3.0 / 8.0)
+    assert history.scores_for("museum_root_category")["Russian folk art"] == pytest.approx(3.0 / 8.0)
+    assert history.scores_for("museum_region_bucket")["russia"] == pytest.approx(3.0 / 8.0)
+
+    policy = DigestModifierPolicy(probability=0.5, max_per_day=1)
+    p_neutral = effective_probability("world_city", policy, recent_sets=())
+    p_boosted = effective_probability(
+        "museum_object",
+        policy,
+        recent_sets=(),
+        modifier_scores=history.modifier_scores,
+    )
+    p_dampened = effective_probability(
+        "world_city",
+        policy,
+        recent_sets=(),
+        modifier_scores=history.modifier_scores,
+    )
+    assert p_boosted > p_neutral > p_dampened > 0.05
+
+
+def test_museum_score_weighted_root_selection() -> None:
+    """pick_balanced_root favors higher-scored roots while keeping exploration alive."""
+    roots = ("Russian folk art", "Ceramics")
+    scores = {"Russian folk art": 0.8, "Ceramics": -0.8}
+    picks = [
+        pick_balanced_root(roots, root_counts={}, root_scores=scores)
+        for _ in range(300)
+    ]
+    assert picks.count("Russian folk art") > picks.count("Ceramics")
+    assert picks.count("Ceramics") > 0

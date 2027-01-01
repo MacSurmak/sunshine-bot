@@ -7,7 +7,7 @@ Responsibility:
 
 Invariants:
     - Never deletes messages; delegates all sends to `ScreenManager`.
-    - Chooses reaction vs plain keyboard based solely on `has_word` and `is_admin`.
+    - Always attaches three-tier whole-digest reaction buttons on production digests.
 
 Dependencies:
     aiogram, bot_core.application.digest_trace,
@@ -26,7 +26,6 @@ from aiogram.types import InputRichMessage
 from bot_core.application.digest_trace import TraceSnapshot, format_admin_trace_html
 from bot_core.presentation.keyboards.sunshine_kb import (
     digest_reaction_kb,
-    plain_digest_kb,
     test_digest_result_kb,
 )
 from bot_core.presentation.messaging.screen_manager import ScreenManager
@@ -45,19 +44,14 @@ class TelegramDigestDelivery:
         lang: str,
         digest_id: int,
         rich_message: InputRichMessage,
-        has_word: bool,
         is_admin: bool,
     ) -> int | None:
-        """Sends a production Rich Message digest with appropriate inline keyboard."""
+        """Sends a production Rich Message digest with whole-digest reaction buttons."""
         l10n = self._screen_manager.lexicon_for(lang)
-        reply_markup = (
-            digest_reaction_kb(
-                l10n,
-                digest_id=digest_id,
-                is_admin=is_admin,
-            )
-            if has_word
-            else plain_digest_kb(l10n, is_admin=is_admin)
+        reply_markup = digest_reaction_kb(
+            l10n,
+            digest_id=digest_id,
+            is_admin=is_admin,
         )
         sent = await self._screen_manager.send_rich_notice(
             chat_id=chat_id,

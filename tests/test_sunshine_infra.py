@@ -85,8 +85,8 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
             html_text="<b>Доброе утро, мамонт!</b>",
             weather_json="{}",
         )
-        await repo.set_reaction(d1.id, DigestReaction.RATE_5, RATING_WEIGHTS["5"])
-        await repo.set_reaction(d2.id, DigestReaction.RATE_1, RATING_WEIGHTS["1"])
+        await repo.set_reaction(d1.id, DigestReaction.LIKE, 1.0)
+        await repo.set_reaction(d2.id, DigestReaction.MEH, -1.0)
 
         recent = await repo.list_recent_digests(limit=5)
         assert len(recent) == 2
