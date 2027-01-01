@@ -49,7 +49,7 @@ class NoteAddState(StatesGroup):
     waiting_text = State()
 
 
-class WordRatingAddState(StatesGroup):
+class CustomWordAddState(StatesGroup):
     """Single-step FSM for adding words (auto-rated 5) into the unified dictionary via chat."""
 
     waiting_words = State()

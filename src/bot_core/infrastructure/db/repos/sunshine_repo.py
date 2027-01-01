@@ -1,16 +1,18 @@
-"""Repository for sunshine-bot digests, shortlist cooldowns, context notes, and saved places.
+"""Repository for sunshine-bot digests, recipe features, custom words, notes, and places.
 
 Responsibility:
-    Encapsulates all SQLAlchemy 2.x async queries for `DailyDigest`, `ShortlistLog`,
-    `ContextNote`, and `SavedPlace` using the request-scoped or job-scoped `AsyncSession`.
+    Encapsulates all SQLAlchemy 2.x async queries for `DailyDigest`, `DigestFeature`,
+    `DigestDelivery`, `CustomWord`, `ShortlistLog`, `ContextNote`, and `SavedPlace`
+    using the request-scoped or job-scoped `AsyncSession`.
 
 Invariants:
     - Never opens its own engine or session; strictly reuses the injected `AsyncSession`.
     - All timestamps are persisted and queried in UTC.
     - `set_current_place` atomically guarantees strictly ONE `SavedPlace.is_current=True`.
+    - All digest recipes live in `digest_features` and inherit `daily_digests.reaction` via JOIN.
 
 Dependencies:
-    datetime, json, sqlalchemy, bot_core.domain.sunshine.
+    collections.abc, datetime, json, sqlalchemy, bot_core.domain.sunshine.
 
 Extension Point:
     Add new domain repository queries as explicit typed methods here.
@@ -19,6 +21,7 @@ Extension Point:
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Final
 
@@ -28,20 +31,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot_core.domain.formatting import JsonValue
 from bot_core.domain.sunshine import (
     ContextNote,
+    CustomWord,
+    CustomWordStatus,
     DailyDigest,
     DigestDelivery,
+    DigestFeature,
     DigestReaction,
     SavedPlace,
     ShortlistLog,
-    WordRating,
 )
 
-_MIN_WORD_RATING: Final[int] = -1
-_MAX_WORD_RATING: Final[int] = 1
+_MAX_PARAM_VALUE_LEN: Final[int] = 255
+_NICKNAME_MODIFIER_ID: Final[str] = "nickname"
 
 
 class SunshineRepository:
-    """Async data-access layer for digests, reactions, shortlists, notes, and saved places."""
+    """Async data-access layer for digests, recipe features, custom words, notes, and places."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -50,23 +55,38 @@ class SunshineRepository:
         self,
         *,
         slot_id: str,
-        base_word: str,
-        display_word: str,
-        word_source: str,
         html_text: str,
-        weather_json: str,
+        features: Sequence[tuple[str, str, str]] = (),
     ) -> DailyDigest:
-        """Persists a newly generated digest and returns the flushed ORM instance."""
+        """Persists a newly generated digest along with its normalized `DigestFeature` recipe."""
         record = DailyDigest(
             digest_type=slot_id,
-            base_word=base_word,
-            display_word=display_word,
-            word_source=word_source,
             html_text=html_text,
-            weather_json=weather_json,
         )
         self._session.add(record)
         await self._session.flush()
+
+        seen: set[tuple[str, str, str]] = set()
+        for mod_id, param_key, param_value in features:
+            m = mod_id.strip()
+            k = param_key.strip()
+            v = param_value.strip()[:_MAX_PARAM_VALUE_LEN]
+            if not m or not k or not v:
+                continue
+            triple = (m, k, v)
+            if triple in seen:
+                continue
+            seen.add(triple)
+            self._session.add(
+                DigestFeature(
+                    digest_id=record.id,
+                    modifier_id=m,
+                    param_key=k,
+                    param_value=v,
+                )
+            )
+        if seen:
+            await self._session.flush()
         return record
 
     async def get_digest_by_id(self, digest_id: int) -> DailyDigest | None:
@@ -108,14 +128,12 @@ class SunshineRepository:
         self,
         digest_id: int,
         reaction: DigestReaction,
-        weight: float,
     ) -> DailyDigest | None:
-        """Updates the user's reaction and sampler weight on a delivered digest."""
+        """Updates the unified `-1 / 0 / 1` reaction on a delivered digest."""
         digest = await self._session.get(DailyDigest, digest_id)
         if digest is None:
             return None
-        digest.reaction = reaction.value
-        digest.reaction_weight = weight
+        digest.reaction = int(reaction)
         digest.reacted_at = datetime.now(tz=UTC)
         await self._session.flush()
         return digest
@@ -130,23 +148,167 @@ class SunshineRepository:
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def list_digests_since(self, since_utc: datetime) -> list[DailyDigest]:
-        """Returns all shared digests since a UTC cutoff for sampler state."""
+    async def list_recent_digests_with_words(
+        self,
+        limit: int,
+    ) -> list[tuple[DailyDigest, str]]:
+        """Returns recent digests paired with their recipe nickname word (empty if absent)."""
+        digests = await self.list_recent_digests(limit)
+        if not digests:
+            return []
+        digest_ids = [d.id for d in digests]
+        stmt = select(
+            DigestFeature.digest_id,
+            DigestFeature.param_key,
+            DigestFeature.param_value,
+        ).where(
+            DigestFeature.digest_id.in_(digest_ids),
+            DigestFeature.modifier_id == _NICKNAME_MODIFIER_ID,
+            DigestFeature.param_key.in_(("display_word", "word")),
+        )
+        rows = (await self._session.execute(stmt)).all()
+        display_by_id: dict[int, str] = {}
+        word_by_id: dict[int, str] = {}
+        for d_id, key, val in rows:
+            if key == "display_word":
+                display_by_id[int(d_id)] = str(val)
+            elif key == "word":
+                word_by_id[int(d_id)] = str(val)
+        return [
+            (d, display_by_id.get(d.id) or word_by_id.get(d.id, ""))
+            for d in digests
+        ]
+
+    async def list_digest_feature_rows(
+        self,
+    ) -> list[tuple[int, str, str, str, int | None]]:
+        """Returns all `(digest_id, modifier_id, param_key, param_value, reaction)` newest-first."""
         stmt = (
-            select(DailyDigest)
-            .where(DailyDigest.created_at >= since_utc)
+            select(
+                DigestFeature.digest_id,
+                DigestFeature.modifier_id,
+                DigestFeature.param_key,
+                DigestFeature.param_value,
+                DailyDigest.reaction,
+            )
+            .join(DailyDigest, DailyDigest.id == DigestFeature.digest_id)
+            .order_by(
+                desc(DailyDigest.created_at),
+                desc(DailyDigest.id),
+                DigestFeature.id.asc(),
+            )
+        )
+        rows = (await self._session.execute(stmt)).all()
+        return [
+            (int(d_id), str(mod_id), str(key), str(val), int(rx) if rx is not None else None)
+            for d_id, mod_id, key, val, rx in rows
+        ]
+
+    async def list_digest_nicknames_since(
+        self,
+        since_utc: datetime,
+    ) -> list[tuple[str, int | None, datetime]]:
+        """Returns `(word_lemma, reaction, created_at)` for digests with nicknames since cutoff."""
+        stmt = (
+            select(
+                DigestFeature.param_value,
+                DailyDigest.reaction,
+                DailyDigest.created_at,
+            )
+            .join(DailyDigest, DailyDigest.id == DigestFeature.digest_id)
+            .where(
+                DailyDigest.created_at >= since_utc,
+                DigestFeature.modifier_id == _NICKNAME_MODIFIER_ID,
+                DigestFeature.param_key == "word",
+            )
             .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
         )
-        result = await self._session.execute(stmt)
-        return list(result.scalars().all())
+        rows = (await self._session.execute(stmt)).all()
+        return [
+            (str(word).strip().lower(), int(rx) if rx is not None else None, created_at)
+            for word, rx, created_at in rows
+            if str(word).strip()
+        ]
 
-    async def list_all_digest_metadata(self) -> list[tuple[str, str]]:
-        """Returns all historical `(weather_json, reaction)` pairs newest-first."""
-        stmt = select(DailyDigest.weather_json, DailyDigest.reaction).order_by(
-            desc(DailyDigest.created_at), desc(DailyDigest.id)
+    async def list_rated_digest_words(self) -> list[tuple[str, int]]:
+        """Returns all `(word_lemma, reaction)` pairs from rated digests (`reaction IS NOT NULL`)."""
+        stmt = (
+            select(DigestFeature.param_value, DailyDigest.reaction)
+            .join(DailyDigest, DailyDigest.id == DigestFeature.digest_id)
+            .where(
+                DailyDigest.reaction.is_not(None),
+                DigestFeature.modifier_id == _NICKNAME_MODIFIER_ID,
+                DigestFeature.param_key == "word",
+            )
+            .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
         )
-        result = await self._session.execute(stmt)
-        return [(blob, reaction) for blob, reaction in result.all() if blob]
+        rows = (await self._session.execute(stmt)).all()
+        return [
+            (str(word).strip().lower(), int(rx))
+            for word, rx in rows
+            if str(word).strip() and rx is not None
+        ]
+
+    async def get_today_primary_nickname(
+        self,
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> tuple[str, str, int | None] | None:
+        """Returns `(word, display_word, reaction)` of today's first digest with a nickname."""
+        stmt = (
+            select(
+                DailyDigest.id,
+                DigestFeature.param_value,
+                DailyDigest.reaction,
+            )
+            .join(DigestFeature, DigestFeature.digest_id == DailyDigest.id)
+            .where(
+                DailyDigest.created_at >= start_utc,
+                DailyDigest.created_at < end_utc,
+                DigestFeature.modifier_id == _NICKNAME_MODIFIER_ID,
+                DigestFeature.param_key == "word",
+            )
+            .order_by(DailyDigest.created_at.asc(), DailyDigest.id.asc())
+            .limit(1)
+        )
+        row = (await self._session.execute(stmt)).first()
+        if row is None:
+            return None
+        digest_id, raw_word, raw_rx = row
+        base_word = str(raw_word).strip().lower()
+        if not base_word:
+            return None
+        disp_stmt = (
+            select(DigestFeature.param_value)
+            .where(
+                DigestFeature.digest_id == int(digest_id),
+                DigestFeature.modifier_id == _NICKNAME_MODIFIER_ID,
+                DigestFeature.param_key == "display_word",
+            )
+            .limit(1)
+        )
+        raw_disp = (await self._session.execute(disp_stmt)).scalar_one_or_none()
+        display_word = str(raw_disp).strip().lower() if raw_disp and str(raw_disp).strip() else base_word
+        return (base_word, display_word, int(raw_rx) if raw_rx is not None else None)
+
+    async def get_last_digest_word(self) -> str | None:
+        """Returns the lowercase nickname lemma of the most recent digest carrying one."""
+        stmt = (
+            select(DigestFeature.param_value)
+            .join(DailyDigest, DailyDigest.id == DigestFeature.digest_id)
+            .where(
+                DigestFeature.modifier_id == _NICKNAME_MODIFIER_ID,
+                DigestFeature.param_key == "word",
+            )
+            .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
+            .limit(1)
+        )
+        raw = (await self._session.execute(stmt)).scalar_one_or_none()
+        if raw is None:
+            return None
+        cleaned = str(raw).strip().lower()
+        return cleaned if cleaned else None
 
     async def log_shortlist(self, shown_date: date, words: list[str]) -> ShortlistLog:
         """Records an offered shortlist batch for 3-day cooldown exclusion."""
@@ -357,102 +519,62 @@ class SunshineRepository:
                 await self._session.flush()
         return True
 
-
-    async def get_today_primary_digest(
-        self,
-        *,
-        start_utc: datetime,
-        end_utc: datetime,
-    ) -> DailyDigest | None:
-        """Returns today's first delivered digest that carried a nickname, or None."""
-        stmt = (
-            select(DailyDigest)
-            .where(
-                DailyDigest.created_at >= start_utc,
-                DailyDigest.created_at < end_utc,
-                DailyDigest.base_word != "",
-            )
-            .order_by(DailyDigest.created_at.asc(), DailyDigest.id.asc())
-            .limit(1)
-        )
-        result = await self._session.execute(stmt)
-        return result.scalar_one_or_none()
-
-    async def get_last_digest_word(self) -> str | None:
-        """Returns the lowercase `base_word` of the most recent digest with a word, or None."""
-        stmt = (
-            select(DailyDigest.base_word)
-            .where(DailyDigest.base_word != "")
-            .order_by(desc(DailyDigest.created_at), desc(DailyDigest.id))
-            .limit(1)
-        )
-        result = await self._session.execute(stmt)
-        raw = result.scalar_one_or_none()
-        if raw is None:
-            return None
-        cleaned = raw.strip().lower()
-        return cleaned if cleaned else None
-
-    async def get_word_rating(self, word: str) -> WordRating | None:
-        """Fetches a unified `WordRating` record by case-insensitive lemma."""
+    async def get_custom_word(self, word: str) -> CustomWord | None:
+        """Fetches a `CustomWord` record by case-insensitive lemma."""
         lemma = word.strip().lower()
-        stmt = select(WordRating).where(WordRating.lemma == lemma).limit(1)
+        stmt = select(CustomWord).where(CustomWord.lemma == lemma).limit(1)
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def list_word_ratings(
+    async def list_custom_words(
         self,
         *,
-        min_rating: int | None = None,
-        max_rating: int | None = None,
-    ) -> list[WordRating]:
-        """Returns unified `WordRating` records ordered by rating DESC, lemma ASC."""
-        stmt = select(WordRating)
-        if min_rating is not None:
-            stmt = stmt.where(WordRating.rating >= min_rating)
-        if max_rating is not None:
-            stmt = stmt.where(WordRating.rating <= max_rating)
-        stmt = stmt.order_by(desc(WordRating.rating), WordRating.lemma.asc(), WordRating.id.asc())
+        status: CustomWordStatus | None = None,
+    ) -> list[CustomWord]:
+        """Returns `CustomWord` records ordered with favorites first, then lemma ASC."""
+        stmt = select(CustomWord)
+        if status is not None:
+            stmt = stmt.where(CustomWord.status == status.value)
+        stmt = stmt.order_by(desc(CustomWord.status), CustomWord.lemma.asc(), CustomWord.id.asc())
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def upsert_word_rating(
+    async def upsert_custom_word(
         self,
         *,
         word: str,
-        rating: int,
+        status: CustomWordStatus = CustomWordStatus.FAVORITE,
         gender: str = "unknown",
         lemma: str | None = None,
-    ) -> tuple[WordRating, bool]:
-        """Inserts or updates a `WordRating` (`-1`, `0`, `1`), returning `(record, created)`."""
-        if rating < _MIN_WORD_RATING or rating > _MAX_WORD_RATING:
-            msg = f"Word rating must be between -1 and 1, got {rating}"
-            raise ValueError(msg)
+    ) -> tuple[CustomWord, bool]:
+        """Inserts or updates a `CustomWord` (`favorite` or `blocked`), returning `(record, created)`."""
         cleaned = word.strip()
-        resolved_lemma = (lemma.strip().lower() if lemma is not None and lemma.strip() else cleaned.lower())
-        stmt = select(WordRating).where(WordRating.lemma == resolved_lemma).limit(1)
+        resolved_lemma = (
+            lemma.strip().lower() if lemma is not None and lemma.strip() else cleaned.lower()
+        )
+        stmt = select(CustomWord).where(CustomWord.lemma == resolved_lemma).limit(1)
         existing = (await self._session.execute(stmt)).scalar_one_or_none()
         if existing is not None:
             existing.word = cleaned
-            existing.rating = rating
+            existing.status = status.value
             if gender != "unknown":
                 existing.gender = gender
             await self._session.flush()
             return existing, False
-        record = WordRating(
+        record = CustomWord(
             word=cleaned,
             lemma=resolved_lemma,
-            rating=rating,
             gender=gender,
+            status=status.value,
         )
         self._session.add(record)
         await self._session.flush()
         return record, True
 
-    async def delete_word_rating(self, word: str) -> bool:
-        """Deletes a `WordRating` by case-insensitive lemma; returns False if not found."""
+    async def delete_custom_word(self, word: str) -> bool:
+        """Deletes a `CustomWord` by case-insensitive lemma; returns False if not found."""
         lemma = word.strip().lower()
-        stmt = select(WordRating).where(WordRating.lemma == lemma).limit(1)
+        stmt = select(CustomWord).where(CustomWord.lemma == lemma).limit(1)
         existing = (await self._session.execute(stmt)).scalar_one_or_none()
         if existing is None:
             return False

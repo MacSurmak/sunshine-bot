@@ -7,7 +7,7 @@ Responsibility:
     2. `ClimateAnomalyClient` 30-year Open-Meteo normal math, calendar year-wrap window,
        and per-instance memoization.
     3. `ImmichClient` metadata pagination, `shot_at` timestamp parsing, and JXL-to-JPEG transcoding.
-    4. `ModifierOrchestrator` 2-3 modifier selection, DB-backed anti-repeat via `weather_json`,
+    4. `ModifierOrchestrator` 2-3 modifier selection, DB-backed anti-repeat via `digest_features`,
        Immich same-day stay-point route clustering (~500 m), 4-stop Nominatim cap, anchor reuse,
        no-GPS chosen photo fallback, and fail-safe backfill.
 
@@ -50,7 +50,7 @@ from bot_core.application.pipeline import (
     PipelineContext,
     SubagentRunner,
     WeatherReport,
-    parse_digest_history,
+    build_digest_history,
     run_modifier_dag,
 )
 from bot_core.application.pipeline.modifiers import (
@@ -165,7 +165,7 @@ def _make_stub_subagent() -> SubagentRunner:
 def _make_ctx(
     *,
     target_date: date,
-    recent_blobs: list[str] | None = None,
+    recent_rows: list[tuple[int, str, str, str, int | None]] | None = None,
 ) -> PipelineContext:
     return PipelineContext(
         slot_id="morning",
@@ -173,7 +173,7 @@ def _make_ctx(
         reference_local_dt=datetime(target_date.year, target_date.month, target_date.day, 9, 0),
         bus=ArtifactBus(),
         subagent=_make_stub_subagent(),
-        history=parse_digest_history(recent_blobs if recent_blobs is not None else []),
+        history=build_digest_history(recent_rows if recent_rows is not None else []),
         session_factory=MagicMock(),
     )
 
@@ -192,29 +192,17 @@ def test_h3_catalog_injects_polar_stations_and_digest_history_counts_tags(
     assert catalog.hex_count >= 3
 
     rome_hex = city_h3_cell(41.9028, 12.4964)
-    blobs = [
-        json.dumps(
-            {
-                "modifiers": ["world_city"],
-                "history_tags": [
-                    {"key": "world_city_hex", "value": rome_hex},
-                    {"key": "world_city_country", "value": "IT"},
-                    {"key": "world_city_id", "value": "1"},
-                ],
-            }
-        ),
-        json.dumps(
-            {
-                "modifiers": ["world_city"],
-                "history_tags": [
-                    {"key": "world_city_hex", "value": rome_hex},
-                    {"key": "world_city_country", "value": "IT"},
-                    {"key": "world_city_id", "value": "2"},
-                ],
-            }
-        ),
+    rows: list[tuple[int, str, str, str, int | None]] = [
+        (1, "world_city", "active", "1", None),
+        (1, "world_city", "world_city_hex", rome_hex, None),
+        (1, "world_city", "world_city_country", "IT", None),
+        (1, "world_city", "world_city_id", "1", None),
+        (2, "world_city", "active", "1", None),
+        (2, "world_city", "world_city_hex", rome_hex, None),
+        (2, "world_city", "world_city_country", "IT", None),
+        (2, "world_city", "world_city_id", "2", None),
     ]
-    history = parse_digest_history(blobs)
+    history = build_digest_history(rows)
     assert history.counts_for("world_city_hex") == {rome_hex: 2}
     assert history.counts_for("world_city_country") == {"IT": 2}
     assert history.counts_for("world_city_id") == {"1": 1, "2": 1}
@@ -286,12 +274,15 @@ async def test_registry_selects_2_to_3_modifiers_with_antirepeat_and_runs_dag() 
             ThisDayInHistoryModifier(),
         ]
     )
-    prev_blob = json.dumps({"modifiers": ["world_city", "earth_news"], "tags": {}})
-    history = parse_digest_history([prev_blob])
+    prev_rows: list[tuple[int, str, str, str, int | None]] = [
+        (1, "world_city", "active", "1", None),
+        (1, "earth_news", "active", "1", None),
+    ]
+    history = build_digest_history(prev_rows)
     assert history.recent_modifier_sets == (frozenset({"world_city", "earth_news"}),)
 
     picked = ("world_city", "earth_news", "this_day_in_history")
-    ctx = _make_ctx(target_date=date(2026, 12, 18), recent_blobs=[prev_blob])
+    ctx = _make_ctx(target_date=date(2026, 12, 18), recent_rows=prev_rows)
     report = await run_modifier_dag(registry.resolve(picked), ctx)
     assert len(report.succeeded_ids) == len(picked)
     assert len(ctx.bus.get(COMPOSER_BRIEFS)) == len(picked)
@@ -582,8 +573,11 @@ async def test_immich_memory_modifier_enriches_emits_rich_photo_and_avoids_repea
         )
     )
 
-    recent_blobs = ['{"modifiers": ["immich_memory"], "history_tags": [{"modifier_id": "immich_memory", "key": "immich_day_date", "value": "2023-05-01"}]}']
-    history = parse_digest_history(recent_blobs)
+    recent_rows: list[tuple[int, str, str, str, int | None]] = [
+        (1, "immich_memory", "active", "1", None),
+        (1, "immich_memory", "immich_day_date", "2023-05-01", None),
+    ]
+    history = build_digest_history(recent_rows)
     assert history.values_for("immich_day_date") == frozenset({"2023-05-01"})
 
     modifier = ImmichMemoryModifier(
@@ -593,7 +587,7 @@ async def test_immich_memory_modifier_enriches_emits_rich_photo_and_avoids_repea
         climate_client=mock_climate,
         geocode_delay_sec=0.0,
     )
-    ctx = _make_ctx(target_date=date(2026, 12, 18), recent_blobs=recent_blobs)
+    ctx = _make_ctx(target_date=date(2026, 12, 18), recent_rows=recent_rows)
     await modifier.run(ctx)
 
     media = ctx.bus.get(MEDIA_ASSETS)
@@ -685,8 +679,10 @@ async def test_immich_day_route_reuses_anchor_geocode_and_handles_no_gps_chosen_
         )
     )
 
-    recent_blobs = [
-        '{"history_tags": [{"modifier_id": "immich_memory", "key": "immich_asset_id", "value": "t1"}, {"modifier_id": "immich_memory", "key": "immich_asset_id", "value": "t2"}, {"modifier_id": "immich_memory", "key": "immich_asset_id", "value": "t3"}]}',
+    recent_rows: list[tuple[int, str, str, str, int | None]] = [
+        (1, "immich_memory", "immich_asset_id", "t1", None),
+        (1, "immich_memory", "immich_asset_id", "t2", None),
+        (1, "immich_memory", "immich_asset_id", "t3", None),
     ]
     modifier = ImmichMemoryModifier(
         immich_client=mock_immich,
@@ -695,7 +691,7 @@ async def test_immich_day_route_reuses_anchor_geocode_and_handles_no_gps_chosen_
         climate_client=mock_climate,
         geocode_delay_sec=0.0,
     )
-    ctx = _make_ctx(target_date=date(2026, 12, 20), recent_blobs=recent_blobs)
+    ctx = _make_ctx(target_date=date(2026, 12, 20), recent_rows=recent_rows)
     await modifier.run(ctx)
 
     media = ctx.bus.get(MEDIA_ASSETS)

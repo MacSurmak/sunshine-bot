@@ -2,16 +2,17 @@
 
 Responsibility:
     Implements `NicknameModifier` plus its deterministic helpers (`pick_weighted_favorite`,
-    `build_sampler_state`) for weighted-favorite reuse, Redis pinned nicknames, and
-    CSLS/LogSumExp shortlist exploration via `subagent_nickname`.
+    `build_sampler_state`) backed strictly by `daily_digests` + `digest_features` (SSOT
+    for ratings) and `custom_words` (`favorite` / `blocked` personal dictionary).
 
 Invariants:
     - Strictly implements `ModifierAdapter[PipelineContext]` with zero hidden flags.
+    - Uses the single universal `feedback_multiplier` for weighted favorite selection.
     - Dry-run mode never consumes Redis pins or writes shortlist logs.
     - Zero `Any`, zero `object`, zero silent fallbacks.
 
 Dependencies:
-    secrets, collections.abc, datetime, types, typing, pydantic,
+    secrets, collections.abc, dataclasses, datetime, types, typing, pydantic,
     bot_core.application.*, bot_core.domain.*, bot_core.infrastructure.*.
 
 Extension Point:
@@ -22,12 +23,14 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from types import MappingProxyType
 from typing import Final
 
 from pydantic import BaseModel, Field
 
+from bot_core.application.custom_words import KNOWN_WORD_GENDERS, resolve_word_gender
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
@@ -38,13 +41,16 @@ from bot_core.application.pipeline.artifacts import (
 from bot_core.application.pipeline.bus import ArtifactKey, ArtifactPayload
 from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.subagent import SubagentSpec, SubagentTool
-from bot_core.application.word_ratings import KNOWN_WORD_GENDERS, resolve_word_gender
 from bot_core.domain.formatting import JsonValue
-from bot_core.domain.sunshine import DailyDigest, DigestReaction, WordRating
+from bot_core.domain.sunshine import (
+    CustomWord,
+    CustomWordStatus,
+    DigestReaction,
+    feedback_multiplier,
+)
 from bot_core.infrastructure.clients.llm import ToolSchema
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
-    RATING_WEIGHTS,
     NicknameSpace,
     NicknameSpaceStore,
     ReactionRecord,
@@ -59,6 +65,8 @@ _SHORTLIST_COOLDOWN_DAYS: Final[int] = 3
 _MAX_SHORTLIST_CALLS: Final[int] = 4
 _NICKNAME_PROMPT_NAME: Final[str] = "subagent_nickname"
 _GET_NICKNAME_TOOL_NAME: Final[str] = "get_nickname_candidates"
+_REACTION_UNIT_WEIGHT: Final[float] = 1.0
+_WEIGHT_SCALE: Final[int] = 1000
 _GENDER_RU_LABELS: Final[MappingProxyType[str, str]] = MappingProxyType(
     {
         "masc": "мужской род",
@@ -67,33 +75,38 @@ _GENDER_RU_LABELS: Final[MappingProxyType[str, str]] = MappingProxyType(
     }
 )
 
+
 class _NicknameSubagentOutput(BaseModel):
     base_word: str = Field(min_length=1, max_length=64)
     display_word: str = Field(min_length=1, max_length=64)
 
 
-_FAVORITE_RATING_WEIGHTS: Final[MappingProxyType[int, int]] = MappingProxyType({1: 3, 0: 1})
-_LIKED_MIN_RATING: Final[int] = 1
-_DIGEST_REACTION_WEIGHT: Final[float] = 1.0
+@dataclass(frozen=True)
+class FavoriteWordCandidate:
+    """Candidate nickname in the daytime reuse pool weighted by universal `feedback_multiplier`."""
+
+    lemma: str
+    word: str
+    gender: str
+    multiplier: float
 
 
 def pick_weighted_favorite(
-    favorites: Sequence[WordRating],
+    favorites: Sequence[FavoriteWordCandidate],
     *,
     exclude_lemma: str | None = None,
-) -> WordRating:
-    """Samples one liked word (`1` weighted 3x over `0`), avoiding immediate repeat."""
+) -> FavoriteWordCandidate:
+    """Samples one favorite nickname weighted by universal `feedback_multiplier`."""
     pool = (
         [item for item in favorites if item.lemma != exclude_lemma]
         if len(favorites) > 1 and exclude_lemma is not None
         else list(favorites)
     )
     active = pool if pool else list(favorites)
-    weights = [_FAVORITE_RATING_WEIGHTS.get(item.rating, 1) for item in active]
-    total = sum(weights)
-    ticket = secrets.randbelow(total)
+    tickets = [max(1, round(item.multiplier * _WEIGHT_SCALE)) for item in active]
+    ticket = secrets.randbelow(sum(tickets))
     acc = 0
-    for item, weight in zip(active, weights, strict=True):
+    for item, weight in zip(active, tickets, strict=True):
         acc += weight
         if ticket < acc:
             return item
@@ -102,85 +115,74 @@ def pick_weighted_favorite(
 
 def build_sampler_state(
     *,
-    digests: Sequence[DailyDigest],
+    digest_nicknames: Sequence[tuple[str, int | None, datetime]],
     cooldown_words: set[str],
     space: NicknameSpace,
     now_utc: datetime,
-    word_ratings: Sequence[WordRating] = (),
+    custom_words: Sequence[CustomWord] = (),
 ) -> SamplerState:
-    """Builds `SamplerState` from unified `word_ratings`, recent DB digests, and cooldown words."""
+    """Builds `SamplerState` from `custom_words` (`favorite`/`blocked`) and `daily_digests`."""
     shown_indices: list[int] = []
     shown_ages: list[float] = []
     likes: list[ReactionRecord] = []
     dislikes: list[ReactionRecord] = []
-    rated_indices: set[int] = set()
+    custom_indices: set[int] = set()
 
-    for record in word_ratings:
+    for record in custom_words:
         idx = space.word_to_index.get(record.lemma)
-        if idx is None or idx in rated_indices:
+        if idx is None or idx in custom_indices:
             continue
-        rated_indices.add(idx)
+        custom_indices.add(idx)
         updated = record.updated_at
         if updated.tzinfo is None:
             updated = updated.replace(tzinfo=UTC)
         age_days = max(0.0, (now_utc - updated).total_seconds() / 86400.0)
-        rating_key = str(record.rating)
-        if record.rating == _LIKED_MIN_RATING:
+        if record.status == CustomWordStatus.FAVORITE.value:
             likes.append(
-                ReactionRecord(word_index=idx, weight=RATING_WEIGHTS[rating_key], age_days=age_days)
+                ReactionRecord(word_index=idx, weight=_REACTION_UNIT_WEIGHT, age_days=age_days)
             )
-        elif record.rating == -1:
+        elif record.status == CustomWordStatus.BLOCKED.value:
             dislikes.append(
-                ReactionRecord(word_index=idx, weight=RATING_WEIGHTS[rating_key], age_days=age_days)
+                ReactionRecord(word_index=idx, weight=_REACTION_UNIT_WEIGHT, age_days=age_days)
             )
 
-    for digest in digests:
-        idx = space.word_to_index.get(digest.base_word)
+    for word_lemma, reaction, created_at in digest_nicknames:
+        idx = space.word_to_index.get(word_lemma)
         if idx is None:
             continue
-        created = digest.created_at
+        created = created_at
         if created.tzinfo is None:
             created = created.replace(tzinfo=UTC)
         age_days = max(0.0, (now_utc - created).total_seconds() / 86400.0)
         shown_indices.append(idx)
         shown_ages.append(age_days)
-        if idx in rated_indices:
+        if idx in custom_indices:
             continue
-        if digest.reaction == DigestReaction.LIKE.value:
+        if reaction == int(DigestReaction.LIKE):
             likes.append(
-                ReactionRecord(word_index=idx, weight=_DIGEST_REACTION_WEIGHT, age_days=age_days)
+                ReactionRecord(word_index=idx, weight=_REACTION_UNIT_WEIGHT, age_days=age_days)
             )
-        elif digest.reaction == DigestReaction.MEH.value:
+        elif reaction == int(DigestReaction.MEH):
             dislikes.append(
-                ReactionRecord(word_index=idx, weight=_DIGEST_REACTION_WEIGHT, age_days=age_days)
+                ReactionRecord(word_index=idx, weight=_REACTION_UNIT_WEIGHT, age_days=age_days)
             )
 
-    excluded = frozenset(
+    blocked_indices = {
+        space.word_to_index[cw.lemma]
+        for cw in custom_words
+        if cw.status == CustomWordStatus.BLOCKED.value and cw.lemma in space.word_to_index
+    }
+    cooldown_indices = {
         space.word_to_index[word] for word in cooldown_words if word in space.word_to_index
-    )
+    }
     return SamplerState(
         shown_indices=tuple(shown_indices),
         shown_age_days=tuple(shown_ages),
         likes=tuple(likes),
         dislikes=tuple(dislikes),
-        session_excluded=excluded,
+        session_excluded=frozenset(cooldown_indices | blocked_indices),
     )
 
-_NOTES_GUIDANCE: Final[str] = (
-    "Это напоминания о делах и планах для девушки (или общих планах пары, если это "
-    "следует из смысла заметки) — мягко, тепло и естественно напомни ей о них с "
-    "точными датами, не переписывая заметки как свои собственные задачи и не оформляя сухим списком."
-)
-
-_WEATHER_GUIDANCE: Final[str] = (
-    "Указания по погоде: автор находится в том же текущем городе, что и адресат — говори "
-    "о текущем месте изнутри, а советы по одежде давай строго для текущего "
-    "местонахождения; отслеживаемые города вынеси отдельным коротким абзацем как контраст "
-    "без советов по одежде; погоду дополнительных мест из сводок вплетай внутрь их "
-    "смысловых абзацев; климатическую норму, отклонение, воздух, давление, ветер, "
-    "влажность, световой день и магнитосферу упоминай только когда они примечательны или "
-    "влияют на комфорт; ноль градусов пиши без знака плюс."
-)
 
 def _publish_nickname_brief(
     ctx: PipelineContext,
@@ -237,9 +239,9 @@ async def _resolve_and_publish_pinned_nickname(
         return False
     db_gender: str | None = None
     async with ctx.session_factory() as session:
-        rating_record = await SunshineRepository(session).get_word_rating(pinned_word)
-        if rating_record is not None and rating_record.gender in KNOWN_WORD_GENDERS:
-            db_gender = rating_record.gender
+        custom_record = await SunshineRepository(session).get_custom_word(pinned_word)
+        if custom_record is not None and custom_record.gender in KNOWN_WORD_GENDERS:
+            db_gender = custom_record.gender
     resolved_gender = resolve_word_gender(
         pinned_word,
         explicit_gender=db_gender,
@@ -319,49 +321,88 @@ class NicknameModifier:
         day_start_utc: datetime,
         day_end_utc: datetime,
     ) -> bool:
-        """Handles follow-up daily digests via liked today's word or weighted favorites."""
+        """Handles follow-up daily digests via liked today's word or unified favorite pool."""
         if ctx.is_dry_run and ctx.slot_id == "plan_1":
             return False
-        primary_today = await repo.get_today_primary_digest(
+        primary_today = await repo.get_today_primary_nickname(
             start_utc=day_start_utc,
             end_utc=day_end_utc,
         )
         if primary_today is None:
             return False
 
-        primary_record = await repo.get_word_rating(primary_today.base_word)
-        primary_liked = (
-            primary_today.reaction == DigestReaction.LIKE.value
-            or (primary_record is not None and primary_record.rating >= _LIKED_MIN_RATING)
+        primary_word, primary_display, primary_rx = primary_today
+        all_custom = await repo.list_custom_words()
+        custom_by_lemma = {item.lemma: item for item in all_custom}
+        blocked_lemmas = {
+            item.lemma for item in all_custom if item.status == CustomWordStatus.BLOCKED.value
+        }
+
+        primary_custom = custom_by_lemma.get(primary_word)
+        primary_is_favorite = (
+            primary_custom is not None
+            and primary_custom.status == CustomWordStatus.FAVORITE.value
         )
-        if primary_liked:
-            base_word = primary_today.base_word.strip().lower()
-            stripped_display = primary_today.display_word.strip()
-            display_word = (stripped_display if stripped_display else base_word).lower()
+        if primary_word not in blocked_lemmas and (
+            primary_rx == int(DigestReaction.LIKE) or primary_is_favorite
+        ):
             explicit_gender = (
-                primary_record.gender
-                if primary_record is not None and primary_record.gender in KNOWN_WORD_GENDERS
+                primary_custom.gender
+                if primary_custom is not None and primary_custom.gender in KNOWN_WORD_GENDERS
                 else None
             )
             self._publish_selected(
                 ctx,
-                base_word=base_word,
-                display_word=display_word,
+                base_word=primary_word,
+                display_word=primary_display,
                 word_source="today_liked",
                 explicit_gender=explicit_gender,
             )
             return True
 
-        favorites = await repo.list_word_ratings(min_rating=_LIKED_MIN_RATING)
-        if not favorites:
+        rated_pairs = await repo.list_rated_digest_words()
+        reactions_by_lemma: dict[str, list[int]] = {}
+        liked_digest_lemmas: set[str] = set()
+        for lemma, rx in rated_pairs:
+            reactions_by_lemma.setdefault(lemma, []).append(rx)
+            if rx == int(DigestReaction.LIKE):
+                liked_digest_lemmas.add(lemma)
+
+        candidates: list[FavoriteWordCandidate] = []
+        seen_lemmas: set[str] = set()
+        for cw in all_custom:
+            if cw.status != CustomWordStatus.FAVORITE.value:
+                continue
+            seen_lemmas.add(cw.lemma)
+            candidates.append(
+                FavoriteWordCandidate(
+                    lemma=cw.lemma,
+                    word=cw.word.strip().lower(),
+                    gender=cw.gender,
+                    multiplier=feedback_multiplier(reactions_by_lemma.get(cw.lemma, ())),
+                )
+            )
+        for lemma in sorted(liked_digest_lemmas):
+            if lemma in seen_lemmas or lemma in blocked_lemmas:
+                continue
+            candidates.append(
+                FavoriteWordCandidate(
+                    lemma=lemma,
+                    word=lemma,
+                    gender="unknown",
+                    multiplier=feedback_multiplier(reactions_by_lemma.get(lemma, ())),
+                )
+            )
+
+        if not candidates:
             return False
         last_word = await repo.get_last_digest_word()
-        chosen = pick_weighted_favorite(favorites, exclude_lemma=last_word)
+        chosen = pick_weighted_favorite(candidates, exclude_lemma=last_word)
         explicit_gender = chosen.gender if chosen.gender in KNOWN_WORD_GENDERS else None
         self._publish_selected(
             ctx,
             base_word=chosen.lemma,
-            display_word=chosen.word.strip().lower(),
+            display_word=chosen.word,
             word_source="favorite",
             explicit_gender=explicit_gender,
         )
@@ -381,7 +422,9 @@ class NicknameModifier:
         local_today = ctx.reference_local_dt.date()
         local_tz = ctx.reference_local_dt.tzinfo
         day_start_utc = datetime.combine(local_today, time(0, 0), tzinfo=local_tz).astimezone(UTC)
-        day_end_utc = (datetime.combine(local_today, time(0, 0), tzinfo=local_tz) + timedelta(days=1)).astimezone(UTC)
+        day_end_utc = (
+            datetime.combine(local_today, time(0, 0), tzinfo=local_tz) + timedelta(days=1)
+        ).astimezone(UTC)
 
         async with ctx.session_factory() as session:
             repo = SunshineRepository(session)
@@ -394,19 +437,19 @@ class NicknameModifier:
                 return
 
             since_utc = now_utc - timedelta(days=self._history_context_days)
-            recent_digests = await repo.list_digests_since(since_utc)
+            digest_nicknames = await repo.list_digest_nicknames_since(since_utc)
             cooldown_words = await repo.get_recent_shortlist_words(
                 ref_date=local_today,
                 cooldown_days=_SHORTLIST_COOLDOWN_DAYS,
             )
-            all_word_ratings = await repo.list_word_ratings()
+            all_custom_words = await repo.list_custom_words()
 
         base_state = build_sampler_state(
-            digests=recent_digests,
+            digest_nicknames=digest_nicknames,
             cooldown_words=cooldown_words,
             space=self._space,
             now_utc=now_utc,
-            word_ratings=all_word_ratings,
+            custom_words=all_custom_words,
         )
         selection = await self._run_nickname_subagent(ctx, base_state)
         ctx.bus.publish(NICKNAME_SELECTIONS, selection)

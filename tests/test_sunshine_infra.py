@@ -47,7 +47,6 @@ from bot_core.infrastructure.clients.searxng import SearxngClient, SearxngClient
 from bot_core.infrastructure.db.engine import DatabaseManager
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
-    RATING_WEIGHTS,
     SOURCE_EXPLORE,
     SOURCE_TASTE,
     ReactionRecord,
@@ -71,22 +70,26 @@ async def test_sunshine_repository_digests_favorites_shortlists_and_notes(
         repo = SunshineRepository(session)
         d1 = await repo.create_digest(
             slot_id="morning",
-            base_word="черника",
-            display_word="черника",
-            word_source=SOURCE_TASTE,
             html_text="<b>Доброе утро, черника!</b>",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "черника"),
+                ("nickname", "display_word", "черника"),
+                ("nickname", "word_source", SOURCE_TASTE),
+            ),
         )
         d2 = await repo.create_digest(
             slot_id="morning",
-            base_word="мамонт",
-            display_word="мамонт",
-            word_source=SOURCE_EXPLORE,
             html_text="<b>Доброе утро, мамонт!</b>",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "мамонт"),
+                ("nickname", "display_word", "мамонт"),
+                ("nickname", "word_source", SOURCE_EXPLORE),
+            ),
         )
-        await repo.set_reaction(d1.id, DigestReaction.LIKE, 1.0)
-        await repo.set_reaction(d2.id, DigestReaction.MEH, -1.0)
+        await repo.set_reaction(d1.id, DigestReaction.LIKE)
+        await repo.set_reaction(d2.id, DigestReaction.MEH)
 
         recent = await repo.list_recent_digests(limit=5)
         assert len(recent) == 2
@@ -258,7 +261,7 @@ def test_nickname_sampler_blind_shortlist(tmp_path: Path) -> None:
     state = SamplerState(
         shown_indices=(0, 1),
         shown_age_days=(2.0, 1.0),
-        likes=(ReactionRecord(0, RATING_WEIGHTS["1"], 2.0),),
+        likes=(ReactionRecord(0, 1.0, 2.0),),
         dislikes=(ReactionRecord(1, 1.0, 1.0),),
         session_excluded=frozenset({2, 3}),
     )
@@ -451,7 +454,7 @@ def test_nickname_sampler_scales_amplitude_for_weaker_vs_full_weight(tmp_path: P
     state_5 = SamplerState(
         shown_indices=(0,),
         shown_age_days=(1.0,),
-        likes=(ReactionRecord(0, RATING_WEIGHTS["1"], 1.0),),
+        likes=(ReactionRecord(0, 1.0, 1.0),),
         dislikes=(),
         session_excluded=frozenset(),
     )

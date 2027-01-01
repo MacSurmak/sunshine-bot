@@ -19,6 +19,13 @@ from __future__ import annotations
 
 from bot_core.presentation.handlers.sunshine.chat import msg_chat_agent
 from bot_core.presentation.handlers.sunshine.common import admin_router, router
+from bot_core.presentation.handlers.sunshine.custom_words import (
+    cb_custom_word_add,
+    cb_custom_word_delete,
+    cb_custom_words,
+    cb_custom_words_page,
+    msg_custom_word_add,
+)
 from bot_core.presentation.handlers.sunshine.daily_plan import (
     cb_daily_plan,
     cb_daily_plan_reroll,
@@ -59,16 +66,13 @@ from bot_core.presentation.handlers.sunshine.weather import (
     cb_weather_place,
     msg_free_location_weather,
 )
-from bot_core.presentation.handlers.sunshine.word_ratings import (
-    cb_word_rating_add,
-    cb_word_rating_delete,
-    cb_word_ratings,
-    cb_word_ratings_page,
-    msg_word_rating_add,
-)
 
 __all__ = [
     "admin_router",
+    "cb_custom_word_add",
+    "cb_custom_word_delete",
+    "cb_custom_words",
+    "cb_custom_words_page",
     "cb_daily_plan",
     "cb_daily_plan_reroll",
     "cb_digest_reaction",
@@ -91,17 +95,13 @@ __all__ = [
     "cb_weather_menu",
     "cb_weather_pick",
     "cb_weather_place",
-    "cb_word_rating_add",
-    "cb_word_rating_delete",
-    "cb_word_ratings",
-    "cb_word_ratings_page",
     "msg_chat_agent",
+    "msg_custom_word_add",
     "msg_free_location_weather",
     "msg_note_add_input",
     "msg_place_add_location",
     "msg_place_add_non_location",
     "msg_place_custom_alias",
-    "msg_word_rating_add",
     "router",
     "run_admin_test_digest",
 ]

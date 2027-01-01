@@ -71,9 +71,9 @@ def build_admin_tools() -> list[ToolSchema]:
         _tool_def(
             name="add_words",
             description=(
-                "Добавить одно или несколько слов в словарь с оценкой "
-                "(-1=👎, 0=👌, 1=❤️; по умолчанию 1) в именительном падеже ед. ч.; "
-                "векторы для новых слов считаются в фоне."
+                "Добавить одно или несколько прозвищ в личный словарь custom_words "
+                "(status: favorite — любимое, blocked — чёрный список; по умолчанию favorite) "
+                "в именительном падеже ед. ч.; векторы для новых слов считаются в фоне."
             ),
             properties={
                 "words": {
@@ -81,11 +81,10 @@ def build_admin_tools() -> list[ToolSchema]:
                     "items": {"type": "string"},
                     "description": "Список слов в начальной форме (именительный падеж).",
                 },
-                "rating": {
-                    "type": "integer",
-                    "minimum": -1,
-                    "maximum": 1,
-                    "description": "Оценка слова: -1 (👎), 0 (👌) или 1 (❤️, по умолчанию 1).",
+                "status": {
+                    "type": "string",
+                    "enum": ["favorite", "blocked"],
+                    "description": "Статус слова: favorite (любимое, по умолчанию) или blocked (чёрный список).",
                 },
                 "genders": {
                     "type": "object",
@@ -99,16 +98,16 @@ def build_admin_tools() -> list[ToolSchema]:
             required=["words"],
         ),
         _tool_def(
-            name="delete_word_rating",
-            description="Удалить оценку слова из таблицы word_ratings.",
+            name="delete_custom_word",
+            description="Удалить слово из личного словаря custom_words.",
             properties={
                 "word": {"type": "string", "description": "Слово для удаления."},
             },
             required=["word"],
         ),
         _tool_def(
-            name="list_word_ratings",
-            description="Показать все оценённые слова (-1=👎, 0=👌, 1=❤️) и статус их векторов в словаре.",
+            name="list_custom_words",
+            description="Показать все слова из личного словаря custom_words (favorite/blocked) и статус их векторов.",
             properties={},
         ),
         _tool_def(

@@ -1,26 +1,26 @@
-"""Canonical application service for unified rated words and OOV vectorization.
+"""Canonical application service for personal custom words and OOV vectorization.
 
 Responsibility:
     Provides the Single Source of Truth for:
     - Parsing and normalizing word strings (`normalize_words`, `parse_words_text`).
     - Resolving grammatical gender (`infer_russian_gender`, `resolve_word_gender`).
-    - Unified word persistence + embedding (`add_rated_words`): saves words into
-      `word_ratings` (default rating 1 = ❤️) and either enqueues OOV words to
-      `WordEmbedWorker` (non-blocking) or embeds them synchronously via
-      `EmbedderClient` when no background worker is attached.
+    - Persisting personal nicknames in `custom_words` (`favorite` / `blocked`) and
+      either enqueueing OOV words to `WordEmbedWorker` (non-blocking) or embedding
+      them synchronously via `EmbedderClient` when no background worker is attached.
     - Serialized background CPU embedding (`WordEmbedWorker`) that updates
       `nicknames_space.npz` atomically under `NicknameSpaceStore`.
 
 Invariants:
-    - Single unified entry point (`add_rated_words`) — zero duplicated sync/async
+    - Single unified entry point (`add_custom_words`) — zero duplicated sync/async
       save logic across handlers and chat agent.
+    - Zero numeric ratings on `custom_words` — all ratings live strictly on `daily_digests`.
     - Zero silent fallbacks: background worker logs and forwards any `EmbedderError` /
       `SamplerError` explicitly to the admin.
-    - Single serialized queue guarantees zero concurrent `llama-embedding` subprocesses.
 
 Dependencies:
     asyncio, collections.abc, dataclasses, html, re, typing, loguru,
-    sqlalchemy.ext.asyncio, bot_core.infrastructure.clients.embedder,
+    sqlalchemy.ext.asyncio, bot_core.domain.sunshine,
+    bot_core.infrastructure.clients.embedder,
     bot_core.infrastructure.db.repos.sunshine_repo,
     bot_core.infrastructure.nicknames.sampler.
 """
@@ -37,6 +37,7 @@ from typing import Final
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot_core.domain.sunshine import CustomWordStatus
 from bot_core.infrastructure.clients.embedder import EmbedderClient, EmbedderError
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
@@ -181,10 +182,10 @@ def parse_words_text(raw_text: str) -> list[str]:
 
 @dataclass(frozen=True)
 class WordAddResult:
-    """Unified structured outcome of saving rated words and scheduling/running OOV vectorization."""
+    """Unified structured outcome of saving custom words and scheduling/running OOV vectorization."""
 
     added: tuple[str, ...]
-    rating: int
+    status: CustomWordStatus
     embed_status: str
     queued_for_embed: tuple[str, ...] = ()
     already_in_space: tuple[str, ...] = ()
@@ -343,10 +344,10 @@ class WordEmbedWorker:
                 self._queue.task_done()
 
 
-async def add_rated_words(
+async def add_custom_words(
     *,
     words: Sequence[str],
-    rating: int = 1,
+    status: CustomWordStatus = CustomWordStatus.FAVORITE,
     session: AsyncSession,
     space_store: NicknameSpaceStore | None,
     embed_worker: WordEmbedWorker | None = None,
@@ -354,7 +355,7 @@ async def add_rated_words(
     notify_chat_id: int | None = None,
     genders: Mapping[str, str] | None = None,
 ) -> WordAddResult:
-    """Persists words in `word_ratings` (default rating 1 = ❤️) and queues or computes OOV embeddings."""
+    """Persists personal words in `custom_words` (`favorite` / `blocked`) and vectorizes OOV."""
     normalized = normalize_words(words)
     space = space_store.space if space_store is not None else None
     resolved_genders: dict[str, str] = {}
@@ -366,13 +367,13 @@ async def add_rated_words(
             space=space,
         )
         resolved_genders[word.lower()] = gender
-        await repo.upsert_word_rating(word=word, rating=rating, gender=gender)
+        await repo.upsert_custom_word(word=word, status=status, gender=gender)
     await session.commit()
 
     if space_store is None:
         return WordAddResult(
             added=tuple(normalized),
-            rating=rating,
+            status=status,
             embed_status="embedder_or_space_not_configured",
         )
 
@@ -383,7 +384,7 @@ async def add_rated_words(
         if not embed_worker.is_configured:
             return WordAddResult(
                 added=tuple(normalized),
-                rating=rating,
+                status=status,
                 already_in_space=already,
                 embed_status="embedder_or_space_not_configured",
             )
@@ -393,22 +394,22 @@ async def add_rated_words(
             notify_chat_id=notify_chat_id,
         )
         if queued:
-            status = "queued"
+            embed_status = "queued"
         elif len(already) == len(normalized):
-            status = "already_in_space"
+            embed_status = "already_in_space"
         else:
-            status = "already_queued"
+            embed_status = "already_queued"
         return WordAddResult(
             added=tuple(normalized),
-            rating=rating,
+            status=status,
             queued_for_embed=queued,
             already_in_space=already,
-            embed_status=status,
+            embed_status=embed_status,
         )
 
     return await _embed_words_sync(
         normalized=normalized,
-        rating=rating,
+        status=status,
         already=already,
         resolved_genders=resolved_genders,
         space_store=space_store,
@@ -419,7 +420,7 @@ async def add_rated_words(
 async def _embed_words_sync(
     *,
     normalized: Sequence[str],
-    rating: int,
+    status: CustomWordStatus,
     already: tuple[str, ...],
     resolved_genders: Mapping[str, str],
     space_store: NicknameSpaceStore,
@@ -428,7 +429,7 @@ async def _embed_words_sync(
     if embedder is None:
         return WordAddResult(
             added=tuple(normalized),
-            rating=rating,
+            status=status,
             already_in_space=already,
             embed_status="embedder_or_space_not_configured",
         )
@@ -437,7 +438,7 @@ async def _embed_words_sync(
     if not missing:
         return WordAddResult(
             added=tuple(normalized),
-            rating=rating,
+            status=status,
             already_in_space=already,
             embed_status="already_in_space",
         )
@@ -457,14 +458,14 @@ async def _embed_words_sync(
         logger.error("On-demand word embedding failed: {}", exc)
         return WordAddResult(
             added=tuple(normalized),
-            rating=rating,
+            status=status,
             already_in_space=already,
             embed_status="embedder_error",
             embed_error=str(exc),
         )
     return WordAddResult(
         added=tuple(normalized),
-        rating=rating,
+        status=status,
         already_in_space=already,
         embedded_count=embedded_count,
         embed_status="embedded",

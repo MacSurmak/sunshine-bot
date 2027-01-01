@@ -51,6 +51,7 @@ from bot_core import __version__
 from bot_core.application.broadcast import BroadcastService
 from bot_core.application.chat_agent import ChatAgentService
 from bot_core.application.chat_coordinator import ChatCoordinator
+from bot_core.application.custom_words import WordEmbedWorker
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
@@ -67,7 +68,6 @@ from bot_core.application.pipeline.modifiers import (
 )
 from bot_core.application.pipeline.registry import ModifierRegistry
 from bot_core.application.pipeline.subagent import SubagentRunner
-from bot_core.application.word_ratings import WordEmbedWorker
 from bot_core.bootstrap import (
     build_bot,
     build_http_client,
@@ -496,7 +496,7 @@ async def _ensure_and_schedule_today_plan(
         settings=settings.digest,
         registered_ids=registered_ids,
         recent_sets=history.recent_modifier_sets,
-        modifier_scores=history.modifier_scores,
+        modifier_multipliers=history.modifier_multipliers,
     )
     if scheduler_manager is not None:
         _schedule_daily_plan_jobs(
@@ -518,8 +518,8 @@ async def _start_embed_worker_with_recovery(
     if not embed_worker.is_configured:
         return
     async with session_factory() as session:
-        rated_words = await SunshineRepository(session).list_word_ratings()
-    recovered = embed_worker.enqueue([item.word for item in rated_words])
+        custom_words = await SunshineRepository(session).list_custom_words()
+    recovered = embed_worker.enqueue([item.word for item in custom_words])
     logger.info("WordEmbedWorker started (queued_recovery={})", len(recovered))
 
 
@@ -608,7 +608,7 @@ async def _reroll_plan_and_sync(
         settings=settings.digest,
         registered_ids=registered_ids,
         recent_sets=history.recent_modifier_sets,
-        modifier_scores=history.modifier_scores,
+        modifier_multipliers=history.modifier_multipliers,
     )
     await _sync_plan_to_scheduler(
         updated,

@@ -30,6 +30,7 @@ from bot_core.application.pipeline.modifiers.immich_route import (
 )
 from bot_core.application.pipeline.modifiers.museum_object import MuseumObjectModifier
 from bot_core.application.pipeline.modifiers.nickname import (
+    FavoriteWordCandidate,
     NicknameModifier,
     build_sampler_state,
     pick_weighted_favorite,
@@ -39,6 +40,7 @@ from bot_core.application.pipeline.modifiers.world_city import WorldCityModifier
 __all__ = [
     "DayRouteStop",
     "EarthNewsModifier",
+    "FavoriteWordCandidate",
     "ImmichMemoryModifier",
     "MuseumObjectModifier",
     "NicknameModifier",

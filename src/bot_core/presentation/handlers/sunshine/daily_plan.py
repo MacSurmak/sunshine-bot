@@ -90,7 +90,7 @@ async def _render_daily_plan(
         settings=settings.digest,
         registered_ids=registered_ids,
         recent_sets=history.recent_modifier_sets,
-        modifier_scores=history.modifier_scores,
+        modifier_multipliers=history.modifier_multipliers,
     )
     body = _format_daily_plan_html(
         plan=plan,

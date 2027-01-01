@@ -1,19 +1,20 @@
-"""Canonical typed artifact payloads, channel keys, and digest history parsing.
+"""Canonical typed artifact payloads, channel keys, and relational recipe history.
 
 Responsibility:
     Defines immutable `ArtifactPayload` dataclasses, typed `ArtifactKey` constants
-    shared across modifiers and the final composer, and structured anti-repeat
-    history extraction from `daily_digests.weather_json`.
+    shared across modifiers and the final composer, recipe serialization into
+    `DigestFeature` triples, and relational `DigestHistory` aggregation backed by
+    `digest_features JOIN daily_digests` using the single universal `feedback_multiplier`.
 
 Invariants:
     - All artifact payloads are frozen dataclasses inheriting from `ArtifactPayload`.
-    - Anti-repeat history extracts only structured tags (modifier IDs, world city
-      countries/zones, Immich asset IDs, science DOIs) — never verbatim past prose.
+    - Zero JSON parsing for digest history: all modifiers, parameters, anti-repeat tags,
+      and feedback multipliers come directly from `digest_features JOIN daily_digests`.
     - Zero `Any`, zero `object`, zero module-level mutable state.
 
 Dependencies:
-    collections.abc, dataclasses, datetime, json, typing, aiogram.types,
-    bot_core.application.pipeline.bus, bot_core.domain.formatting.
+    collections.abc, dataclasses, datetime, types, typing, aiogram.types,
+    bot_core.application.pipeline.bus, bot_core.domain.sunshine.
 
 Extension Point:
     Add new `ArtifactPayload` subclasses and `ArtifactKey` constants here when
@@ -22,8 +23,7 @@ Extension Point:
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -32,8 +32,9 @@ from typing import Final
 from aiogram.types import InputRichBlockUnion
 
 from bot_core.application.pipeline.bus import ArtifactKey, ArtifactPayload
-from bot_core.domain.formatting import JsonValue
-from bot_core.domain.sunshine import DigestReaction
+from bot_core.domain.sunshine import feedback_multiplier
+
+_ACTIVE_PARAM_KEY: Final[str] = "active"
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ class RichSection(ArtifactPayload):
 
 @dataclass(frozen=True)
 class HistoryTag(ArtifactPayload):
-    """Structured anti-repeat metadata tag persisted into `daily_digests.weather_json`."""
+    """Structured recipe parameter persisted into `digest_features`."""
 
     modifier_id: str
     key: str
@@ -149,28 +150,28 @@ NICKNAME_SELECTIONS: Final[ArtifactKey[NicknameSelection]] = ArtifactKey(
 )
 
 
-_BAYESIAN_PRIOR_WEIGHT: Final[float] = 5.0
-_RATED_REACTIONS: Final[frozenset[str]] = frozenset(
-    {DigestReaction.LIKE.value, DigestReaction.OK.value, DigestReaction.MEH.value}
-)
 _EMPTY_TAG_COUNTS: Final[MappingProxyType[str, int]] = MappingProxyType({})
 _EMPTY_ALL_TAG_COUNTS: Final[MappingProxyType[str, MappingProxyType[str, int]]] = MappingProxyType({})
-_EMPTY_SCORES: Final[MappingProxyType[str, float]] = MappingProxyType({})
-_EMPTY_ALL_TAG_SCORES: Final[MappingProxyType[str, MappingProxyType[str, float]]] = MappingProxyType({})
+_EMPTY_MULTIPLIERS: Final[MappingProxyType[str, float]] = MappingProxyType({})
+_EMPTY_ALL_TAG_MULTIPLIERS: Final[MappingProxyType[str, MappingProxyType[str, float]]] = (
+    MappingProxyType({})
+)
 
 
 @dataclass(frozen=True)
 class DigestHistory:
-    """Strictly generic anti-repeat and feedback-score metadata parsed from `daily_digests`."""
+    """Strictly relational anti-repeat and universal feedback multipliers from `digest_features`."""
 
     recent_modifier_sets: tuple[frozenset[str], ...]
     tags_by_key: MappingProxyType[str, tuple[str, ...]]
     tag_counts_by_key: MappingProxyType[str, MappingProxyType[str, int]] = _EMPTY_ALL_TAG_COUNTS
-    modifier_scores: MappingProxyType[str, float] = _EMPTY_SCORES
-    tag_scores_by_key: MappingProxyType[str, MappingProxyType[str, float]] = _EMPTY_ALL_TAG_SCORES
+    modifier_multipliers: MappingProxyType[str, float] = _EMPTY_MULTIPLIERS
+    tag_multipliers_by_key: MappingProxyType[str, MappingProxyType[str, float]] = (
+        _EMPTY_ALL_TAG_MULTIPLIERS
+    )
 
     def values_for(self, key: str, *, limit: int | None = None) -> frozenset[str]:
-        """Returns up to `limit` most recent unique tag values recorded under `key`."""
+        """Returns up to `limit` most recent unique parameter values recorded under `key`."""
         values = self.tags_by_key.get(key, ())
         if limit is not None:
             return frozenset(values[: max(0, limit)])
@@ -180,139 +181,115 @@ class DigestHistory:
         """Returns full historical occurrence counts recorded under `key`."""
         return self.tag_counts_by_key.get(key, _EMPTY_TAG_COUNTS)
 
-    def scores_for(self, key: str) -> MappingProxyType[str, float]:
-        """Returns smoothed Bayesian feedback scores `(-1, +1)` recorded under `key`."""
-        return self.tag_scores_by_key.get(key, _EMPTY_SCORES)
+    def multipliers_for(self, key: str) -> MappingProxyType[str, float]:
+        """Returns universal `feedback_multiplier` values `(0.5, 2.0)` recorded under `key`."""
+        return self.tag_multipliers_by_key.get(key, _EMPTY_MULTIPLIERS)
 
 
-def _iter_json_dicts_with_reactions(
-    blobs: Sequence[str],
-    reactions: Sequence[str],
-) -> Iterator[tuple[dict[str, JsonValue], str]]:
-    """Yields `(parsed_dict, reaction)` pairs from `weather_json` blobs, skipping malformed JSON."""
-    for idx, blob in enumerate(blobs):
-        try:
-            raw: JsonValue = json.loads(blob)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(raw, dict):
-            reaction = reactions[idx] if idx < len(reactions) else ""
-            yield raw, reaction
-
-
-def _record_feedback(stats: dict[str, list[int]], key: str, reaction: str) -> None:
-    if reaction not in _RATED_REACTIONS:
-        return
-    entry = stats.setdefault(key, [0, 0, 0])
-    if reaction == DigestReaction.LIKE.value:
-        entry[0] += 1
-    elif reaction == DigestReaction.MEH.value:
-        entry[1] += 1
-    entry[2] += 1
-
-
-def _compute_bayesian_scores(stats: Mapping[str, list[int]]) -> MappingProxyType[str, float]:
-    return MappingProxyType(
-        {
-            key: (likes - mehs) / (rated + _BAYESIAN_PRIOR_WEIGHT)
-            for key, (likes, mehs, rated) in stats.items()
-            if rated > 0
-        }
-    )
-
-
-def _extract_history_tags(
-    raw_tags: JsonValue,
-    *,
-    reaction: str,
-    ordered_tags: dict[str, list[str]],
-    tag_counts: dict[str, dict[str, int]],
-    tag_stats: dict[str, dict[str, list[int]]],
-) -> None:
-    if not isinstance(raw_tags, list):
-        return
-    seen_in_digest: set[tuple[str, str]] = set()
-    for entry in raw_tags:
-        if (
-            not isinstance(entry, dict)
-            or not isinstance(entry.get("key"), str)
-            or not isinstance(entry.get("value"), str)
-        ):
-            continue
-        key = str(entry["key"]).strip()
-        val = str(entry["value"]).strip()
-        if not key or not val:
-            continue
-        bucket = ordered_tags.setdefault(key, [])
-        if val not in bucket:
-            bucket.append(val)
-        counts_bucket = tag_counts.setdefault(key, {})
-        counts_bucket[val] = counts_bucket.get(val, 0) + 1
-        pair = (key, val)
-        if pair not in seen_in_digest:
-            seen_in_digest.add(pair)
-            _record_feedback(tag_stats.setdefault(key, {}), val, reaction)
-
-
-def parse_digest_history(
-    weather_json_blobs: Sequence[str],
-    *,
-    reactions: Sequence[str] = (),
+def build_digest_history(
+    feature_rows: Sequence[tuple[int, str, str, str, int | None]],
 ) -> DigestHistory:
-    """Extracts modifier sets, keyed anti-repeat tags, and Bayesian reaction scores."""
-    modifier_sets: list[frozenset[str]] = []
+    """Aggregates relational `(digest_id, modifier_id, param_key, param_value, reaction)` rows."""
+    digest_order: list[int] = []
+    mods_by_digest: dict[int, set[str]] = {}
+    reaction_by_digest: dict[int, int | None] = {}
     ordered_tags: dict[str, list[str]] = {}
     tag_counts: dict[str, dict[str, int]] = {}
-    mod_stats: dict[str, list[int]] = {}
-    tag_stats: dict[str, dict[str, list[int]]] = {}
+    tag_reactions: dict[str, dict[str, list[int]]] = {}
+    seen_tag_per_digest: dict[int, set[tuple[str, str]]] = {}
 
-    for data, reaction in _iter_json_dicts_with_reactions(weather_json_blobs, reactions):
-        raw_mods = data.get("modifiers")
-        if isinstance(raw_mods, list):
-            parsed = frozenset(
-                entry.strip() for entry in raw_mods if isinstance(entry, str) and entry.strip()
-            )
-            if parsed:
-                modifier_sets.append(parsed)
-                for mod_id in parsed:
-                    _record_feedback(mod_stats, mod_id, reaction)
+    for digest_id, modifier_id, param_key, param_value, reaction in feature_rows:
+        if digest_id not in mods_by_digest:
+            digest_order.append(digest_id)
+            mods_by_digest[digest_id] = set()
+            reaction_by_digest[digest_id] = reaction
+            seen_tag_per_digest[digest_id] = set()
 
-        _extract_history_tags(
-            data.get("history_tags"),
-            reaction=reaction,
-            ordered_tags=ordered_tags,
-            tag_counts=tag_counts,
-            tag_stats=tag_stats,
-        )
+        mod_clean = modifier_id.strip()
+        key_clean = param_key.strip()
+        val_clean = param_value.strip()
+        if not mod_clean or not key_clean or not val_clean:
+            continue
+
+        if key_clean == _ACTIVE_PARAM_KEY:
+            mods_by_digest[digest_id].add(mod_clean)
+            continue
+
+        bucket = ordered_tags.setdefault(key_clean, [])
+        if val_clean not in bucket:
+            bucket.append(val_clean)
+        counts_bucket = tag_counts.setdefault(key_clean, {})
+        counts_bucket[val_clean] = counts_bucket.get(val_clean, 0) + 1
+        pair = (key_clean, val_clean)
+        if reaction is not None and pair not in seen_tag_per_digest[digest_id]:
+            seen_tag_per_digest[digest_id].add(pair)
+            tag_reactions.setdefault(key_clean, {}).setdefault(val_clean, []).append(reaction)
+
+    modifier_sets: list[frozenset[str]] = []
+    mod_reactions: dict[str, list[int]] = {}
+    for digest_id in digest_order:
+        mod_set = frozenset(mods_by_digest[digest_id])
+        if not mod_set:
+            continue
+        modifier_sets.append(mod_set)
+        rx = reaction_by_digest[digest_id]
+        if rx is not None:
+            for mod_id in mod_set:
+                mod_reactions.setdefault(mod_id, []).append(rx)
 
     frozen_tags = MappingProxyType({key: tuple(vals) for key, vals in ordered_tags.items()})
     frozen_counts = MappingProxyType(
         {key: MappingProxyType(counts) for key, counts in tag_counts.items()}
     )
-    frozen_mod_scores = _compute_bayesian_scores(mod_stats)
-    frozen_tag_scores = MappingProxyType(
-        {key: _compute_bayesian_scores(vals) for key, vals in tag_stats.items()}
+    frozen_mod_mults = MappingProxyType(
+        {mod_id: feedback_multiplier(rxs) for mod_id, rxs in mod_reactions.items()}
+    )
+    frozen_tag_mults = MappingProxyType(
+        {
+            key: MappingProxyType(
+                {val: feedback_multiplier(rxs) for val, rxs in val_map.items()}
+            )
+            for key, val_map in tag_reactions.items()
+        }
     )
     return DigestHistory(
         recent_modifier_sets=tuple(modifier_sets),
         tags_by_key=frozen_tags,
         tag_counts_by_key=frozen_counts,
-        modifier_scores=frozen_mod_scores,
-        tag_scores_by_key=frozen_tag_scores,
+        modifier_multipliers=frozen_mod_mults,
+        tag_multipliers_by_key=frozen_tag_mults,
     )
 
 
-def serialize_run_metadata(
+def build_recipe_features(
     *,
     modifier_ids: Sequence[str],
     history_tags: Sequence[HistoryTag],
-) -> str:
-    """Serializes structured run metadata for `daily_digests.weather_json` anti-repeat storage."""
-    payload: dict[str, JsonValue] = {
-        "modifiers": list(modifier_ids),
-        "history_tags": [
-            {"modifier_id": tag.modifier_id, "key": tag.key, "value": tag.value}
-            for tag in history_tags
-        ],
-    }
-    return json.dumps(payload, ensure_ascii=False)
+    nickname: NicknameSelection | None = None,
+) -> tuple[tuple[str, str, str], ...]:
+    """Builds deduplicated `(modifier_id, param_key, param_value)` recipe rows for `DigestFeature`."""
+    rows: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(mod_id: str, key: str, val: str) -> None:
+        triple = (mod_id.strip(), key.strip(), val.strip())
+        if not triple[0] or not triple[1] or not triple[2] or triple in seen:
+            return
+        seen.add(triple)
+        rows.append(triple)
+
+    for mod_id in modifier_ids:
+        _add(mod_id, _ACTIVE_PARAM_KEY, "1")
+
+    if nickname is not None and nickname.base_word.strip():
+        _add("nickname", _ACTIVE_PARAM_KEY, "1")
+        _add("nickname", "word", nickname.base_word.strip().lower())
+        if nickname.display_word.strip():
+            _add("nickname", "display_word", nickname.display_word.strip().lower())
+        if nickname.word_source.strip() and nickname.word_source.strip() != "none":
+            _add("nickname", "word_source", nickname.word_source.strip().lower())
+
+    for tag in history_tags:
+        _add(tag.modifier_id, tag.key, tag.value)
+
+    return tuple(rows)

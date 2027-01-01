@@ -74,13 +74,9 @@ _MAX_WALK_ATTEMPTS: Final[int] = 5
 _RUSSIA_TARGET_SHARE: Final[float] = 1.0 / 3.0
 _MIN_RUSSIA_TARGET_SHARE: Final[float] = 0.20
 _MAX_RUSSIA_TARGET_SHARE: Final[float] = 0.55
-_REGION_SCORE_SHIFT_MAX: Final[float] = 0.15
 _BALANCE_ROLL_SCALE: Final[int] = 100
 _RUSSIA_BOOST_PERCENT: Final[int] = 75
 _RUSSIA_DAMPEN_PERCENT: Final[int] = 15
-_SCORE_WEIGHT_GAIN: Final[float] = 0.5
-_MIN_SCORE_MULTIPLIER: Final[float] = 0.5
-_MAX_SCORE_MULTIPLIER: Final[float] = 1.5
 _WEIGHT_TICKET_SCALE: Final[int] = 1000
 
 _ALLOWED_MIMES: Final[frozenset[str]] = frozenset(
@@ -258,15 +254,14 @@ def _normalize_image_bytes(raw_bytes: bytes) -> bytes:
 def _pick_region_bucket(
     region_counts: Mapping[str, int],
     *,
-    region_scores: Mapping[str, float] | None = None,
+    region_multipliers: Mapping[str, float] | None = None,
 ) -> str:
     """Balances `russia` and `world` against history with gentle feedback-driven shift."""
-    r_score = region_scores.get("russia", 0.0) if region_scores is not None else 0.0
-    w_score = region_scores.get("world", 0.0) if region_scores is not None else 0.0
-    target_share = max(
-        _MIN_RUSSIA_TARGET_SHARE,
-        min(_MAX_RUSSIA_TARGET_SHARE, _RUSSIA_TARGET_SHARE + (r_score - w_score) * _REGION_SCORE_SHIFT_MAX),
-    )
+    r_mult = region_multipliers.get("russia", 1.0) if region_multipliers is not None else 1.0
+    w_mult = region_multipliers.get("world", 1.0) if region_multipliers is not None else 1.0
+    r_w = _RUSSIA_TARGET_SHARE * r_mult
+    w_w = (1.0 - _RUSSIA_TARGET_SHARE) * w_mult
+    target_share = r_w / (r_w + w_w)
     r_cnt = region_counts.get("russia", 0)
     w_cnt = region_counts.get("world", 0)
     total = r_cnt + w_cnt
@@ -283,17 +278,13 @@ def pick_balanced_root(
     roots: tuple[str, ...],
     *,
     root_counts: Mapping[str, int],
-    root_scores: Mapping[str, float] | None = None,
+    root_multipliers: Mapping[str, float] | None = None,
 ) -> str:
     """Weighted cryptographic root pick combining anti-repeat balance and reaction feedback."""
     tickets: list[int] = []
     for cat in roots:
         usage_weight = 1.0 / float(1 + root_counts.get(cat, 0))
-        score = root_scores.get(cat, 0.0) if root_scores is not None else 0.0
-        mult = max(
-            _MIN_SCORE_MULTIPLIER,
-            min(_MAX_SCORE_MULTIPLIER, 1.0 + _SCORE_WEIGHT_GAIN * score),
-        )
+        mult = root_multipliers.get(cat, 1.0) if root_multipliers is not None else 1.0
         tickets.append(max(1, round(usage_weight * mult * _WEIGHT_TICKET_SCALE)))
     draw = secrets.randbelow(sum(tickets))
     acc = 0
@@ -503,8 +494,8 @@ class MuseumClient:
         excluded_categories: Iterable[str] = (),
         region_counts: Mapping[str, int] | None = None,
         root_counts: Mapping[str, int] | None = None,
-        region_scores: Mapping[str, float] | None = None,
-        root_scores: Mapping[str, float] | None = None,
+        region_multipliers: Mapping[str, float] | None = None,
+        root_multipliers: Mapping[str, float] | None = None,
     ) -> MuseumDiscovery:
         """Runs a balanced cryptographic random walk over Wikimedia Commons categories."""
         ex_ids = frozenset(excluded_ids)
@@ -515,11 +506,11 @@ class MuseumClient:
         errors: list[str] = []
         tried_roots: set[str] = set()
         for attempt in range(_MAX_WALK_ATTEMPTS):
-            bucket = _pick_region_bucket(reg_counts, region_scores=region_scores)
+            bucket = _pick_region_bucket(reg_counts, region_multipliers=region_multipliers)
             roots = _RUSSIA_ROOT_CATEGORIES if bucket == "russia" else _WORLD_ROOT_CATEGORIES
             remaining = tuple(cat for cat in roots if cat not in tried_roots)
             pool = remaining if remaining else roots
-            root_cat = pick_balanced_root(pool, root_counts=rt_counts, root_scores=root_scores)
+            root_cat = pick_balanced_root(pool, root_counts=rt_counts, root_multipliers=root_multipliers)
             tried_roots.add(root_cat)
             try:
                 discovery = await self._walk_from_root(

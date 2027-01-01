@@ -22,7 +22,7 @@ Invariants:
       `digest_deliveries`, or `shortlist_logs`.
     - Production runs (`run_scheduled_digest`) generate ONE shared digest per
       slot and deliver it to every recipient, recording `DigestDelivery` rows
-      and structured anti-repeat metadata (`serialize_run_metadata`).
+      and normalized recipe features (`build_recipe_features` -> `digest_features`).
     - Zero verbatim past digest texts are ever injected into the LLM prompt.
     - Zero `Any`, zero `object`, zero silent fallbacks.
 
@@ -65,8 +65,8 @@ from bot_core.application.pipeline.artifacts import (
     ComposerBrief,
     DigestHistory,
     RichSection,
-    parse_digest_history,
-    serialize_run_metadata,
+    build_digest_history,
+    build_recipe_features,
 )
 from bot_core.application.pipeline.bus import ArtifactBus, run_modifier_dag
 from bot_core.application.pipeline.context import PipelineContext
@@ -239,7 +239,7 @@ class _GeneratedDigest:
     word_source: str
     preview_html: str
     rich_message: InputRichMessage
-    weather_json: str
+    features: tuple[tuple[str, str, str], ...]
     offered_words: tuple[str, ...]
     modifier_ids: tuple[str, ...]
     trace: TraceSnapshot
@@ -445,11 +445,8 @@ class DigestService:
         """Returns full digest history (recency sets + Bayesian reaction scores) for planning."""
         async with self._session_factory() as session:
             repo = SunshineRepository(session)
-            all_meta = await repo.list_all_digest_metadata()
-        return parse_digest_history(
-            [blob for blob, _ in all_meta],
-            reactions=[reaction for _, reaction in all_meta],
-        )
+            feature_rows = await repo.list_digest_feature_rows()
+        return build_digest_history(feature_rows)
 
     async def _complete_composer(
         self,
@@ -556,12 +553,9 @@ class DigestService:
 
         async with self._session_factory() as session:
             repo = SunshineRepository(session)
-            all_meta = await repo.list_all_digest_metadata()
+            feature_rows = await repo.list_digest_feature_rows()
 
-        history = parse_digest_history(
-            [blob for blob, _ in all_meta],
-            reactions=[reaction for _, reaction in all_meta],
-        )
+        history = build_digest_history(feature_rows)
 
         adapters = self._registry.resolve(modifier_ids)
         if not adapters:
@@ -619,11 +613,12 @@ class DigestService:
         )
         rich_message = build_rich_digest(composed, sections)
         preview_html = render_composed_digest_html(composed)
-        weather_json = serialize_run_metadata(
+        selected_nick = nicknames[0] if nicknames else None
+        features = build_recipe_features(
             modifier_ids=dag_report.succeeded_ids,
             history_tags=history_tags,
+            nickname=selected_nick,
         )
-        selected_nick = nicknames[0] if nicknames else None
         return _GeneratedDigest(
             slot_id=slot_id,
             slot_label=slot_label,
@@ -632,7 +627,7 @@ class DigestService:
             word_source=selected_nick.word_source if selected_nick is not None else "none",
             preview_html=preview_html,
             rich_message=rich_message,
-            weather_json=weather_json,
+            features=features,
             offered_words=selected_nick.offered_words if selected_nick is not None else (),
             modifier_ids=dag_report.succeeded_ids,
             trace=trace.snapshot(),
@@ -649,11 +644,8 @@ class DigestService:
             repo = SunshineRepository(session)
             record = await repo.create_digest(
                 slot_id=generated.slot_id,
-                base_word=generated.base_word,
-                display_word=generated.display_word,
-                word_source=generated.word_source,
                 html_text=generated.preview_html,
-                weather_json=generated.weather_json,
+                features=generated.features,
             )
             if generated.offered_words:
                 await repo.log_shortlist(local_today, list(generated.offered_words))

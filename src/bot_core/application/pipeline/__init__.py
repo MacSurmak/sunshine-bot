@@ -26,8 +26,8 @@ from bot_core.application.pipeline.artifacts import (
     NicknameSelection,
     RichSection,
     WeatherReport,
-    parse_digest_history,
-    serialize_run_metadata,
+    build_digest_history,
+    build_recipe_features,
 )
 from bot_core.application.pipeline.bus import (
     ArtifactBus,
@@ -94,13 +94,13 @@ __all__: Final[tuple[str, ...]] = (
     "SubagentTool",
     "WeatherReport",
     "build_details_block",
+    "build_digest_history",
     "build_map_block",
     "build_photo_or_slideshow_block",
+    "build_recipe_features",
     "build_rich_digest",
     "html_to_rich_text",
-    "parse_digest_history",
     "render_composed_digest_html",
     "resolve_dag_layers",
     "run_modifier_dag",
-    "serialize_run_metadata",
 )

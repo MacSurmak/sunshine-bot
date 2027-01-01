@@ -33,6 +33,11 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.application.chat_tools import build_admin_tools, build_user_tools
+from bot_core.application.custom_words import (
+    WordEmbedWorker,
+    add_custom_words,
+    normalize_words,
+)
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.note_service import (
     NotePastTimeError,
@@ -43,14 +48,10 @@ from bot_core.application.note_service import (
     validate_note_not_in_past,
 )
 from bot_core.application.pinned_nickname import PinnedNicknameStore
-from bot_core.application.word_ratings import (
-    WordEmbedWorker,
-    add_rated_words,
-    normalize_words,
-)
 from bot_core.config.settings import Settings
 from bot_core.domain.formatting import WEEKDAYS_RU, JsonValue, format_russian_date
 from bot_core.domain.models import User
+from bot_core.domain.sunshine import REACTION_LABEL, CustomWordStatus
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
@@ -71,15 +72,13 @@ from bot_core.infrastructure.prompts.loader import PromptLoader
 
 _PROMPT_NAME: Final[str] = "chat_agent"
 _MAX_TOOL_STEPS: Final[int] = 6
-_MIN_WORD_RATING: Final[int] = -1
-_MAX_WORD_RATING: Final[int] = 1
 _HISTORY_KEY_PREFIX: Final[str] = "sunshine:chat_history:"
 _HISTORY_TTL_SEC: Final[int] = 15 * 60
 _HISTORY_MAX_MESSAGES: Final[int] = 8
 _MUTATING_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "add_words",
-        "delete_word_rating",
+        "delete_custom_word",
         "pin_nickname",
         "clear_pinned_nickname",
         "add_note",
@@ -350,8 +349,8 @@ class ChatAgentService:
         today = now_local.date()
         admin_handlers: dict[str, Callable[[], Awaitable[dict[str, JsonValue]]]] = {
             "add_words": lambda: self._tool_add_words(args=args, user=user, session=session),
-            "delete_word_rating": lambda: self._tool_delete_word_rating(args=args, session=session),
-            "list_word_ratings": lambda: self._tool_list_word_ratings(session=session),
+            "delete_custom_word": lambda: self._tool_delete_custom_word(args=args, session=session),
+            "list_custom_words": lambda: self._tool_list_custom_words(session=session),
             "pin_nickname": lambda: self._tool_pin_nickname(args=args, today=today),
             "clear_pinned_nickname": lambda: self._tool_clear_pinned(args=args, today=today),
             "get_pinned_nicknames": lambda: self._tool_get_pinned(today=today),
@@ -436,9 +435,13 @@ class ChatAgentService:
         words = normalize_words([item for item in raw_words if isinstance(item, str)])
         if not words:
             return {"error": "words list is empty"}
-        raw_rating = args.get("rating", _MAX_WORD_RATING)
-        if not isinstance(raw_rating, int) or isinstance(raw_rating, bool) or not (_MIN_WORD_RATING <= raw_rating <= _MAX_WORD_RATING):
-            return {"error": "rating must be -1 (👎), 0 (👌), or 1 (❤️)"}
+        raw_status = args.get("status", CustomWordStatus.FAVORITE.value)
+        if raw_status == CustomWordStatus.FAVORITE.value:
+            word_status = CustomWordStatus.FAVORITE
+        elif raw_status == CustomWordStatus.BLOCKED.value:
+            word_status = CustomWordStatus.BLOCKED
+        else:
+            return {"error": "status must be 'favorite' or 'blocked'"}
         raw_genders = args.get("genders")
         genders: dict[str, str] | None = (
             {
@@ -450,9 +453,9 @@ class ChatAgentService:
             else None
         )
 
-        result = await add_rated_words(
+        result = await add_custom_words(
             words=words,
-            rating=raw_rating,
+            status=word_status,
             session=session,
             space_store=self._space_store,
             embed_worker=self._embed_worker,
@@ -463,7 +466,7 @@ class ChatAgentService:
         payload: dict[str, JsonValue] = {
             "status": "ok",
             "added": list(result.added),
-            "rating": result.rating,
+            "word_status": result.status.value,
             "queued_for_embed": list(result.queued_for_embed),
             "already_in_space": list(result.already_in_space),
             "embedded_count": result.embedded_count,
@@ -473,7 +476,7 @@ class ChatAgentService:
             payload["embed_error"] = result.embed_error
         return payload
 
-    async def _tool_delete_word_rating(
+    async def _tool_delete_custom_word(
         self,
         *,
         args: dict[str, JsonValue],
@@ -482,12 +485,12 @@ class ChatAgentService:
         word = str(args.get("word", "")).strip()
         if not word:
             return {"error": "word is required"}
-        deleted = await SunshineRepository(session).delete_word_rating(word)
+        deleted = await SunshineRepository(session).delete_custom_word(word)
         await session.commit()
         return {"status": "deleted" if deleted else "not_found", "word": word}
 
-    async def _tool_list_word_ratings(self, *, session: AsyncSession) -> dict[str, JsonValue]:
-        items = await SunshineRepository(session).list_word_ratings()
+    async def _tool_list_custom_words(self, *, session: AsyncSession) -> dict[str, JsonValue]:
+        items = await SunshineRepository(session).list_custom_words()
         vocab: Mapping[str, int] = (
             self._space_store.space.word_to_index if self._space_store is not None else {}
         )
@@ -499,14 +502,14 @@ class ChatAgentService:
         payload: list[JsonValue] = [
             {
                 "word": item.word,
-                "rating": item.rating,
+                "status": item.status,
                 "gender": item.gender,
                 "has_vector": item.lemma in vocab,
                 "vector_pending": item.lemma in pending,
             }
             for item in items
         ]
-        return {"count": len(items), "word_ratings": payload}
+        return {"count": len(items), "custom_words": payload}
 
     async def _tool_pin_nickname(
         self,
@@ -752,16 +755,16 @@ class ChatAgentService:
     ) -> dict[str, JsonValue]:
         raw_limit = args.get("limit")
         limit = max(1, min(15, raw_limit)) if isinstance(raw_limit, int) else 5
-        digests = await SunshineRepository(session).list_recent_digests(limit=limit)
+        digests = await SunshineRepository(session).list_recent_digests_with_words(limit=limit)
         items: list[JsonValue] = [
             {
                 "id": d.id,
                 "date": d.created_at.astimezone(self._settings.tz).strftime("%Y-%m-%d %H:%M"),
                 "type": d.digest_type,
-                "display_word": d.display_word,
-                "reaction": d.reaction,
+                "display_word": word,
+                "reaction": REACTION_LABEL.get(d.reaction, "none") if d.reaction is not None else "none",
             }
-            for d in digests
+            for d, word in digests
         ]
         return {"count": len(items), "digests": items}
 

@@ -35,6 +35,7 @@ from aiogram.types import (
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
+from bot_core.application.custom_words import infer_russian_gender, resolve_word_gender
 from bot_core.application.daily_planner import (
     DailyPlanStore,
     build_daily_plan,
@@ -79,19 +80,20 @@ from bot_core.application.pipeline import (
     SubagentSpec,
     SubagentTool,
     build_details_block,
+    build_digest_history,
     build_map_block,
     build_photo_or_slideshow_block,
+    build_recipe_features,
     build_rich_digest,
     html_to_rich_text,
-    parse_digest_history,
     render_composed_digest_html,
     resolve_dag_layers,
     run_modifier_dag,
-    serialize_run_metadata,
 )
 from bot_core.application.pipeline.artifacts import NICKNAME_SELECTIONS, HistoryTag
 from bot_core.application.pipeline.modifiers import (
     EarthNewsModifier,
+    FavoriteWordCandidate,
     ImmichMemoryModifier,
     MuseumObjectModifier,
     NicknameModifier,
@@ -118,7 +120,6 @@ from bot_core.application.pipeline.subagent_tools import (
     WorldCitySubagentOutput,
     make_searxng_search_tool,
 )
-from bot_core.application.word_ratings import infer_russian_gender, resolve_word_gender
 from bot_core.config.settings import (
     DigestModifierPolicy,
     DigestSettings,
@@ -129,7 +130,13 @@ from bot_core.domain.enums import UserRole
 from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import JsonValue
 from bot_core.domain.models import User
-from bot_core.domain.sunshine import DigestReaction, WordRating
+from bot_core.domain.sunshine import (
+    CustomWord,
+    CustomWordStatus,
+    DigestReaction,
+    feedback_multiplier,
+    feedback_score,
+)
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.geo import WorldCity, WorldCityCatalog
 from bot_core.infrastructure.clients.immich import ImmichAsset, ImmichClient
@@ -182,6 +189,7 @@ from bot_core.presentation.handlers.sunshine import (
     cb_test_builder_toggle,
 )
 from bot_core.presentation.handlers.sunshine.reactions import cb_digest_reaction
+from bot_core.presentation.keyboards.sunshine_kb import digest_reaction_kb
 from bot_core.presentation.keyboards.sunshine_kb import test_builder_kb as make_builder_kb
 from bot_core.presentation.messaging.screen_manager import Responder
 
@@ -242,7 +250,7 @@ def _make_pipeline_ctx() -> PipelineContext:
         reference_local_dt=datetime(2026, 12, 21, 9, 0),
         bus=ArtifactBus(),
         subagent=MagicMock(spec=SubagentRunner),
-        history=parse_digest_history([]),
+        history=build_digest_history(()),
         session_factory=MagicMock(),
     )
 
@@ -465,15 +473,15 @@ async def test_subagent_runner_executes_tools_retries_invalid_submit_and_validat
 
 
 def test_history_metadata_roundtrip_and_digest_slot_validation() -> None:
-    """serialize_run_metadata + parse_digest_history roundtrip cleanly; duplicate slot IDs fail."""
-    blob = serialize_run_metadata(
+    """build_digest_features + build_digest_history roundtrip cleanly; invalid slot bounds fail."""
+    feats = build_recipe_features(
         modifier_ids=("saved_places", "world_city"),
         history_tags=(
             HistoryTag(modifier_id="world_city", key="world_city_country", value="IS"),
             HistoryTag(modifier_id="immich_memory", key="immich_asset_id", value="img-42"),
         ),
     )
-    hist: DigestHistory = parse_digest_history([blob])
+    hist: DigestHistory = build_digest_history([(1, m, k, v, None) for m, k, v in feats])
     assert hist.recent_modifier_sets == (frozenset({"saved_places", "world_city"}),)
     assert hist.values_for("world_city_country") == frozenset({"IS"})
     assert hist.values_for("immich_asset_id") == frozenset({"img-42"})
@@ -718,7 +726,7 @@ async def test_weather_modifier_publishes_zero_rich_sections(db_manager: Databas
         reference_local_dt=datetime(2026, 12, 21, 9, 0),
         bus=ArtifactBus(),
         subagent=MagicMock(spec=SubagentRunner),
-        history=parse_digest_history([]),
+        history=build_digest_history(()),
         session_factory=db_manager.session_factory,
     )
     ctx.bus.publish(
@@ -1326,7 +1334,7 @@ def test_registry_resolves_weather_directly_without_separate_saved_places() -> N
 async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_rated_favorites(
     db_manager: DatabaseManager,
 ) -> None:
-    """Unified NicknameModifier reuses today's ❤️-rated word (+1), else samples from ❤️ word_ratings."""
+    """Unified NicknameModifier reuses today's ❤️-rated word (+1), else samples from custom_words favorites."""
     tz = ZoneInfo("Europe/Moscow")
     now_local = datetime(2026, 12, 23, 15, 0, tzinfo=tz)
     space = _make_tiny_space()
@@ -1341,21 +1349,24 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
         session.add(user)
         await session.flush()
         repo = SunshineRepository(session)
-        await repo.upsert_word_rating(word="Солнышко", rating=1, gender="neut")
+        await repo.upsert_custom_word(
+            word="Солнышко", status=CustomWordStatus.FAVORITE, gender="neut",
+        )
         morning = await repo.create_digest(
             slot_id="plan_1",
-            base_word="мандаринка",
-            display_word="Мандаринка",
-            word_source="taste",
             html_text="Привет!",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "мандаринка"),
+                ("nickname", "display_word", "мандаринка"),
+                ("nickname", "word_source", "taste"),
+            ),
         )
         morning.created_at = datetime(2026, 12, 23, 6, 30, tzinfo=UTC)
-        await repo.set_reaction(morning.id, DigestReaction.MEH, -1.0)
-        await repo.upsert_word_rating(word="Мандаринка", rating=-1, lemma="мандаринка")
+        await repo.set_reaction(morning.id, DigestReaction.MEH)
         await session.commit()
 
-    # Case 1: today's primary word rated < 4 -> picks from 4/5 word_ratings and publishes NicknameSelection
+    # Case 1: today's primary digest rated MEH (-1) -> picks from custom_words favorite pool
     bus1 = ArtifactBus()
     ctx1 = PipelineContext(
         slot_id="plan_2",
@@ -1363,7 +1374,7 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
         reference_local_dt=now_local,
         bus=bus1,
         subagent=AsyncMock(),
-        history=parse_digest_history([]),
+        history=build_digest_history(()),
         session_factory=db_manager.session_factory,
     )
     await mod.run(ctx1)
@@ -1376,10 +1387,10 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
     assert sels1[0].base_word == "солнышко"
     assert sels1[0].word_source == "favorite"
 
-    # Case 2: today's primary word upgraded to 5 -> reuses today's primary word
+    # Case 2: today's morning digest upgraded to LIKE (+1) -> reuses today's primary word
     async with db_manager.session_factory() as session:
         repo = SunshineRepository(session)
-        await repo.upsert_word_rating(word="Мандаринка", rating=1, lemma="мандаринка")
+        await repo.set_reaction(morning.id, DigestReaction.LIKE)
         await session.commit()
 
     bus2 = ArtifactBus()
@@ -1389,7 +1400,7 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
         reference_local_dt=now_local,
         bus=bus2,
         subagent=AsyncMock(),
-        history=parse_digest_history([]),
+        history=build_digest_history(()),
         session_factory=db_manager.session_factory,
     )
     await mod.run(ctx2)
@@ -1400,16 +1411,28 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
     assert len(sels2) == 1
     assert sels2[0].word_source == "today_liked"
 
-    # Case 3: unified word_ratings inject positive & negative taste anchors into SamplerState
+    # Case 3: custom_words inject positive & negative taste anchors into SamplerState
     now_utc = datetime.now(UTC)
     state = build_sampler_state(
-        digests=(),
+        digest_nicknames=(),
         cooldown_words=set(),
         space=space,
         now_utc=now_utc,
-        word_ratings=[
-            WordRating(word=str(space.words[0]), lemma=str(space.words[0]), rating=1, gender="masc", updated_at=now_utc),
-            WordRating(word=str(space.words[1]), lemma=str(space.words[1]), rating=-1, gender="femn", updated_at=now_utc),
+        custom_words=[
+            CustomWord(
+                word=str(space.words[0]),
+                lemma=str(space.words[0]),
+                status=CustomWordStatus.FAVORITE.value,
+                gender="masc",
+                updated_at=now_utc,
+            ),
+            CustomWord(
+                word=str(space.words[1]),
+                lemma=str(space.words[1]),
+                status=CustomWordStatus.BLOCKED.value,
+                gender="femn",
+                updated_at=now_utc,
+            ),
         ],
     )
     assert len(state.likes) == 1
@@ -1794,15 +1817,17 @@ async def test_nickname_modifier_avoids_back_to_back_repeats_via_db_and_emits_ge
         session.add(user)
         await session.flush()
         repo = SunshineRepository(session)
-        await repo.upsert_word_rating(word="пусяндрий", rating=1, gender="masc")
-        await repo.upsert_word_rating(word="муся", rating=1, gender="femn")
+        await repo.upsert_custom_word(word="пусяндрий", status=CustomWordStatus.FAVORITE, gender="masc")
+        await repo.upsert_custom_word(word="муся", status=CustomWordStatus.FAVORITE, gender="femn")
         morning = await repo.create_digest(
             slot_id="plan_1",
-            base_word="кактус",
-            display_word="кактус",
-            word_source="explore",
             html_text="Утро!",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "кактус"),
+                ("nickname", "display_word", "кактус"),
+                ("nickname", "word_source", "explore"),
+            ),
         )
         morning.created_at = datetime(2026, 12, 25, 6, 30, tzinfo=UTC)
         await session.commit()
@@ -1821,7 +1846,7 @@ async def test_nickname_modifier_avoids_back_to_back_repeats_via_db_and_emits_ge
             reference_local_dt=datetime(2026, 12, 25, 13 + step_idx, 0, tzinfo=tz),
             bus=ArtifactBus(),
             subagent=MagicMock(spec=SubagentRunner),
-            history=parse_digest_history([]),
+            history=build_digest_history(()),
             session_factory=db_manager.session_factory,
         )
         await mod.run(ctx)
@@ -1840,11 +1865,13 @@ async def test_nickname_modifier_avoids_back_to_back_repeats_via_db_and_emits_ge
         async with db_manager.session_factory() as session:
             d = await SunshineRepository(session).create_digest(
                 slot_id=f"plan_{step_idx + 2}",
-                base_word=picked,
-                display_word=picked,
-                word_source="favorite",
                 html_text="День!",
-                weather_json="{}",
+                features=(
+                    ("nickname", "active", "1"),
+                    ("nickname", "word", picked),
+                    ("nickname", "display_word", picked),
+                    ("nickname", "word_source", "favorite"),
+                ),
             )
             d.created_at = datetime(2026, 12, 25, 10 + step_idx, 0, tzinfo=UTC)
             await session.commit()
@@ -2058,28 +2085,35 @@ async def test_immich_memory_maps_captions_by_explicit_photo_index_and_validates
     assert validator(bad_oob) is not None
 
 
-def test_weighted_favorite_sampling_prefers_rating_1_over_rating_0(monkeypatch: pytest.MonkeyPatch) -> None:
-    """pick_weighted_favorite gives rating=1 (❤️) exactly 3x weight over rating=0 (👌) and excludes last lemma."""
-    w5 = WordRating(word="пусяндрий", lemma="пусяндрий", rating=1, gender="masc")
-    w4 = WordRating(word="кнопа", lemma="кнопа", rating=0, gender="femn")
-
-    tickets = itertools.cycle([0, 1, 2, 3])
-    def _fake_randbelow(n: int) -> int:
-        return next(tickets) % n
-
-    monkeypatch.setattr(
-        "bot_core.application.pipeline.modifiers.nickname.secrets.randbelow",
-        _fake_randbelow,
+def test_weighted_favorite_sampling_uses_universal_feedback_multiplier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pick_weighted_favorite weights candidates by universal feedback_multiplier and excludes last lemma."""
+    w_high = FavoriteWordCandidate(
+        lemma="пусяндрий",
+        word="пусяндрий",
+        gender="masc",
+        multiplier=feedback_multiplier((1, 1, 1, 1, 1)),  # 2^(5/10) = sqrt(2)
     )
-    picks = [pick_weighted_favorite((w5, w4)).word for _ in range(4)]
-    assert picks == ["пусяндрий", "пусяндрий", "пусяндрий", "кнопа"]
+    w_low = FavoriteWordCandidate(
+        lemma="кнопа",
+        word="кнопа",
+        gender="femn",
+        multiplier=feedback_multiplier((-1, -1, -1, -1, -1)),  # 2^(-5/10) = 1/sqrt(2)
+    )
+    assert w_high.multiplier == pytest.approx(2.0 ** 0.5)
+    assert w_low.multiplier == pytest.approx(2.0 ** -0.5)
 
-    # When exclude_lemma matches w5 and len > 1, only w4 remains
-    picked_excl = pick_weighted_favorite((w5, w4), exclude_lemma="пусяндрий")
+    # Low ticket hits w_high, high ticket hits w_low
+    monkeypatch.setattr("bot_core.application.pipeline.modifiers.nickname.secrets.randbelow", lambda _n: 0)
+    assert pick_weighted_favorite((w_high, w_low)).word == "пусяндрий"
+    monkeypatch.setattr("bot_core.application.pipeline.modifiers.nickname.secrets.randbelow", lambda n: n - 1)
+    assert pick_weighted_favorite((w_high, w_low)).word == "кнопа"
+
+    # When exclude_lemma matches w_high and len > 1, only w_low remains
+    picked_excl = pick_weighted_favorite((w_high, w_low), exclude_lemma="пусяндрий")
     assert picked_excl.word == "кнопа"
 
     # When only 1 favorite exists, exclude_lemma still returns it instead of failing
-    picked_single = pick_weighted_favorite((w5,), exclude_lemma="пусяндрий")
+    picked_single = pick_weighted_favorite((w_high,), exclude_lemma="пусяндрий")
     assert picked_single.word == "пусяндрий"
 
 
@@ -2436,7 +2470,7 @@ async def test_museum_object_modifier_filters_frames_with_vlm_uses_searxng_and_t
         reference_local_dt=datetime(2027, 1, 1, 9, 0),
         bus=ArtifactBus(),
         subagent=subagent_mock,
-        history=parse_digest_history([]),
+        history=build_digest_history(()),
         session_factory=MagicMock(),
     )
     mod = MuseumObjectModifier(museum_client=mock_client, searxng_client=mock_searxng)
@@ -2531,7 +2565,7 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
     db_manager: DatabaseManager,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """Whole-digest `meh`/`ok` on a favorite/today_liked digest must NEVER overwrite `word_ratings`."""
+    """Whole-digest reactions live strictly in daily_digests.reaction (-1/0/1) and never touch custom_words."""
     async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
         partner = await user_repo.create(
@@ -2543,23 +2577,32 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
             is_authorized=True,
         )
         repo = SunshineRepository(session)
-        await repo.upsert_word_rating(word="малыш", rating=1, gender="masc", lemma="малыш")
+        await repo.upsert_custom_word(
+            word="малыш",
+            status=CustomWordStatus.FAVORITE,
+            gender="masc",
+            lemma="малыш",
+        )
 
         fav_digest = await repo.create_digest(
             slot_id="plan_2",
-            base_word="малыш",
-            display_word="малыш",
-            word_source="favorite",
             html_text="Привет, малыш! Сегодня про Оберри.",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "малыш"),
+                ("nickname", "display_word", "малыш"),
+                ("nickname", "word_source", "favorite"),
+            ),
         )
         new_digest = await repo.create_digest(
             slot_id="plan_1",
-            base_word="лучик",
-            display_word="лучик",
-            word_source="explore",
             html_text="Привет, лучик!",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "лучик"),
+                ("nickname", "display_word", "лучик"),
+                ("nickname", "word_source", "explore"),
+            ),
         )
         await session.commit()
 
@@ -2569,66 +2612,80 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
         mock_responder.show_screen = AsyncMock()
         mock_responder.edit_reply_markup = AsyncMock()
 
-        # Reacting MEH to a favorite-word digest records digest reaction but keeps малыш at 5!
+        # Reacting MEH (-1) records daily_digests.reaction == -1 and keeps малыш favorite in custom_words
         await cb_digest_reaction(
             MagicMock(),
-            DigestReactCb(digest_id=fav_digest.id, reaction=DigestReaction.MEH.value),
+            DigestReactCb(digest_id=fav_digest.id, reaction="meh"),
             session=session,
             user=partner,
             responder=mock_responder,
         )
         saved_fav = await repo.get_digest_by_id(fav_digest.id)
         assert saved_fav is not None
-        assert saved_fav.reaction == DigestReaction.MEH.value
-        assert saved_fav.reaction_weight == -1.0
-        malysh_rating = await repo.get_word_rating("малыш")
-        assert malysh_rating is not None
-        assert malysh_rating.rating == 1
+        assert saved_fav.reaction == int(DigestReaction.MEH)
+        malysh_entry = await repo.get_custom_word("малыш")
+        assert malysh_entry is not None
+        assert malysh_entry.status == CustomWordStatus.FAVORITE.value
 
-        # Single Source of Truth: digest reactions live strictly in daily_digests, never duplicated into word_ratings
+        # Reacting LIKE (+1) records daily_digests.reaction == 1 and never writes into custom_words
         await cb_digest_reaction(
             MagicMock(),
-            DigestReactCb(digest_id=new_digest.id, reaction=DigestReaction.LIKE.value),
+            DigestReactCb(digest_id=new_digest.id, reaction="like"),
             session=session,
             user=partner,
             responder=mock_responder,
         )
         saved_new = await repo.get_digest_by_id(new_digest.id)
         assert saved_new is not None
-        assert saved_new.reaction == DigestReaction.LIKE.value
-        assert saved_new.reaction_weight == 1.0
-        assert await repo.get_word_rating("лучик") is None
+        assert saved_new.reaction == int(DigestReaction.LIKE)
+        assert await repo.get_custom_word("лучик") is None
+
+        # Verify intuitive inverted button order: 👎 (meh) -> 😐 (ok) -> ❤️ (like)
+        kb = digest_reaction_kb(test_lexicon.get("ru"), digest_id=fav_digest.id)
+        row = kb.inline_keyboard[0]
+        assert [btn.text for btn in row] == ["👎", "😐", "❤️"]
+        assert [btn.callback_data for btn in row] == [
+            f"dr:{fav_digest.id}:meh",
+            f"dr:{fav_digest.id}:ok",
+            f"dr:{fav_digest.id}:like",
+        ]
 
 
 def test_bayesian_history_scores_and_adaptive_planner_probabilities() -> None:
-    """parse_digest_history computes Bayesian scores that smoothly scale daily_planner probabilities."""
-    blob_museum = serialize_run_metadata(
+    """build_digest_history computes universal feedback_score/feedback_multiplier across modifiers and params."""
+    feats_museum = build_recipe_features(
         modifier_ids=("museum_object", "nickname"),
         history_tags=(
             HistoryTag(modifier_id="museum_object", key="museum_root_category", value="Russian folk art"),
             HistoryTag(modifier_id="museum_object", key="museum_region_bucket", value="russia"),
         ),
     )
-    blob_city = serialize_run_metadata(
+    feats_city = build_recipe_features(
         modifier_ids=("world_city", "nickname"),
         history_tags=(),
     )
-    blobs = [blob_museum, blob_museum, blob_museum, blob_city, blob_city, blob_city]
-    reactions = [
-        DigestReaction.LIKE.value,
-        DigestReaction.LIKE.value,
-        DigestReaction.LIKE.value,
-        DigestReaction.MEH.value,
-        DigestReaction.MEH.value,
-        DigestReaction.MEH.value,
+    digests = [
+        (1, feats_museum, int(DigestReaction.LIKE)),
+        (2, feats_museum, int(DigestReaction.LIKE)),
+        (3, feats_museum, int(DigestReaction.LIKE)),
+        (4, feats_city, int(DigestReaction.MEH)),
+        (5, feats_city, int(DigestReaction.MEH)),
+        (6, feats_city, int(DigestReaction.MEH)),
     ]
-    history = parse_digest_history(blobs, reactions=reactions)
+    rows = [
+        (did, m, k, v, rx)
+        for did, feats, rx in digests
+        for m, k, v in feats
+    ]
+    history = build_digest_history(rows)
+    assert feedback_score((1, 1, 1)) == pytest.approx(3.0 / 8.0)
+    assert feedback_multiplier((1, 1, 1)) == pytest.approx(2.0 ** (3.0 / 8.0))
 
-    # 3 likes / (3 + 5) = +0.375; 3 mehs -> -0.375
-    assert history.modifier_scores["museum_object"] == pytest.approx(3.0 / 8.0)
-    assert history.modifier_scores["world_city"] == pytest.approx(-3.0 / 8.0)
-    assert history.scores_for("museum_root_category")["Russian folk art"] == pytest.approx(3.0 / 8.0)
-    assert history.scores_for("museum_region_bucket")["russia"] == pytest.approx(3.0 / 8.0)
+    # 3 likes / (3 + 5) = +0.375 -> 2^0.375; 3 mehs -> 2^-0.375
+    assert history.modifier_multipliers["museum_object"] == pytest.approx(2.0 ** (3.0 / 8.0))
+    assert history.modifier_multipliers["world_city"] == pytest.approx(2.0 ** (-3.0 / 8.0))
+    assert history.multipliers_for("museum_root_category")["Russian folk art"] == pytest.approx(2.0 ** (3.0 / 8.0))
+    assert history.multipliers_for("museum_region_bucket")["russia"] == pytest.approx(2.0 ** (3.0 / 8.0))
 
     policy = DigestModifierPolicy(probability=0.5, max_per_day=1)
     p_neutral = effective_probability("world_city", policy, recent_sets=())
@@ -2636,23 +2693,23 @@ def test_bayesian_history_scores_and_adaptive_planner_probabilities() -> None:
         "museum_object",
         policy,
         recent_sets=(),
-        modifier_scores=history.modifier_scores,
+        modifier_multipliers=history.modifier_multipliers,
     )
     p_dampened = effective_probability(
         "world_city",
         policy,
         recent_sets=(),
-        modifier_scores=history.modifier_scores,
+        modifier_multipliers=history.modifier_multipliers,
     )
     assert p_boosted > p_neutral > p_dampened > 0.05
 
 
 def test_museum_score_weighted_root_selection() -> None:
-    """pick_balanced_root favors higher-scored roots while keeping exploration alive."""
+    """pick_balanced_root favors higher-multiplier roots while keeping exploration alive."""
     roots = ("Russian folk art", "Ceramics")
-    scores = {"Russian folk art": 0.8, "Ceramics": -0.8}
+    mults = {"Russian folk art": 2.0 ** 0.8, "Ceramics": 2.0 ** -0.8}
     picks = [
-        pick_balanced_root(roots, root_counts={}, root_scores=scores)
+        pick_balanced_root(roots, root_counts={}, root_multipliers=mults)
         for _ in range(300)
     ]
     assert picks.count("Russian folk art") > picks.count("Ceramics")

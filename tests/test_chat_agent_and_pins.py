@@ -16,6 +16,7 @@ from fakeredis.aioredis import FakeRedis
 
 from bot_core.application.chat_agent import ChatAgentReply, ChatAgentService, ChatHistoryStore
 from bot_core.application.chat_coordinator import ChatCoordinator
+from bot_core.application.custom_words import WordEmbedWorker, add_custom_words
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore, build_daily_plan
 from bot_core.application.note_service import compute_note_expires_at, validate_note_not_in_past
 from bot_core.application.pinned_nickname import PinnedNicknameStore
@@ -24,11 +25,10 @@ from bot_core.application.pipeline.bus import ArtifactBus
 from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.modifiers import NicknameModifier
 from bot_core.application.pipeline.subagent import SubagentRunner
-from bot_core.application.word_ratings import WordEmbedWorker, add_rated_words
 from bot_core.config.settings import Settings
 from bot_core.domain.enums import UserRole
 from bot_core.domain.formatting import JsonValue, markdown_to_telegram_html
-from bot_core.domain.sunshine import ContextNote, WordRating
+from bot_core.domain.sunshine import ContextNote, CustomWord, CustomWordStatus
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
@@ -50,7 +50,7 @@ from bot_core.infrastructure.prompts.loader import PromptLoader
 from bot_core.lexicon.loader import load_lexicon
 from bot_core.presentation.handlers.sunshine import msg_chat_agent
 from bot_core.presentation.keyboards.paginator import paginate_sequence
-from bot_core.presentation.keyboards.sunshine_kb import notes_kb, word_ratings_kb
+from bot_core.presentation.keyboards.sunshine_kb import custom_words_kb, notes_kb
 
 _TEST_TEMPLATE: Final[str] = "Instruct: Represent noun\nQuery: {word}"
 
@@ -253,8 +253,8 @@ async def test_chat_agent_admin_adds_word_rating_embeds_and_pins_tomorrow(
             lang="ru",
         )
         assert "пусяндрий" in reply.text
-        rated_items = await SunshineRepository(session).list_word_ratings()
-        assert [(p.word, p.rating) for p in rated_items] == [("пусяндрий", 1)]
+        rated_items = await SunshineRepository(session).list_custom_words()
+        assert [(p.word, p.status) for p in rated_items] == [("пусяндрий", "favorite")]
 
     assert "пусяндрий" in space_store.space.word_to_index
     embedder.embed_texts.assert_awaited_once_with([_TEST_TEMPLATE.format(word="пусяндрий")], expected_dim=2)
@@ -482,9 +482,9 @@ async def test_word_embed_worker_saves_immediately_and_embeds_async(
     worker.start()
     try:
         async with db_manager.session_factory() as session:
-            result = await add_rated_words(
+            result = await add_custom_words(
                 words=["пусяндрий", "солнышко"],
-                rating=1,
+                status=CustomWordStatus.FAVORITE,
                 session=session,
                 space_store=space_store,
                 embed_worker=worker,
@@ -712,7 +712,7 @@ async def test_chat_coordinator_coalesces_burst_and_tracks_epoch() -> None:
 
 
 def test_ssot_paginator_and_list_keyboards_are_uniform() -> None:
-    """`paginate_sequence` clamps bounds and `notes_kb`/`word_ratings_kb` render 1 item per row + pagination."""
+    """`paginate_sequence` clamps bounds and `notes_kb`/`custom_words_kb` render 1 item per row + pagination."""
     page_slice = paginate_sequence(list(range(1, 13)), page=99, page_size=5)
     assert page_slice.page == 3
     assert page_slice.total_pages == 3
@@ -741,10 +741,10 @@ def test_ssot_paginator_and_list_keyboards_are_uniform() -> None:
     assert all(len(row) == 1 for row in n_kb.inline_keyboard[:3])
 
     ratings = [
-        WordRating(id=1, word="пусяндрий", lemma="пусяндрий", rating=1, gender="masc", created_at=now_utc),
-        WordRating(id=2, word="муся", lemma="муся", rating=0, gender="femn", created_at=now_utc),
+        CustomWord(id=1, word="пусяндрий", lemma="пусяндрий", status=CustomWordStatus.FAVORITE.value, gender="masc", created_at=now_utc),
+        CustomWord(id=2, word="муся", lemma="муся", status=CustomWordStatus.BLOCKED.value, gender="femn", created_at=now_utc),
     ]
-    p_kb = word_ratings_kb(
+    p_kb = custom_words_kb(
         l10n,
         ratings,
         page=1,

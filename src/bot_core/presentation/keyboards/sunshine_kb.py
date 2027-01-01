@@ -29,11 +29,12 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot_core.application.pipeline.registry import ModifierDescriptor
 from bot_core.domain.sunshine import (
-    WORD_RATING_EMOJI,
+    CUSTOM_WORD_STATUS_EMOJI,
+    REACTION_CALLBACK_KEY,
     ContextNote,
+    CustomWord,
     DigestReaction,
     SavedPlace,
-    WordRating,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openweather import GeoCandidate
@@ -49,7 +50,7 @@ from bot_core.presentation.callbacks import (
 from bot_core.presentation.keyboards.paginator import build_pagination_row
 
 NOTES_PAGE_SCOPE: Final[str] = "notes"
-WORD_RATINGS_PAGE_SCOPE: Final[str] = "word_ratings"
+CUSTOM_WORDS_PAGE_SCOPE: Final[str] = "custom_words"
 PLACES_PAGE_SCOPE: Final[str] = "places"
 _CITY_BUTTONS_PER_ROW: Final[int] = 2
 _BUILDER_BUTTONS_PER_ROW: Final[int] = 2
@@ -194,9 +195,9 @@ def test_digest_entry_row(l10n: LexiconSchema) -> list[InlineKeyboardButton]:
 
 
 _REACTION_CHOICES: Final[tuple[tuple[DigestReaction, str], ...]] = (
-    (DigestReaction.LIKE, "❤️"),
-    (DigestReaction.OK, "👌"),
     (DigestReaction.MEH, "👎"),
+    (DigestReaction.OK, "😐"),
+    (DigestReaction.LIKE, "❤️"),
 )
 
 
@@ -206,14 +207,14 @@ def digest_reaction_kb(
     digest_id: int,
     is_admin: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Three-tier whole-digest reaction buttons (`❤️`, `👌`, `👎`) plus quick nav."""
+    """Three-tier whole-digest reaction buttons (`👎`, `😐`, `❤️`) plus quick nav."""
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
                 text=label,
                 callback_data=DigestReactCb(
                     digest_id=digest_id,
-                    reaction=choice.value,
+                    reaction=REACTION_CALLBACK_KEY[choice],
                 ).pack(),
             )
             for choice, label in _REACTION_CHOICES
@@ -524,8 +525,8 @@ def admin_sunshine_rows(l10n: LexiconSchema) -> list[list[InlineKeyboardButton]]
                 callback_data=SunshineCb(action="plan").pack(),
             ),
             InlineKeyboardButton(
-                text=l10n.sunshine.btn_word_ratings,
-                callback_data=SunshineCb(action="word_ratings").pack(),
+                text=l10n.sunshine.btn_custom_words,
+                callback_data=SunshineCb(action="custom_words").pack(),
             ),
         ],
         test_digest_entry_row(l10n),
@@ -552,9 +553,9 @@ def daily_plan_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
     )
 
 
-def word_ratings_kb(
+def custom_words_kb(
     l10n: LexiconSchema,
-    items: Sequence[WordRating],
+    items: Sequence[CustomWord],
     *,
     page: int = 1,
     total_pages: int = 1,
@@ -565,7 +566,7 @@ def word_ratings_kb(
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                text=l10n.sunshine.btn_word_rating_add,
+                text=l10n.sunshine.btn_custom_word_add,
                 callback_data=SunshineCb(action="word_add").pack(),
             )
         ]
@@ -580,7 +581,7 @@ def word_ratings_kb(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"🗑 {item.word} ({WORD_RATING_EMOJI.get(item.rating, '👌')}){badge}",
+                    text=f"🗑 {item.word} ({CUSTOM_WORD_STATUS_EMOJI.get(item.status, '❤️')}){badge}",
                     callback_data=SunshineCb(
                         action="word_del",
                         item_id=item.id,
@@ -590,7 +591,7 @@ def word_ratings_kb(
             ]
         )
     page_row = build_pagination_row(
-        scope=WORD_RATINGS_PAGE_SCOPE,
+        scope=CUSTOM_WORDS_PAGE_SCOPE,
         page=page,
         total_pages=total_pages,
     )

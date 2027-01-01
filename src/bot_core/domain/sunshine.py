@@ -1,32 +1,33 @@
-"""Sunshine-bot domain ORM models for digests, shortlist cooldowns, notes, places, and word ratings.
+"""Sunshine-bot domain ORM models and unified feedback math.
 
 Responsibility:
-    Defines the relational 3NF entities powering the digest engine,
-    unified word rating store, 3-day shortlist deduplication,
-    LLM-parsed admin context notes, and DB-backed saved weather/digest locations.
+    Defines the relational 3NF entities powering the digest engine:
+    - `DailyDigest`: delivered digest record and its single `-1 / 0 / 1 / NULL` reaction.
+    - `DigestFeature`: normalized recipe `(modifier_id, param_key, param_value)` inheriting
+      `DailyDigest.reaction` via FK JOIN (SSOT for both adaptation and anti-repeat).
+    - `CustomWord`: personal nickname dictionary (`favorite` / `blocked`, no numeric ratings).
+    - `DigestDelivery`, `ShortlistLog`, `ContextNote`, `SavedPlace`.
+    - `feedback_score` and `feedback_multiplier`: single universal adaptation formula
+      `2 ** (sum(r) / (N + 5))` in `(0.5, 2.0)`.
 
 Invariants:
     - Strictly uses SQLAlchemy 2.x `Mapped[...]` / `mapped_column(...)`.
     - All timestamps are stored strictly in timezone-aware UTC (`DateTime(timezone=True)`).
-    - `DailyDigest` stores both `base_word` (exact lemma from `.npz`
-      for sampler learning) and `display_word` (adapted form used in the message).
-    - `WordRating` stores manual word seeds on the universal `-1 / 0 / 1` scale,
-      whether rated via digest buttons or added directly (default rating 5).
-    - `SavedPlace` stores user-managed locations (coordinates or city query) with
-      a single active `is_current=True` focus location for morning digests.
+    - Single Source of Truth for all ratings: `daily_digests.reaction` (`-1`, `0`, `1`, or `NULL`).
+    - Zero `Any`, zero `object`, zero legacy rating tables or JSON metadata blobs.
 
 Dependencies:
-    datetime, enum, sqlalchemy, bot_core.domain.base.
+    collections.abc, datetime, enum, types, typing, sqlalchemy, bot_core.domain.base.
 
 Extension Point:
-    Add new domain ORM tables (e.g. structured inbound context and feedback logs)
-    in this module or sibling files under `bot_core/domain/`.
+    Add new domain ORM tables in this module or sibling files under `bot_core/domain/`.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime, time
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from types import MappingProxyType
 from typing import Final
 
@@ -37,6 +38,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -47,17 +49,75 @@ from sqlalchemy.orm import Mapped, mapped_column
 from bot_core.domain.base import Base, TimestampMixin
 
 
-class DigestReaction(StrEnum):
-    """Three-tier whole-digest user reaction attached to a delivered digest."""
+class DigestReaction(IntEnum):
+    """Unified three-tier whole-digest user reaction (`-1` meh, `0` ok, `1` like)."""
 
-    NONE = "none"
-    LIKE = "like"
-    OK = "ok"
-    MEH = "meh"
+    MEH = -1
+    OK = 0
+    LIKE = 1
+
+
+REACTION_CALLBACK_MAP: Final[MappingProxyType[str, DigestReaction]] = MappingProxyType(
+    {
+        "meh": DigestReaction.MEH,
+        "ok": DigestReaction.OK,
+        "like": DigestReaction.LIKE,
+    }
+)
+REACTION_CALLBACK_KEY: Final[MappingProxyType[DigestReaction, str]] = MappingProxyType(
+    {
+        DigestReaction.MEH: "meh",
+        DigestReaction.OK: "ok",
+        DigestReaction.LIKE: "like",
+    }
+)
+REACTION_EMOJI: Final[MappingProxyType[int, str]] = MappingProxyType(
+    {
+        int(DigestReaction.MEH): "👎",
+        int(DigestReaction.OK): "😐",
+        int(DigestReaction.LIKE): "❤️",
+    }
+)
+REACTION_LABEL: Final[MappingProxyType[int, str]] = MappingProxyType(
+    {
+        int(DigestReaction.MEH): "meh",
+        int(DigestReaction.OK): "ok",
+        int(DigestReaction.LIKE): "like",
+    }
+)
+
+FEEDBACK_PRIOR_WEIGHT: Final[float] = 5.0
+
+
+def feedback_score(reactions: Sequence[int]) -> float:
+    """Returns smoothed feedback score `sum(r) / (N + 5)` in `(-1, +1)` (0.0 when empty)."""
+    if not reactions:
+        return 0.0
+    return sum(reactions) / (len(reactions) + FEEDBACK_PRIOR_WEIGHT)
+
+
+def feedback_multiplier(reactions: Sequence[int]) -> float:
+    """Single universal adaptation multiplier `2 ** score` in `(0.5, 2.0)` (1.0 when unrated)."""
+    return float(2.0 ** feedback_score(reactions))
+
+
+class CustomWordStatus(StrEnum):
+    """Status of a manually curated nickname in `custom_words` (no numeric ratings)."""
+
+    FAVORITE = "favorite"
+    BLOCKED = "blocked"
+
+
+CUSTOM_WORD_STATUS_EMOJI: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        CustomWordStatus.FAVORITE.value: "❤️",
+        CustomWordStatus.BLOCKED.value: "🚫",
+    }
+)
 
 
 class DailyDigest(TimestampMixin, Base):
-    """Delivered digest record linking chosen nickname, weather snapshot, and user reaction."""
+    """Delivered digest record and Single Source of Truth for whole-digest reaction (`-1/0/1`)."""
 
     __tablename__ = "daily_digests"
 
@@ -68,19 +128,29 @@ class DailyDigest(TimestampMixin, Base):
         nullable=False,
         index=True,
     )
-    base_word: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    display_word: Mapped[str] = mapped_column(String(64), nullable=False)
-    word_source: Mapped[str] = mapped_column(String(16), nullable=False)
     html_text: Mapped[str] = mapped_column(Text, nullable=False)
-    weather_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
-    reaction: Mapped[str] = mapped_column(
-        String(16),
-        default=DigestReaction.NONE.value,
+    reaction: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    reacted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class DigestFeature(Base):
+    """Normalized recipe row `(modifier_id, param_key, param_value)` for a delivered digest."""
+
+    __tablename__ = "digest_features"
+    __table_args__ = (
+        Index("ix_digest_features_lookup", "modifier_id", "param_key", "param_value"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    digest_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("daily_digests.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    reaction_weight: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    reacted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    modifier_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    param_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    param_value: Mapped[str] = mapped_column(String(255), nullable=False)
 
 
 class DigestDelivery(TimestampMixin, Base):
@@ -140,25 +210,18 @@ class SavedPlace(TimestampMixin, Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
-WORD_RATING_MEH: Final[int] = -1
-WORD_RATING_OK: Final[int] = 0
-WORD_RATING_LIKE: Final[int] = 1
-WORD_RATING_EMOJI: Final[MappingProxyType[int, str]] = MappingProxyType(
-    {
-        WORD_RATING_MEH: "👎",
-        WORD_RATING_OK: "👌",
-        WORD_RATING_LIKE: "❤️",
-    }
-)
+class CustomWord(TimestampMixin, Base):
+    """Personal nickname dictionary (`favorite` / `blocked`) without separate numeric ratings."""
 
-
-class WordRating(TimestampMixin, Base):
-    """Manual rated word seed (`-1`=👎, `0`=👌, `1`=❤️) complementing `daily_digests` SSOT."""
-
-    __tablename__ = "word_ratings"
+    __tablename__ = "custom_words"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     word: Mapped[str] = mapped_column(String(64), nullable=False)
     lemma: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
-    rating: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     gender: Mapped[str] = mapped_column(String(8), default="unknown", nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        default=CustomWordStatus.FAVORITE.value,
+        nullable=False,
+        index=True,
+    )

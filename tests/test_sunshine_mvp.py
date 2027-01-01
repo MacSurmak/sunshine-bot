@@ -607,37 +607,43 @@ async def test_build_sampler_state_maps_reactions_and_cooldowns(
         repo = SunshineRepository(session)
         d1 = await repo.create_digest(
             slot_id="morning",
-            base_word="word001",
-            display_word="word001",
-            word_source="taste",
             html_text="hi",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "word001"),
+                ("nickname", "display_word", "word001"),
+                ("nickname", "word_source", "taste"),
+            ),
         )
-        await repo.set_reaction(d1.id, DigestReaction.LIKE, 1.0)
+        await repo.set_reaction(d1.id, DigestReaction.LIKE)
         d2 = await repo.create_digest(
             slot_id="morning",
-            base_word="word002",
-            display_word="word002",
-            word_source="explore",
             html_text="hi2",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "word002"),
+                ("nickname", "display_word", "word002"),
+                ("nickname", "word_source", "explore"),
+            ),
         )
-        await repo.set_reaction(d2.id, DigestReaction.MEH, -1.0)
+        await repo.set_reaction(d2.id, DigestReaction.MEH)
         d3 = await repo.create_digest(
             slot_id="morning",
-            base_word="word004",
-            display_word="word004",
-            word_source="explore",
             html_text="hi3",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "word004"),
+                ("nickname", "display_word", "word004"),
+                ("nickname", "word_source", "explore"),
+            ),
         )
-        await repo.set_reaction(d3.id, DigestReaction.OK, 0.0)
+        await repo.set_reaction(d3.id, DigestReaction.OK)
         await session.commit()
 
-        digests = await repo.list_recent_digests(limit=10)
+        digest_nicknames = await repo.list_digest_nicknames_since(since_utc=datetime(2020, 1, 1, tzinfo=UTC))
 
     state = build_sampler_state(
-        digests=digests,
+        digest_nicknames=digest_nicknames,
         cooldown_words={"word003"},
         space=space,
         now_utc=datetime.now(tz=UTC),
@@ -1238,11 +1244,13 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
         repo = SunshineRepository(session)
         digest = await repo.create_digest(
             slot_id="morning",
-            base_word="облако",
-            display_word="Облако",
-            word_source="explore",
             html_text="<b>Облако</b>, доброе утро!",
-            weather_json="{}",
+            features=(
+                ("nickname", "active", "1"),
+                ("nickname", "word", "облако"),
+                ("nickname", "display_word", "облако"),
+                ("nickname", "word_source", "explore"),
+            ),
         )
         await repo.record_delivery(
             digest_id=digest.id,
@@ -1269,7 +1277,7 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
 
         await cb_digest_reaction(
             MagicMock(),
-            DigestReactCb(digest_id=digest.id, reaction=DigestReaction.LIKE.value),
+            DigestReactCb(digest_id=digest.id, reaction="like"),
             session=session,
             user=partner_user,
             responder=mock_responder,

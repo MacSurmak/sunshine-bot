@@ -14,7 +14,7 @@ Dependencies:
     aiogram.types, bot_core.domain.pagination, bot_core.presentation.callbacks.
 
 Extension Point:
-    Pass any unique `scope` string (e.g. `"notes"`, `"word_ratings"`, `"places"`) and handle
+    Pass any unique `scope` string (e.g. `"notes"`, `"custom_words"`, `"places"`) and handle
     `PageCb.filter(F.scope == "...")` in your feature router.
 """
 

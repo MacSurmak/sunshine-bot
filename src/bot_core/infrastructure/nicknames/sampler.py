@@ -92,14 +92,6 @@ ABSTRACT_SUFFIXES: Final[tuple[str, ...]] = (
 SOURCE_TASTE: Final[str] = "taste"
 SOURCE_EXPLORE: Final[str] = "explore"
 
-RATING_WEIGHTS: Final[MappingProxyType[str, float]] = MappingProxyType(
-    {
-        "-1": 1.0,
-        "0": 0.0,
-        "1": 1.0,
-    }
-)
-
 _EPS_STD: Final[float] = 1e-12
 _MIN_EXP_WEIGHT: Final[float] = 1e-6
 _TANH_SCALE: Final[float] = 2.0
