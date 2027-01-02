@@ -3,7 +3,7 @@
 Responsibility:
     Implements `NicknameModifier` plus its deterministic helpers (`pick_weighted_favorite`,
     `build_sampler_state`) backed strictly by `daily_digests` + `digest_features` (SSOT
-    for ratings) and `custom_words` (`favorite` / `blocked` personal dictionary).
+    for ratings) and `word_overrides` (`favorite` / `blocked` personal dictionary).
 
 Invariants:
     - Strictly implements `ModifierAdapter[PipelineContext]` with zero hidden flags.
@@ -30,7 +30,6 @@ from typing import Final
 
 from pydantic import BaseModel, Field
 
-from bot_core.application.custom_words import KNOWN_WORD_GENDERS, resolve_word_gender
 from bot_core.application.pinned_nickname import PinnedNicknameStore
 from bot_core.application.pipeline.artifacts import (
     COMPOSER_BRIEFS,
@@ -41,11 +40,12 @@ from bot_core.application.pipeline.artifacts import (
 from bot_core.application.pipeline.bus import ArtifactKey, ArtifactPayload
 from bot_core.application.pipeline.context import PipelineContext
 from bot_core.application.pipeline.subagent import SubagentSpec, SubagentTool
+from bot_core.application.word_overrides import KNOWN_WORD_GENDERS, resolve_word_gender
 from bot_core.domain.formatting import JsonValue
 from bot_core.domain.sunshine import (
-    CustomWord,
-    CustomWordStatus,
     DigestReaction,
+    WordOverride,
+    WordOverrideStatus,
     feedback_multiplier,
 )
 from bot_core.infrastructure.clients.llm import ToolSchema
@@ -119,16 +119,16 @@ def build_sampler_state(
     cooldown_words: set[str],
     space: NicknameSpace,
     now_utc: datetime,
-    custom_words: Sequence[CustomWord] = (),
+    word_overrides: Sequence[WordOverride] = (),
 ) -> SamplerState:
-    """Builds `SamplerState` from `custom_words` (`favorite`/`blocked`) and `daily_digests`."""
+    """Builds `SamplerState` from `word_overrides` (`favorite`/`blocked`) and `daily_digests`."""
     shown_indices: list[int] = []
     shown_ages: list[float] = []
     likes: list[ReactionRecord] = []
     dislikes: list[ReactionRecord] = []
     custom_indices: set[int] = set()
 
-    for record in custom_words:
+    for record in word_overrides:
         idx = space.word_to_index.get(record.lemma)
         if idx is None or idx in custom_indices:
             continue
@@ -137,11 +137,11 @@ def build_sampler_state(
         if updated.tzinfo is None:
             updated = updated.replace(tzinfo=UTC)
         age_days = max(0.0, (now_utc - updated).total_seconds() / 86400.0)
-        if record.status == CustomWordStatus.FAVORITE.value:
+        if record.status == WordOverrideStatus.FAVORITE.value:
             likes.append(
                 ReactionRecord(word_index=idx, weight=_REACTION_UNIT_WEIGHT, age_days=age_days)
             )
-        elif record.status == CustomWordStatus.BLOCKED.value:
+        elif record.status == WordOverrideStatus.BLOCKED.value:
             dislikes.append(
                 ReactionRecord(word_index=idx, weight=_REACTION_UNIT_WEIGHT, age_days=age_days)
             )
@@ -169,8 +169,8 @@ def build_sampler_state(
 
     blocked_indices = {
         space.word_to_index[cw.lemma]
-        for cw in custom_words
-        if cw.status == CustomWordStatus.BLOCKED.value and cw.lemma in space.word_to_index
+        for cw in word_overrides
+        if cw.status == WordOverrideStatus.BLOCKED.value and cw.lemma in space.word_to_index
     }
     cooldown_indices = {
         space.word_to_index[word] for word in cooldown_words if word in space.word_to_index
@@ -239,7 +239,7 @@ async def _resolve_and_publish_pinned_nickname(
         return False
     db_gender: str | None = None
     async with ctx.session_factory() as session:
-        custom_record = await SunshineRepository(session).get_custom_word(pinned_word)
+        custom_record = await SunshineRepository(session).get_word_override(pinned_word)
         if custom_record is not None and custom_record.gender in KNOWN_WORD_GENDERS:
             db_gender = custom_record.gender
     resolved_gender = resolve_word_gender(
@@ -332,16 +332,16 @@ class NicknameModifier:
             return False
 
         primary_word, primary_display, primary_rx = primary_today
-        all_custom = await repo.list_custom_words()
+        all_custom = await repo.list_word_overrides()
         custom_by_lemma = {item.lemma: item for item in all_custom}
         blocked_lemmas = {
-            item.lemma for item in all_custom if item.status == CustomWordStatus.BLOCKED.value
+            item.lemma for item in all_custom if item.status == WordOverrideStatus.BLOCKED.value
         }
 
         primary_custom = custom_by_lemma.get(primary_word)
         primary_is_favorite = (
             primary_custom is not None
-            and primary_custom.status == CustomWordStatus.FAVORITE.value
+            and primary_custom.status == WordOverrideStatus.FAVORITE.value
         )
         if primary_word not in blocked_lemmas and (
             primary_rx == int(DigestReaction.LIKE) or primary_is_favorite
@@ -371,7 +371,7 @@ class NicknameModifier:
         candidates: list[FavoriteWordCandidate] = []
         seen_lemmas: set[str] = set()
         for cw in all_custom:
-            if cw.status != CustomWordStatus.FAVORITE.value:
+            if cw.status != WordOverrideStatus.FAVORITE.value:
                 continue
             seen_lemmas.add(cw.lemma)
             candidates.append(
@@ -442,14 +442,14 @@ class NicknameModifier:
                 ref_date=local_today,
                 cooldown_days=_SHORTLIST_COOLDOWN_DAYS,
             )
-            all_custom_words = await repo.list_custom_words()
+            all_word_overrides = await repo.list_word_overrides()
 
         base_state = build_sampler_state(
             digest_nicknames=digest_nicknames,
             cooldown_words=cooldown_words,
             space=self._space,
             now_utc=now_utc,
-            custom_words=all_custom_words,
+            word_overrides=all_word_overrides,
         )
         selection = await self._run_nickname_subagent(ctx, base_state)
         ctx.bus.publish(NICKNAME_SELECTIONS, selection)

@@ -7,7 +7,7 @@ Invariants:
     - Single Source of Truth: digest reactions (`-1` 👎, `0` 😐, `1` ❤️) are
       persisted strictly on `daily_digests.reaction` and inherited dynamically
       by all `digest_features` recipe rows via JOIN.
-    - Never duplicates digest reactions into `custom_words`.
+    - Never duplicates digest reactions into `word_overrides`.
     - Updates only `reply_markup` in place to preserve Rich Message blocks.
 
 Dependencies:

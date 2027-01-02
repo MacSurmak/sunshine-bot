@@ -33,11 +33,6 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot_core.application.chat_tools import build_admin_tools, build_user_tools
-from bot_core.application.custom_words import (
-    WordEmbedWorker,
-    add_custom_words,
-    normalize_words,
-)
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.note_service import (
     NotePastTimeError,
@@ -48,10 +43,15 @@ from bot_core.application.note_service import (
     validate_note_not_in_past,
 )
 from bot_core.application.pinned_nickname import PinnedNicknameStore
+from bot_core.application.word_overrides import (
+    WordEmbedWorker,
+    add_word_overrides,
+    normalize_words,
+)
 from bot_core.config.settings import Settings
 from bot_core.domain.formatting import WEEKDAYS_RU, JsonValue, format_russian_date
 from bot_core.domain.models import User
-from bot_core.domain.sunshine import REACTION_LABEL, CustomWordStatus
+from bot_core.domain.sunshine import REACTION_LABEL, WordOverrideStatus
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.clients.llm import (
     ChatMessage,
@@ -78,7 +78,7 @@ _HISTORY_MAX_MESSAGES: Final[int] = 8
 _MUTATING_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "add_words",
-        "delete_custom_word",
+        "delete_word_override",
         "pin_nickname",
         "clear_pinned_nickname",
         "add_note",
@@ -349,8 +349,8 @@ class ChatAgentService:
         today = now_local.date()
         admin_handlers: dict[str, Callable[[], Awaitable[dict[str, JsonValue]]]] = {
             "add_words": lambda: self._tool_add_words(args=args, user=user, session=session),
-            "delete_custom_word": lambda: self._tool_delete_custom_word(args=args, session=session),
-            "list_custom_words": lambda: self._tool_list_custom_words(session=session),
+            "delete_word_override": lambda: self._tool_delete_word_override(args=args, session=session),
+            "list_word_overrides": lambda: self._tool_list_word_overrides(session=session),
             "pin_nickname": lambda: self._tool_pin_nickname(args=args, today=today),
             "clear_pinned_nickname": lambda: self._tool_clear_pinned(args=args, today=today),
             "get_pinned_nicknames": lambda: self._tool_get_pinned(today=today),
@@ -435,11 +435,11 @@ class ChatAgentService:
         words = normalize_words([item for item in raw_words if isinstance(item, str)])
         if not words:
             return {"error": "words list is empty"}
-        raw_status = args.get("status", CustomWordStatus.FAVORITE.value)
-        if raw_status == CustomWordStatus.FAVORITE.value:
-            word_status = CustomWordStatus.FAVORITE
-        elif raw_status == CustomWordStatus.BLOCKED.value:
-            word_status = CustomWordStatus.BLOCKED
+        raw_status = args.get("status", WordOverrideStatus.FAVORITE.value)
+        if raw_status == WordOverrideStatus.FAVORITE.value:
+            word_status = WordOverrideStatus.FAVORITE
+        elif raw_status == WordOverrideStatus.BLOCKED.value:
+            word_status = WordOverrideStatus.BLOCKED
         else:
             return {"error": "status must be 'favorite' or 'blocked'"}
         raw_genders = args.get("genders")
@@ -453,7 +453,7 @@ class ChatAgentService:
             else None
         )
 
-        result = await add_custom_words(
+        result = await add_word_overrides(
             words=words,
             status=word_status,
             session=session,
@@ -476,7 +476,7 @@ class ChatAgentService:
             payload["embed_error"] = result.embed_error
         return payload
 
-    async def _tool_delete_custom_word(
+    async def _tool_delete_word_override(
         self,
         *,
         args: dict[str, JsonValue],
@@ -485,12 +485,12 @@ class ChatAgentService:
         word = str(args.get("word", "")).strip()
         if not word:
             return {"error": "word is required"}
-        deleted = await SunshineRepository(session).delete_custom_word(word)
+        deleted = await SunshineRepository(session).delete_word_override(word)
         await session.commit()
         return {"status": "deleted" if deleted else "not_found", "word": word}
 
-    async def _tool_list_custom_words(self, *, session: AsyncSession) -> dict[str, JsonValue]:
-        items = await SunshineRepository(session).list_custom_words()
+    async def _tool_list_word_overrides(self, *, session: AsyncSession) -> dict[str, JsonValue]:
+        items = await SunshineRepository(session).list_word_overrides()
         vocab: Mapping[str, int] = (
             self._space_store.space.word_to_index if self._space_store is not None else {}
         )
@@ -509,7 +509,7 @@ class ChatAgentService:
             }
             for item in items
         ]
-        return {"count": len(items), "custom_words": payload}
+        return {"count": len(items), "word_overrides": payload}
 
     async def _tool_pin_nickname(
         self,

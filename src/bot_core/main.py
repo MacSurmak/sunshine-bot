@@ -51,7 +51,6 @@ from bot_core import __version__
 from bot_core.application.broadcast import BroadcastService
 from bot_core.application.chat_agent import ChatAgentService
 from bot_core.application.chat_coordinator import ChatCoordinator
-from bot_core.application.custom_words import WordEmbedWorker
 from bot_core.application.daily_planner import DailyPlan, DailyPlanStore
 from bot_core.application.digest_service import DigestService
 from bot_core.application.note_service import NoteService
@@ -68,6 +67,7 @@ from bot_core.application.pipeline.modifiers import (
 )
 from bot_core.application.pipeline.registry import ModifierRegistry
 from bot_core.application.pipeline.subagent import SubagentRunner
+from bot_core.application.word_overrides import WordEmbedWorker
 from bot_core.bootstrap import (
     build_bot,
     build_http_client,
@@ -518,8 +518,8 @@ async def _start_embed_worker_with_recovery(
     if not embed_worker.is_configured:
         return
     async with session_factory() as session:
-        custom_words = await SunshineRepository(session).list_custom_words()
-    recovered = embed_worker.enqueue([item.word for item in custom_words])
+        word_overrides = await SunshineRepository(session).list_word_overrides()
+    recovered = embed_worker.enqueue([item.word for item in word_overrides])
     logger.info("WordEmbedWorker started (queued_recovery={})", len(recovered))
 
 

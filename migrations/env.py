@@ -37,20 +37,22 @@ from bot_core.domain.sunshine import (
     ContextNote,
     DailyDigest,
     DigestDelivery,
+    DigestFeature,
     SavedPlace,
     ShortlistLog,
-    WordRating,
+    WordOverride,
 )
 
 __all__: Final[tuple[str, ...]] = (
     "ContextNote",
     "DailyDigest",
     "DigestDelivery",
+    "DigestFeature",
     "Invite",
     "SavedPlace",
     "ShortlistLog",
     "User",
-    "WordRating",
+    "WordOverride",
     "config",
     "target_metadata",
 )

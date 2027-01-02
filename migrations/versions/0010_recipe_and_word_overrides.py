@@ -1,6 +1,6 @@
-"""Replace legacy digest JSON and word_ratings with digest_features and custom_words.
+"""Replace legacy digest JSON and word_ratings with digest_features and word_overrides.
 
-Revision ID: 0010_recipe_features_custom_words
+Revision ID: 0010_recipe_and_word_overrides
 Revises: 0009_unify_ratings_minus1_0_1
 Create Date: 2027-01-02 00:00:00.000000+00:00
 """
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.engine import Connection
 
-revision: str = "0010_recipe_features_custom_words"
+revision: str = "0010_recipe_and_word_overrides"
 down_revision: str | None = "0009_unify_ratings_minus1_0_1"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -51,7 +51,7 @@ def _create_new_tables() -> None:
     )
 
     op.create_table(
-        "custom_words",
+        "word_overrides",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
         sa.Column("word", sa.String(length=64), nullable=False),
         sa.Column("lemma", sa.String(length=64), nullable=False),
@@ -61,8 +61,8 @@ def _create_new_tables() -> None:
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
     )
-    op.create_index("ix_custom_words_lemma", "custom_words", ["lemma"], unique=True)
-    op.create_index("ix_custom_words_status", "custom_words", ["status"])
+    op.create_index("ix_word_overrides_lemma", "word_overrides", ["lemma"], unique=True)
+    op.create_index("ix_word_overrides_status", "word_overrides", ["status"])
 
 
 def _collect_json_features(
@@ -158,7 +158,7 @@ def _backfill_digest_features(conn: Connection) -> None:
         )
 
 
-def _backfill_custom_words(conn: Connection) -> None:
+def _backfill_word_overrides(conn: Connection) -> None:
     wr_rows = conn.execute(
         sa.text(
             "SELECT word, lemma, rating, gender, created_at, updated_at "
@@ -175,7 +175,7 @@ def _backfill_custom_words(conn: Connection) -> None:
             continue
         conn.execute(
             sa.text(
-                "INSERT INTO custom_words (word, lemma, gender, status, created_at, updated_at) "
+                "INSERT INTO word_overrides (word, lemma, gender, status, created_at, updated_at) "
                 "VALUES (:word, :lemma, :gender, :status, :created_at, :updated_at)"
             ),
             {
@@ -200,6 +200,21 @@ def _migrate_daily_digests_columns(conn: Connection) -> None:
                 {"val": mapped, "id": int(digest_id)},
             )
 
+    dropped_cols = {
+        "base_word",
+        "display_word",
+        "word_source",
+        "weather_json",
+        "reaction_weight",
+        "reaction",
+    }
+    inspector = sa.inspect(conn)
+    for idx in inspector.get_indexes("daily_digests"):
+        idx_name = idx.get("name")
+        idx_cols = set(idx.get("column_names") or ())
+        if idx_name and (idx_cols & dropped_cols):
+            op.drop_index(idx_name, table_name="daily_digests")
+
     with op.batch_alter_table("daily_digests") as batch_op:
         batch_op.drop_column("base_word")
         batch_op.drop_column("display_word")
@@ -207,22 +222,24 @@ def _migrate_daily_digests_columns(conn: Connection) -> None:
         batch_op.drop_column("weather_json")
         batch_op.drop_column("reaction_weight")
         batch_op.drop_column("reaction")
+
+    with op.batch_alter_table("daily_digests") as batch_op:
         batch_op.alter_column("reaction_int", new_column_name="reaction")
 
     op.create_index("ix_daily_digests_reaction", "daily_digests", ["reaction"])
 
 
 def upgrade() -> None:
-    """Migrates legacy daily_digests/word_ratings to normalized digest_features and custom_words."""
+    """Migrates legacy daily_digests/word_ratings to normalized digest_features and word_overrides."""
     _create_new_tables()
     conn = op.get_bind()
     _backfill_digest_features(conn)
-    _backfill_custom_words(conn)
+    _backfill_word_overrides(conn)
     _migrate_daily_digests_columns(conn)
     op.drop_table("word_ratings")
 
 
 def downgrade() -> None:
     """Irreversible unification migration."""
-    msg = "Downgrade from 0010_recipe_features_custom_words is intentionally unsupported."
+    msg = "Downgrade from 0010_recipe_and_word_overrides is intentionally unsupported."
     raise RuntimeError(msg)

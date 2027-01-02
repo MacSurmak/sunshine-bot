@@ -2,7 +2,7 @@
 
 Responsibility:
     Encapsulates all SQLAlchemy 2.x async queries for `DailyDigest`, `DigestFeature`,
-    `DigestDelivery`, `CustomWord`, `ShortlistLog`, `ContextNote`, and `SavedPlace`
+    `DigestDelivery`, `WordOverride`, `ShortlistLog`, `ContextNote`, and `SavedPlace`
     using the request-scoped or job-scoped `AsyncSession`.
 
 Invariants:
@@ -31,14 +31,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot_core.domain.formatting import JsonValue
 from bot_core.domain.sunshine import (
     ContextNote,
-    CustomWord,
-    CustomWordStatus,
     DailyDigest,
     DigestDelivery,
     DigestFeature,
     DigestReaction,
     SavedPlace,
     ShortlistLog,
+    WordOverride,
+    WordOverrideStatus,
 )
 
 _MAX_PARAM_VALUE_LEN: Final[int] = 255
@@ -519,40 +519,40 @@ class SunshineRepository:
                 await self._session.flush()
         return True
 
-    async def get_custom_word(self, word: str) -> CustomWord | None:
-        """Fetches a `CustomWord` record by case-insensitive lemma."""
+    async def get_word_override(self, word: str) -> WordOverride | None:
+        """Fetches a `WordOverride` record by case-insensitive lemma."""
         lemma = word.strip().lower()
-        stmt = select(CustomWord).where(CustomWord.lemma == lemma).limit(1)
+        stmt = select(WordOverride).where(WordOverride.lemma == lemma).limit(1)
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def list_custom_words(
+    async def list_word_overrides(
         self,
         *,
-        status: CustomWordStatus | None = None,
-    ) -> list[CustomWord]:
-        """Returns `CustomWord` records ordered with favorites first, then lemma ASC."""
-        stmt = select(CustomWord)
+        status: WordOverrideStatus | None = None,
+    ) -> list[WordOverride]:
+        """Returns `WordOverride` records ordered with favorites first, then lemma ASC."""
+        stmt = select(WordOverride)
         if status is not None:
-            stmt = stmt.where(CustomWord.status == status.value)
-        stmt = stmt.order_by(desc(CustomWord.status), CustomWord.lemma.asc(), CustomWord.id.asc())
+            stmt = stmt.where(WordOverride.status == status.value)
+        stmt = stmt.order_by(desc(WordOverride.status), WordOverride.lemma.asc(), WordOverride.id.asc())
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def upsert_custom_word(
+    async def upsert_word_override(
         self,
         *,
         word: str,
-        status: CustomWordStatus = CustomWordStatus.FAVORITE,
+        status: WordOverrideStatus = WordOverrideStatus.FAVORITE,
         gender: str = "unknown",
         lemma: str | None = None,
-    ) -> tuple[CustomWord, bool]:
-        """Inserts or updates a `CustomWord` (`favorite` or `blocked`), returning `(record, created)`."""
+    ) -> tuple[WordOverride, bool]:
+        """Inserts or updates a `WordOverride` (`favorite` or `blocked`), returning `(record, created)`."""
         cleaned = word.strip()
         resolved_lemma = (
             lemma.strip().lower() if lemma is not None and lemma.strip() else cleaned.lower()
         )
-        stmt = select(CustomWord).where(CustomWord.lemma == resolved_lemma).limit(1)
+        stmt = select(WordOverride).where(WordOverride.lemma == resolved_lemma).limit(1)
         existing = (await self._session.execute(stmt)).scalar_one_or_none()
         if existing is not None:
             existing.word = cleaned
@@ -561,7 +561,7 @@ class SunshineRepository:
                 existing.gender = gender
             await self._session.flush()
             return existing, False
-        record = CustomWord(
+        record = WordOverride(
             word=cleaned,
             lemma=resolved_lemma,
             gender=gender,
@@ -571,10 +571,10 @@ class SunshineRepository:
         await self._session.flush()
         return record, True
 
-    async def delete_custom_word(self, word: str) -> bool:
-        """Deletes a `CustomWord` by case-insensitive lemma; returns False if not found."""
+    async def delete_word_override(self, word: str) -> bool:
+        """Deletes a `WordOverride` by case-insensitive lemma; returns False if not found."""
         lemma = word.strip().lower()
-        stmt = select(CustomWord).where(CustomWord.lemma == lemma).limit(1)
+        stmt = select(WordOverride).where(WordOverride.lemma == lemma).limit(1)
         existing = (await self._session.execute(stmt)).scalar_one_or_none()
         if existing is None:
             return False

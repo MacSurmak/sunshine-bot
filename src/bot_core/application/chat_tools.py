@@ -71,7 +71,7 @@ def build_admin_tools() -> list[ToolSchema]:
         _tool_def(
             name="add_words",
             description=(
-                "Добавить одно или несколько прозвищ в личный словарь custom_words "
+                "Добавить одно или несколько прозвищ в личный словарь word_overrides "
                 "(status: favorite — любимое, blocked — чёрный список; по умолчанию favorite) "
                 "в именительном падеже ед. ч.; векторы для новых слов считаются в фоне."
             ),
@@ -98,16 +98,16 @@ def build_admin_tools() -> list[ToolSchema]:
             required=["words"],
         ),
         _tool_def(
-            name="delete_custom_word",
-            description="Удалить слово из личного словаря custom_words.",
+            name="delete_word_override",
+            description="Удалить слово из личного словаря word_overrides.",
             properties={
                 "word": {"type": "string", "description": "Слово для удаления."},
             },
             required=["word"],
         ),
         _tool_def(
-            name="list_custom_words",
-            description="Показать все слова из личного словаря custom_words (favorite/blocked) и статус их векторов.",
+            name="list_word_overrides",
+            description="Показать все слова из личного словаря word_overrides (favorite/blocked) и статус их векторов.",
             properties={},
         ),
         _tool_def(

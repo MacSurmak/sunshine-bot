@@ -29,12 +29,12 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot_core.application.pipeline.registry import ModifierDescriptor
 from bot_core.domain.sunshine import (
-    CUSTOM_WORD_STATUS_EMOJI,
     REACTION_CALLBACK_KEY,
+    WORD_OVERRIDE_STATUS_EMOJI,
     ContextNote,
-    CustomWord,
     DigestReaction,
     SavedPlace,
+    WordOverride,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openweather import GeoCandidate
@@ -50,7 +50,7 @@ from bot_core.presentation.callbacks import (
 from bot_core.presentation.keyboards.paginator import build_pagination_row
 
 NOTES_PAGE_SCOPE: Final[str] = "notes"
-CUSTOM_WORDS_PAGE_SCOPE: Final[str] = "custom_words"
+WORD_OVERRIDES_PAGE_SCOPE: Final[str] = "word_overrides"
 PLACES_PAGE_SCOPE: Final[str] = "places"
 _CITY_BUTTONS_PER_ROW: Final[int] = 2
 _BUILDER_BUTTONS_PER_ROW: Final[int] = 2
@@ -525,8 +525,8 @@ def admin_sunshine_rows(l10n: LexiconSchema) -> list[list[InlineKeyboardButton]]
                 callback_data=SunshineCb(action="plan").pack(),
             ),
             InlineKeyboardButton(
-                text=l10n.sunshine.btn_custom_words,
-                callback_data=SunshineCb(action="custom_words").pack(),
+                text=l10n.sunshine.btn_word_overrides,
+                callback_data=SunshineCb(action="word_overrides").pack(),
             ),
         ],
         test_digest_entry_row(l10n),
@@ -553,9 +553,9 @@ def daily_plan_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
     )
 
 
-def custom_words_kb(
+def word_overrides_kb(
     l10n: LexiconSchema,
-    items: Sequence[CustomWord],
+    items: Sequence[WordOverride],
     *,
     page: int = 1,
     total_pages: int = 1,
@@ -566,7 +566,7 @@ def custom_words_kb(
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                text=l10n.sunshine.btn_custom_word_add,
+                text=l10n.sunshine.btn_word_override_add,
                 callback_data=SunshineCb(action="word_add").pack(),
             )
         ]
@@ -581,7 +581,7 @@ def custom_words_kb(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"🗑 {item.word} ({CUSTOM_WORD_STATUS_EMOJI.get(item.status, '❤️')}){badge}",
+                    text=f"🗑 {item.word} ({WORD_OVERRIDE_STATUS_EMOJI.get(item.status, '❤️')}){badge}",
                     callback_data=SunshineCb(
                         action="word_del",
                         item_id=item.id,
@@ -591,7 +591,7 @@ def custom_words_kb(
             ]
         )
     page_row = build_pagination_row(
-        scope=CUSTOM_WORDS_PAGE_SCOPE,
+        scope=WORD_OVERRIDES_PAGE_SCOPE,
         page=page,
         total_pages=total_pages,
     )

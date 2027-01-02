@@ -35,7 +35,6 @@ from aiogram.types import (
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
-from bot_core.application.custom_words import infer_russian_gender, resolve_word_gender
 from bot_core.application.daily_planner import (
     DailyPlanStore,
     build_daily_plan,
@@ -120,6 +119,7 @@ from bot_core.application.pipeline.subagent_tools import (
     WorldCitySubagentOutput,
     make_searxng_search_tool,
 )
+from bot_core.application.word_overrides import infer_russian_gender, resolve_word_gender
 from bot_core.config.settings import (
     DigestModifierPolicy,
     DigestSettings,
@@ -131,9 +131,9 @@ from bot_core.domain.exceptions import BotCoreError
 from bot_core.domain.formatting import JsonValue
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import (
-    CustomWord,
-    CustomWordStatus,
     DigestReaction,
+    WordOverride,
+    WordOverrideStatus,
     feedback_multiplier,
     feedback_score,
 )
@@ -1334,7 +1334,7 @@ def test_registry_resolves_weather_directly_without_separate_saved_places() -> N
 async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_rated_favorites(
     db_manager: DatabaseManager,
 ) -> None:
-    """Unified NicknameModifier reuses today's ❤️-rated word (+1), else samples from custom_words favorites."""
+    """Unified NicknameModifier reuses today's ❤️-rated word (+1), else samples from word_overrides favorites."""
     tz = ZoneInfo("Europe/Moscow")
     now_local = datetime(2026, 12, 23, 15, 0, tzinfo=tz)
     space = _make_tiny_space()
@@ -1349,8 +1349,8 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
         session.add(user)
         await session.flush()
         repo = SunshineRepository(session)
-        await repo.upsert_custom_word(
-            word="Солнышко", status=CustomWordStatus.FAVORITE, gender="neut",
+        await repo.upsert_word_override(
+            word="Солнышко", status=WordOverrideStatus.FAVORITE, gender="neut",
         )
         morning = await repo.create_digest(
             slot_id="plan_1",
@@ -1366,7 +1366,7 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
         await repo.set_reaction(morning.id, DigestReaction.MEH)
         await session.commit()
 
-    # Case 1: today's primary digest rated MEH (-1) -> picks from custom_words favorite pool
+    # Case 1: today's primary digest rated MEH (-1) -> picks from word_overrides favorite pool
     bus1 = ArtifactBus()
     ctx1 = PipelineContext(
         slot_id="plan_2",
@@ -1411,25 +1411,25 @@ async def test_unified_nickname_modifier_reuses_liked_morning_or_falls_back_to_r
     assert len(sels2) == 1
     assert sels2[0].word_source == "today_liked"
 
-    # Case 3: custom_words inject positive & negative taste anchors into SamplerState
+    # Case 3: word_overrides inject positive & negative taste anchors into SamplerState
     now_utc = datetime.now(UTC)
     state = build_sampler_state(
         digest_nicknames=(),
         cooldown_words=set(),
         space=space,
         now_utc=now_utc,
-        custom_words=[
-            CustomWord(
+        word_overrides=[
+            WordOverride(
                 word=str(space.words[0]),
                 lemma=str(space.words[0]),
-                status=CustomWordStatus.FAVORITE.value,
+                status=WordOverrideStatus.FAVORITE.value,
                 gender="masc",
                 updated_at=now_utc,
             ),
-            CustomWord(
+            WordOverride(
                 word=str(space.words[1]),
                 lemma=str(space.words[1]),
-                status=CustomWordStatus.BLOCKED.value,
+                status=WordOverrideStatus.BLOCKED.value,
                 gender="femn",
                 updated_at=now_utc,
             ),
@@ -1817,8 +1817,8 @@ async def test_nickname_modifier_avoids_back_to_back_repeats_via_db_and_emits_ge
         session.add(user)
         await session.flush()
         repo = SunshineRepository(session)
-        await repo.upsert_custom_word(word="пусяндрий", status=CustomWordStatus.FAVORITE, gender="masc")
-        await repo.upsert_custom_word(word="муся", status=CustomWordStatus.FAVORITE, gender="femn")
+        await repo.upsert_word_override(word="пусяндрий", status=WordOverrideStatus.FAVORITE, gender="masc")
+        await repo.upsert_word_override(word="муся", status=WordOverrideStatus.FAVORITE, gender="femn")
         morning = await repo.create_digest(
             slot_id="plan_1",
             html_text="Утро!",
@@ -2565,7 +2565,7 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
     db_manager: DatabaseManager,
     test_lexicon: LexiconRegistry,
 ) -> None:
-    """Whole-digest reactions live strictly in daily_digests.reaction (-1/0/1) and never touch custom_words."""
+    """Whole-digest reactions live strictly in daily_digests.reaction (-1/0/1) and never touch word_overrides."""
     async with db_manager.session_factory() as session:
         user_repo = UserRepository(session)
         partner = await user_repo.create(
@@ -2577,9 +2577,9 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
             is_authorized=True,
         )
         repo = SunshineRepository(session)
-        await repo.upsert_custom_word(
+        await repo.upsert_word_override(
             word="малыш",
-            status=CustomWordStatus.FAVORITE,
+            status=WordOverrideStatus.FAVORITE,
             gender="masc",
             lemma="малыш",
         )
@@ -2612,7 +2612,7 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
         mock_responder.show_screen = AsyncMock()
         mock_responder.edit_reply_markup = AsyncMock()
 
-        # Reacting MEH (-1) records daily_digests.reaction == -1 and keeps малыш favorite in custom_words
+        # Reacting MEH (-1) records daily_digests.reaction == -1 and keeps малыш favorite in word_overrides
         await cb_digest_reaction(
             MagicMock(),
             DigestReactCb(digest_id=fav_digest.id, reaction="meh"),
@@ -2623,11 +2623,11 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
         saved_fav = await repo.get_digest_by_id(fav_digest.id)
         assert saved_fav is not None
         assert saved_fav.reaction == int(DigestReaction.MEH)
-        malysh_entry = await repo.get_custom_word("малыш")
+        malysh_entry = await repo.get_word_override("малыш")
         assert malysh_entry is not None
-        assert malysh_entry.status == CustomWordStatus.FAVORITE.value
+        assert malysh_entry.status == WordOverrideStatus.FAVORITE.value
 
-        # Reacting LIKE (+1) records daily_digests.reaction == 1 and never writes into custom_words
+        # Reacting LIKE (+1) records daily_digests.reaction == 1 and never writes into word_overrides
         await cb_digest_reaction(
             MagicMock(),
             DigestReactCb(digest_id=new_digest.id, reaction="like"),
@@ -2638,7 +2638,7 @@ async def test_reaction_protects_favorite_nickname_and_rates_new_word(
         saved_new = await repo.get_digest_by_id(new_digest.id)
         assert saved_new is not None
         assert saved_new.reaction == int(DigestReaction.LIKE)
-        assert await repo.get_custom_word("лучик") is None
+        assert await repo.get_word_override("лучик") is None
 
         # Verify intuitive inverted button order: 👎 (meh) -> 😐 (ok) -> ❤️ (like)
         kb = digest_reaction_kb(test_lexicon.get("ru"), digest_id=fav_digest.id)

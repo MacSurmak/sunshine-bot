@@ -4,16 +4,16 @@ Responsibility:
     Provides the Single Source of Truth for:
     - Parsing and normalizing word strings (`normalize_words`, `parse_words_text`).
     - Resolving grammatical gender (`infer_russian_gender`, `resolve_word_gender`).
-    - Persisting personal nicknames in `custom_words` (`favorite` / `blocked`) and
+    - Persisting personal nicknames in `word_overrides` (`favorite` / `blocked`) and
       either enqueueing OOV words to `WordEmbedWorker` (non-blocking) or embedding
       them synchronously via `EmbedderClient` when no background worker is attached.
     - Serialized background CPU embedding (`WordEmbedWorker`) that updates
       `nicknames_space.npz` atomically under `NicknameSpaceStore`.
 
 Invariants:
-    - Single unified entry point (`add_custom_words`) — zero duplicated sync/async
+    - Single unified entry point (`add_word_overrides`) — zero duplicated sync/async
       save logic across handlers and chat agent.
-    - Zero numeric ratings on `custom_words` — all ratings live strictly on `daily_digests`.
+    - Zero numeric ratings on `word_overrides` — all ratings live strictly on `daily_digests`.
     - Zero silent fallbacks: background worker logs and forwards any `EmbedderError` /
       `SamplerError` explicitly to the admin.
 
@@ -37,7 +37,7 @@ from typing import Final
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot_core.domain.sunshine import CustomWordStatus
+from bot_core.domain.sunshine import WordOverrideStatus
 from bot_core.infrastructure.clients.embedder import EmbedderClient, EmbedderError
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
 from bot_core.infrastructure.nicknames.sampler import (
@@ -185,7 +185,7 @@ class WordAddResult:
     """Unified structured outcome of saving custom words and scheduling/running OOV vectorization."""
 
     added: tuple[str, ...]
-    status: CustomWordStatus
+    status: WordOverrideStatus
     embed_status: str
     queued_for_embed: tuple[str, ...] = ()
     already_in_space: tuple[str, ...] = ()
@@ -344,10 +344,10 @@ class WordEmbedWorker:
                 self._queue.task_done()
 
 
-async def add_custom_words(
+async def add_word_overrides(
     *,
     words: Sequence[str],
-    status: CustomWordStatus = CustomWordStatus.FAVORITE,
+    status: WordOverrideStatus = WordOverrideStatus.FAVORITE,
     session: AsyncSession,
     space_store: NicknameSpaceStore | None,
     embed_worker: WordEmbedWorker | None = None,
@@ -355,7 +355,7 @@ async def add_custom_words(
     notify_chat_id: int | None = None,
     genders: Mapping[str, str] | None = None,
 ) -> WordAddResult:
-    """Persists personal words in `custom_words` (`favorite` / `blocked`) and vectorizes OOV."""
+    """Persists personal words in `word_overrides` (`favorite` / `blocked`) and vectorizes OOV."""
     normalized = normalize_words(words)
     space = space_store.space if space_store is not None else None
     resolved_genders: dict[str, str] = {}
@@ -367,7 +367,7 @@ async def add_custom_words(
             space=space,
         )
         resolved_genders[word.lower()] = gender
-        await repo.upsert_custom_word(word=word, status=status, gender=gender)
+        await repo.upsert_word_override(word=word, status=status, gender=gender)
     await session.commit()
 
     if space_store is None:
@@ -420,7 +420,7 @@ async def add_custom_words(
 async def _embed_words_sync(
     *,
     normalized: Sequence[str],
-    status: CustomWordStatus,
+    status: WordOverrideStatus,
     already: tuple[str, ...],
     resolved_genders: Mapping[str, str],
     space_store: NicknameSpaceStore,

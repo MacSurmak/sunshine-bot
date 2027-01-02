@@ -5,7 +5,7 @@ Responsibility:
     - `DailyDigest`: delivered digest record and its single `-1 / 0 / 1 / NULL` reaction.
     - `DigestFeature`: normalized recipe `(modifier_id, param_key, param_value)` inheriting
       `DailyDigest.reaction` via FK JOIN (SSOT for both adaptation and anti-repeat).
-    - `CustomWord`: personal nickname dictionary (`favorite` / `blocked`, no numeric ratings).
+    - `WordOverride`: personal nickname dictionary (`favorite` / `blocked`, no numeric ratings).
     - `DigestDelivery`, `ShortlistLog`, `ContextNote`, `SavedPlace`.
     - `feedback_score` and `feedback_multiplier`: single universal adaptation formula
       `2 ** (sum(r) / (N + 5))` in `(0.5, 2.0)`.
@@ -101,17 +101,17 @@ def feedback_multiplier(reactions: Sequence[int]) -> float:
     return float(2.0 ** feedback_score(reactions))
 
 
-class CustomWordStatus(StrEnum):
-    """Status of a manually curated nickname in `custom_words` (no numeric ratings)."""
+class WordOverrideStatus(StrEnum):
+    """Status of a manually curated nickname in `word_overrides` (no numeric ratings)."""
 
     FAVORITE = "favorite"
     BLOCKED = "blocked"
 
 
-CUSTOM_WORD_STATUS_EMOJI: Final[MappingProxyType[str, str]] = MappingProxyType(
+WORD_OVERRIDE_STATUS_EMOJI: Final[MappingProxyType[str, str]] = MappingProxyType(
     {
-        CustomWordStatus.FAVORITE.value: "❤️",
-        CustomWordStatus.BLOCKED.value: "🚫",
+        WordOverrideStatus.FAVORITE.value: "❤️",
+        WordOverrideStatus.BLOCKED.value: "🚫",
     }
 )
 
@@ -210,10 +210,10 @@ class SavedPlace(TimestampMixin, Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
-class CustomWord(TimestampMixin, Base):
+class WordOverride(TimestampMixin, Base):
     """Personal nickname dictionary (`favorite` / `blocked`) without separate numeric ratings."""
 
-    __tablename__ = "custom_words"
+    __tablename__ = "word_overrides"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     word: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -221,7 +221,7 @@ class CustomWord(TimestampMixin, Base):
     gender: Mapped[str] = mapped_column(String(8), default="unknown", nullable=False)
     status: Mapped[str] = mapped_column(
         String(16),
-        default=CustomWordStatus.FAVORITE.value,
+        default=WordOverrideStatus.FAVORITE.value,
         nullable=False,
         index=True,
     )

@@ -1,7 +1,7 @@
 """Admin personal custom words list, add FSM, and deletion handlers.
 
 Responsibility:
-    Presentation handlers for sunshine-bot `custom_words` flows (`favorite` / `blocked`).
+    Presentation handlers for sunshine-bot `word_overrides` flows (`favorite` / `blocked`).
 
 Invariants:
     - Zero hardcoded UI strings (strictly `responder.l10n`).
@@ -11,7 +11,7 @@ Dependencies:
     aiogram, bot_core.application.*, bot_core.domain.*, bot_core.presentation.*.
 
 Extension Point:
-    Add new `custom_words` handlers to this module.
+    Add new `word_overrides` handlers to this module.
 """
 
 from __future__ import annotations
@@ -25,16 +25,16 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot_core.application.custom_words import (
+from bot_core.application.word_overrides import (
     WordEmbedWorker,
-    add_custom_words,
+    add_word_overrides,
     parse_words_text,
 )
 from bot_core.domain.models import User
 from bot_core.domain.sunshine import (
-    CUSTOM_WORD_STATUS_EMOJI,
-    CustomWord,
-    CustomWordStatus,
+    WORD_OVERRIDE_STATUS_EMOJI,
+    WordOverride,
+    WordOverrideStatus,
 )
 from bot_core.infrastructure.clients.embedder import EmbedderClient
 from bot_core.infrastructure.db.repos.sunshine_repo import SunshineRepository
@@ -53,19 +53,19 @@ from bot_core.presentation.keyboards.paginator import (
     paginate_sequence,
 )
 from bot_core.presentation.keyboards.sunshine_kb import (
-    CUSTOM_WORDS_PAGE_SCOPE,
-    custom_words_kb,
+    WORD_OVERRIDES_PAGE_SCOPE,
     place_cancel_kb,
+    word_overrides_kb,
 )
 from bot_core.presentation.messaging.screen_manager import Responder
-from bot_core.presentation.states import CustomWordAddState
+from bot_core.presentation.states import WordOverrideAddState
 
-_CUSTOM_WORDS_PAGE_SIZE: Final[int] = 6
+_WORD_OVERRIDES_PAGE_SIZE: Final[int] = 6
 
 
-def _format_custom_words_html(
+def _format_word_overrides_html(
     *,
-    items: Sequence[CustomWord],
+    items: Sequence[WordOverride],
     total_count: int,
     space_store: NicknameSpaceStore | None,
     pending_lemmas: frozenset[str],
@@ -76,10 +76,10 @@ def _format_custom_words_html(
     if banner:
         lines.append(banner)
         lines.append("")
-    lines.append(l10n.sunshine.custom_words_title.format(count=total_count))
+    lines.append(l10n.sunshine.word_overrides_title.format(count=total_count))
     if not items:
         lines.append("")
-        lines.append(l10n.sunshine.custom_words_empty)
+        lines.append(l10n.sunshine.word_overrides_empty)
         return "\n".join(lines)
     lines.append("")
     vocab: Mapping[str, int] = space_store.space.word_to_index if space_store is not None else {}
@@ -90,12 +90,12 @@ def _format_custom_words_html(
             vec_badge = "⏳"
         else:
             vec_badge = "○"
-        status_badge = CUSTOM_WORD_STATUS_EMOJI.get(item.status, "❤️")
+        status_badge = WORD_OVERRIDE_STATUS_EMOJI.get(item.status, "❤️")
         lines.append(f"• {vec_badge} <b>{html.escape(item.word)}</b> — {status_badge}")
     return "\n".join(lines)
 
 
-async def _render_custom_words(
+async def _render_word_overrides(
     *,
     session: AsyncSession,
     nickname_space_store: NicknameSpaceStore | None,
@@ -106,15 +106,15 @@ async def _render_custom_words(
     force_new: bool = False,
 ) -> None:
     repo = SunshineRepository(session)
-    items = await repo.list_custom_words()
-    page_slice = paginate_sequence(items, page=page, page_size=_CUSTOM_WORDS_PAGE_SIZE)
+    items = await repo.list_word_overrides()
+    page_slice = paginate_sequence(items, page=page, page_size=_WORD_OVERRIDES_PAGE_SIZE)
     vocab: Mapping[str, int] = (
         nickname_space_store.space.word_to_index if nickname_space_store is not None else {}
     )
     pending: frozenset[str] = (
         embed_worker.pending_lemmas() if embed_worker is not None else frozenset()
     )
-    body = _format_custom_words_html(
+    body = _format_word_overrides_html(
         items=page_slice.items,
         total_count=page_slice.total_items,
         space_store=nickname_space_store,
@@ -124,7 +124,7 @@ async def _render_custom_words(
     )
     await responder.show_screen(
         body,
-        reply_markup=custom_words_kb(
+        reply_markup=word_overrides_kb(
             responder.l10n,
             page_slice.items,
             page=page_slice.page,
@@ -148,11 +148,11 @@ async def _save_and_embed_words(
 ) -> str:
     words = parse_words_text(raw_text)
     if not words:
-        return l10n.sunshine.custom_words_add_prompt
+        return l10n.sunshine.word_overrides_add_prompt
 
-    result = await add_custom_words(
+    result = await add_word_overrides(
         words=words,
-        status=CustomWordStatus.FAVORITE,
+        status=WordOverrideStatus.FAVORITE,
         session=session,
         space_store=nickname_space_store,
         embed_worker=embed_worker,
@@ -175,14 +175,14 @@ async def _save_and_embed_words(
     else:
         embed_note = " (эмбеддер не настроен)"
 
-    return l10n.sunshine.custom_words_added.format(
+    return l10n.sunshine.word_overrides_added.format(
         added=html.escape(", ".join(result.added)),
         embed_note=embed_note,
     )
 
 
-@admin_router.callback_query(SunshineCb.filter(F.action == "custom_words"))
-async def cb_custom_words(
+@admin_router.callback_query(SunshineCb.filter(F.action == "word_overrides"))
+async def cb_word_overrides(
     callback: CallbackQuery,
     *,
     session: AsyncSession,
@@ -192,7 +192,7 @@ async def cb_custom_words(
 ) -> None:
     """Admin callback opening the paginated personal custom words screen."""
     _ = callback
-    await _render_custom_words(
+    await _render_word_overrides(
         session=session,
         nickname_space_store=nickname_space_store,
         embed_worker=embed_worker,
@@ -201,8 +201,8 @@ async def cb_custom_words(
     )
 
 
-@admin_router.callback_query(PageCb.filter(F.scope == CUSTOM_WORDS_PAGE_SCOPE))
-async def cb_custom_words_page(
+@admin_router.callback_query(PageCb.filter(F.scope == WORD_OVERRIDES_PAGE_SCOPE))
+async def cb_word_overrides_page(
     callback: CallbackQuery,
     callback_data: PageCb,
     *,
@@ -213,7 +213,7 @@ async def cb_custom_words_page(
 ) -> None:
     """Navigates between pages of personal custom words."""
     _ = callback
-    await _render_custom_words(
+    await _render_word_overrides(
         session=session,
         nickname_space_store=nickname_space_store,
         embed_worker=embed_worker,
@@ -223,7 +223,7 @@ async def cb_custom_words_page(
 
 
 @admin_router.callback_query(SunshineCb.filter(F.action == "word_add"))
-async def cb_custom_word_add(
+async def cb_word_override_add(
     callback: CallbackQuery,
     state: FSMContext,
     *,
@@ -231,15 +231,15 @@ async def cb_custom_word_add(
 ) -> None:
     """Enters FSM to accept one or more new favorite words via chat message."""
     _ = callback
-    await state.set_state(CustomWordAddState.waiting_words)
+    await state.set_state(WordOverrideAddState.waiting_words)
     await responder.show_screen(
-        responder.l10n.sunshine.custom_words_add_prompt,
+        responder.l10n.sunshine.word_overrides_add_prompt,
         reply_markup=place_cancel_kb(responder.l10n),
     )
 
 
-@admin_router.message(CustomWordAddState.waiting_words, F.text)
-async def msg_custom_word_add(
+@admin_router.message(WordOverrideAddState.waiting_words, F.text)
+async def msg_word_override_add(
     message: Message,
     state: FSMContext,
     *,
@@ -261,7 +261,7 @@ async def msg_custom_word_add(
         embed_worker=embed_worker,
         l10n=responder.l10n,
     )
-    await _render_custom_words(
+    await _render_word_overrides(
         session=session,
         nickname_space_store=nickname_space_store,
         embed_worker=embed_worker,
@@ -273,7 +273,7 @@ async def msg_custom_word_add(
 
 
 @admin_router.callback_query(SunshineCb.filter(F.action == "word_del"))
-async def cb_custom_word_delete(
+async def cb_word_override_delete(
     callback: CallbackQuery,
     callback_data: SunshineCb,
     *,
@@ -285,16 +285,16 @@ async def cb_custom_word_delete(
     """Deletes a custom word by ID and refreshes the current page in place."""
     _ = callback
     repo = SunshineRepository(session)
-    items = await repo.list_custom_words()
+    items = await repo.list_word_overrides()
     target = next((item for item in items if item.id == callback_data.item_id), None)
     banner = ""
     if target is not None:
-        await repo.delete_custom_word(target.word)
+        await repo.delete_word_override(target.word)
         await session.commit()
-        banner = responder.l10n.sunshine.custom_words_deleted.format(
+        banner = responder.l10n.sunshine.word_overrides_deleted.format(
             word=html.escape(target.word)
         )
-    await _render_custom_words(
+    await _render_word_overrides(
         session=session,
         nickname_space_store=nickname_space_store,
         embed_worker=embed_worker,
