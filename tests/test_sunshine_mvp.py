@@ -1298,9 +1298,10 @@ async def test_shared_digest_reaction_syncs_across_all_delivered_chats(
             for row in admin_kwargs["reply_markup"].inline_keyboard
             for btn in row
         ]
-        assert any("Арина" in btn.text and "❤️" in btn.text for btn in admin_buttons)
+        assert len(admin_buttons) == 1
+        assert "Арина" in admin_buttons[0].text and "❤️" in admin_buttons[0].text
+        assert admin_kwargs.get("only_if_active", False) is False
         admin_cbs = [btn.callback_data if btn.callback_data is not None else "" for btn in admin_buttons]
-        assert any("test_digest" in cb for cb in admin_cbs)
         assert not any(":like" in cb for cb in admin_cbs)
         assert by_chat[8002]["message_id"] == 502
 

@@ -152,7 +152,9 @@ from bot_core.infrastructure.clients.museum import (
     CommonsMediaItem,
     MuseumClient,
     MuseumDiscovery,
+    _is_clean_subcategory,
     pick_balanced_root,
+    pick_weighted_category,
 )
 from bot_core.infrastructure.clients.nominatim import PlaceLevel
 from bot_core.infrastructure.clients.openalex import (
@@ -189,7 +191,7 @@ from bot_core.presentation.handlers.sunshine import (
     cb_test_builder_toggle,
 )
 from bot_core.presentation.handlers.sunshine.reactions import cb_digest_reaction
-from bot_core.presentation.keyboards.sunshine_kb import digest_reaction_kb
+from bot_core.presentation.keyboards.sunshine_kb import digest_reaction_kb, post_reaction_kb
 from bot_core.presentation.keyboards.sunshine_kb import test_builder_kb as make_builder_kb
 from bot_core.presentation.messaging.screen_manager import Responder
 
@@ -2714,3 +2716,148 @@ def test_museum_score_weighted_root_selection() -> None:
     ]
     assert picks.count("Russian folk art") > picks.count("Ceramics")
     assert picks.count("Ceramics") > 0
+
+
+
+def test_commit76_greeting_capitalization_and_persistent_reaction_kb(
+    test_lexicon: LexiconRegistry,
+) -> None:
+    """Greeting first letter is deterministically capitalized; prod reaction keyboards omit stale nav."""
+    composed = ComposedDigest(
+        greeting="привет, мой ночник, надеюсь, день начался хорошо.",
+        blocks=(ComposedBlock(text="Текст блока."),),
+        closing="Обнимаю тебя.",
+    )
+    rendered_html = render_composed_digest_html(composed)
+    assert rendered_html.startswith("Привет, мой ночник")
+    rich = build_rich_digest(composed, sections=())
+    assert rich.blocks is not None
+    first_block = rich.blocks[0]
+    assert isinstance(first_block, InputRichBlockParagraph)
+    assert str(first_block.text).startswith("Привет, мой ночник")
+
+    l10n = test_lexicon.get("ru")
+    react_kb = digest_reaction_kb(l10n, digest_id=42, is_admin=True)
+    assert len(react_kb.inline_keyboard) == 1
+    assert [btn.text for btn in react_kb.inline_keyboard[0]] == ["👎", "😐", "❤️"]
+
+    badge_kb = post_reaction_kb(l10n, is_admin=True, reaction_badge="❤️ · Арина")
+    assert len(badge_kb.inline_keyboard) == 1
+    assert badge_kb.inline_keyboard[0][0].text == "❤️ · Арина"
+
+
+def test_commit76_museum_blocklist_and_weighted_category_pick() -> None:
+    """Gloomy/religious subcategories are blocked and weighted subcategory selection honors multipliers."""
+    assert not _is_clean_subcategory("Crucifixions in Russia")
+    assert not _is_clean_subcategory("Funerary monuments")
+    assert not _is_clean_subcategory("Liturgical vessels")
+    assert _is_clean_subcategory("Russian painted wooden toys")
+
+    hits = sum(
+        1
+        for _ in range(400)
+        if pick_weighted_category(
+            ("Painted toys", "Plain boxes"),
+            category_multipliers={"Painted toys": 2.0, "Plain boxes": 0.5},
+        )
+        == "Painted toys"
+    )
+    assert hits > 270
+
+
+@pytest.mark.asyncio
+async def test_commit76_museum_curator_reject_rerolls_and_records_category_path() -> None:
+    """When VLM curator rejects a gloomy exhibit, MuseumObjectModifier excludes it, rerolls, and logs path."""
+    good_img = io.BytesIO()
+    Image.new("RGB", (640, 480), color=(210, 140, 90)).save(good_img, format="JPEG")
+    img_bytes = good_img.getvalue()
+
+    bad_item = CommonsMediaItem(
+        page_id=9001,
+        title="Carved oak cabinet with Crucifixion",
+        image_url="https://upload.wikimedia.org/bad.jpg",
+        page_url="https://commons.wikimedia.org/wiki/File:Bad.jpg",
+        description="Cabinet with crucifixion scene",
+        artist="",
+        date_display="17th century",
+        institution="Tsaritsyno",
+        credit="",
+        license_name="CC BY-SA",
+    )
+    good_item = CommonsMediaItem(
+        page_id=9002,
+        title="Painted wooden horse toy",
+        image_url="https://upload.wikimedia.org/good.jpg",
+        page_url="https://commons.wikimedia.org/wiki/File:Good.jpg",
+        description="Folk painted wooden toy",
+        artist="",
+        date_display="19th century",
+        institution="Russian Museum",
+        credit="",
+        license_name="CC BY-SA",
+    )
+    bad_disc = MuseumDiscovery(
+        unique_id="commons_cat:Bad_Cabinet",
+        region_bucket="russia",
+        root_category="Russian folk art",
+        leaf_category="Bad_Cabinet",
+        category_path=("Russian folk art", "Carved cabinets", "Bad_Cabinet"),
+        category_url="https://commons.wikimedia.org/wiki/Category:Bad_Cabinet",
+        items=(bad_item,),
+    )
+    good_disc = MuseumDiscovery(
+        unique_id="commons_cat:Painted_Toys",
+        region_bucket="russia",
+        root_category="Russian folk art",
+        leaf_category="Painted_Toys",
+        category_path=("Russian folk art", "Wooden toys", "Painted_Toys"),
+        category_url="https://commons.wikimedia.org/wiki/Category:Painted_Toys",
+        items=(good_item,),
+    )
+
+    mock_museum = MagicMock(spec=MuseumClient)
+    mock_museum.discover_random_object = AsyncMock(side_effect=[bad_disc, good_disc])
+    mock_museum.download_discovery_images = AsyncMock(
+        side_effect=[((bad_item, img_bytes),), ((good_item, img_bytes),)]
+    )
+
+    mock_subagent = MagicMock(spec=SubagentRunner)
+    mock_subagent.run = AsyncMock(
+        side_effect=[
+            MuseumObjectSubagentOutput(reject_reason="религиозный мрачный сюжет"),
+            MuseumObjectSubagentOutput(
+                title_ru="Расписной деревянный конёк",
+                brief_summary="Небольшая народная игрушка с цветочной росписью и ярким орнаментом из коллекции музея.",
+                details_title="Русский Север, XIX век",
+                details_paragraphs=(
+                    "Конька вырезали из мягкой древесины и расписывали вручную растительными узорами.",
+                    "На боках хорошо видны мелкие цветочные завитки и тёплая охра.",
+                ),
+                selected_photo_indices=(1,),
+                photo_captions=(PhotoCaption(photo_index=1, caption="Расписной деревянный конёк"),),
+            ),
+        ]
+    )
+
+    bus = ArtifactBus()
+    ctx = PipelineContext(
+        slot_id="morning",
+        slot_label="Утренний",
+        reference_local_dt=datetime(2027, 1, 2, 9, 0),
+        bus=bus,
+        subagent=mock_subagent,
+        history=build_digest_history(()),
+        session_factory=MagicMock(),
+        is_dry_run=True,
+    )
+    mod = MuseumObjectModifier(museum_client=mock_museum)
+    await mod.run(ctx)
+
+    assert mock_museum.discover_random_object.await_count == 2
+    second_call = mock_museum.discover_random_object.await_args_list[1].kwargs
+    assert "Bad_Cabinet" in second_call["excluded_categories"]
+    assert "commons:9001" in second_call["excluded_ids"]
+    node_tags = [
+        tag.value for tag in bus.get(HISTORY_TAGS) if tag.key == "museum_category_node"
+    ]
+    assert node_tags == ["Russian folk art", "Wooden toys", "Painted_Toys"]

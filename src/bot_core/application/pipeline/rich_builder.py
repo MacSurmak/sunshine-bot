@@ -156,11 +156,30 @@ class ComposedDigest:
     closing: str
 
 
+def _capitalize_leading_letter(text: str) -> str:
+    """Ensures the first alphabetical character of a greeting is uppercase (skipping leading tags)."""
+    in_tag = False
+    for idx, ch in enumerate(text):
+        if ch == "<":
+            in_tag = True
+            continue
+        if ch == ">":
+            in_tag = False
+            continue
+        if in_tag or ch.isspace():
+            continue
+        if ch.isalpha() and ch.islower():
+            return text[:idx] + ch.upper() + text[idx + 1 :]
+        return text
+    return text
+
+
 def render_composed_digest_html(composed: ComposedDigest) -> str:
     """Renders a clean Telegram HTML preview string from `ComposedDigest` for DB persistence."""
     parts: list[str] = []
-    if composed.greeting.strip():
-        parts.append(composed.greeting.strip())
+    greeting_html = _capitalize_leading_letter(composed.greeting.strip())
+    if greeting_html:
+        parts.append(greeting_html)
     parts.extend(block.text.strip() for block in composed.blocks if block.text.strip())
     if composed.closing.strip():
         parts.append(composed.closing.strip())
@@ -176,7 +195,7 @@ def build_rich_digest(
     placed_ids: set[str] = set()
     out_blocks: list[InputRichBlockUnion] = []
 
-    greeting = composed.greeting.strip()
+    greeting = _capitalize_leading_letter(composed.greeting.strip())
     closing = composed.closing.strip()
     non_empty_blocks = [b for b in composed.blocks if b.text.strip()]
     if not non_empty_blocks:

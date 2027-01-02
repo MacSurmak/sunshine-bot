@@ -57,6 +57,7 @@ class TelegramDigestDelivery:
             chat_id=chat_id,
             rich_message=rich_message,
             reply_markup=reply_markup,
+            track_active=False,
         )
         return sent.message_id if sent is not None else None
 

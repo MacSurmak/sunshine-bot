@@ -109,7 +109,6 @@ async def cb_digest_reaction(
                     is_admin=delivery.is_admin,
                     reaction_badge=badge,
                 ),
-                only_if_active=delivery.chat_id != user.telegram_id,
             )
     elif isinstance(callback.message, Message):
         await responder.edit_reply_markup(

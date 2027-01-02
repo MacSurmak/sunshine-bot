@@ -500,11 +500,13 @@ class ScreenManager:
         chat_id: int,
         rich_message: InputRichMessage,
         reply_markup: InlineKeyboardMarkup | None = None,
+        track_active: bool = True,
     ) -> Message | None:
-        """Sends a native Bot API 10+ Rich Message, retiring prior buttons and tracking its own."""
+        """Sends a native Bot API 10+ Rich Message, optionally tracking it as the active screen."""
         async with self._get_lock(chat_id):
-            prev = await self._load_active_screen(chat_id)
-            await self._retire_previous(chat_id, prev.message_id if prev is not None else None)
+            if track_active:
+                prev = await self._load_active_screen(chat_id)
+                await self._retire_previous(chat_id, prev.message_id if prev is not None else None)
             try:
                 sent = await self._bot.send_rich_message(
                     chat_id=chat_id,
@@ -520,16 +522,18 @@ class ScreenManager:
                 )
             except TelegramForbiddenError:
                 await self._mark_inactive(chat_id)
-                await self._save_active_screen(chat_id, None)
+                if track_active:
+                    await self._save_active_screen(chat_id, None)
                 return None
 
-            if reply_markup is not None:
-                await self._save_active_screen(
-                    chat_id,
-                    ActiveScreen(message_id=sent.message_id, editable=False),
-                )
-            else:
-                await self._save_active_screen(chat_id, None)
+            if track_active:
+                if reply_markup is not None:
+                    await self._save_active_screen(
+                        chat_id,
+                        ActiveScreen(message_id=sent.message_id, editable=False),
+                    )
+                else:
+                    await self._save_active_screen(chat_id, None)
             return sent
 
     async def send_notice(

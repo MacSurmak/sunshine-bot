@@ -207,32 +207,22 @@ def digest_reaction_kb(
     digest_id: int,
     is_admin: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Three-tier whole-digest reaction buttons (`👎`, `😐`, `❤️`) plus quick nav."""
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=label,
-                callback_data=DigestReactCb(
-                    digest_id=digest_id,
-                    reaction=REACTION_CALLBACK_KEY[choice],
-                ).pack(),
-            )
-            for choice, label in _REACTION_CHOICES
-        ],
-        [
-            InlineKeyboardButton(
-                text=l10n.sunshine.btn_weather,
-                callback_data=SunshineCb(action="weather").pack(),
-            ),
-            InlineKeyboardButton(
-                text=l10n.common.btn_back_main,
-                callback_data=MenuCb(action="main").pack(),
-            ),
-        ],
-    ]
-    if is_admin:
-        rows.append(test_digest_entry_row(l10n))
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    """Persistent three-tier whole-digest reaction row (`👎`, `😐`, `❤️`) without stale nav."""
+    _ = (l10n, is_admin)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=DigestReactCb(
+                        digest_id=digest_id,
+                        reaction=REACTION_CALLBACK_KEY[choice],
+                    ).pack(),
+                )
+                for choice, label in _REACTION_CHOICES
+            ]
+        ]
+    )
 
 
 def test_digest_result_kb(l10n: LexiconSchema) -> InlineKeyboardMarkup:
@@ -306,7 +296,8 @@ def post_reaction_kb(
     is_admin: bool,
     reaction_badge: str | None = None,
 ) -> InlineKeyboardMarkup:
-    """Navigation keyboard shown after reacting to a digest without touching Rich Message content."""
+    """Persistent read-only reaction badge shown below a rated digest without stale nav buttons."""
+    _ = (l10n, is_admin)
     rows: list[list[InlineKeyboardButton]] = []
     if reaction_badge:
         rows.append(
@@ -317,16 +308,6 @@ def post_reaction_kb(
                 )
             ]
         )
-    if is_admin:
-        rows.append(test_digest_entry_row(l10n))
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=l10n.common.btn_back_main,
-                callback_data=MenuCb(action="main").pack(),
-            )
-        ]
-    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

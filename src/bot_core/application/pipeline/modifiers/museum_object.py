@@ -30,6 +30,7 @@ Extension Point:
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Final
 
 from bot_core.application.pipeline.artifacts import (
@@ -67,6 +68,59 @@ _PRIORITY_MUSEUM_OBJECT: Final[int] = 30
 _SUBAGENT_PROMPT_NAME: Final[str] = "subagent_museum_object"
 _MAX_SEARCH_CALLS: Final[int] = 6
 _MAX_SUBAGENT_STEPS: Final[int] = 10
+_MAX_CURATOR_REROLLS: Final[int] = 2
+_MIN_TITLE_LEN: Final[int] = 2
+_MIN_SUMMARY_LEN: Final[int] = 40
+_MIN_DETAILS_TITLE_LEN: Final[int] = 3
+_MIN_DETAILS_PARAGRAPHS: Final[int] = 2
+
+
+def _validate_museum_output(
+    out: MuseumObjectSubagentOutput,
+    *,
+    max_idx: int,
+    can_reject: bool,
+) -> str | None:
+    """Validates `MuseumObjectSubagentOutput` for either a curator rejection or full submission."""
+    if out.reject_reason.strip():
+        return (
+            None
+            if can_reject
+            else (
+                "Final reroll attempt cannot be rejected; pick the best available "
+                "photo(s) and fill all required text fields."
+            )
+        )
+    text_checks = (
+        (len(out.title_ru.strip()) < _MIN_TITLE_LEN, f"title_ru must be >= {_MIN_TITLE_LEN} chars"),
+        (
+            len(out.brief_summary.strip()) < _MIN_SUMMARY_LEN,
+            f"brief_summary must be >= {_MIN_SUMMARY_LEN} chars",
+        ),
+        (
+            len(out.details_title.strip()) < _MIN_DETAILS_TITLE_LEN,
+            f"details_title must be >= {_MIN_DETAILS_TITLE_LEN} chars",
+        ),
+        (
+            len(out.details_paragraphs) < _MIN_DETAILS_PARAGRAPHS,
+            f"details_paragraphs must contain >= {_MIN_DETAILS_PARAGRAPHS} paragraphs",
+        ),
+    )
+    for failed, error_msg in text_checks:
+        if failed:
+            return error_msg
+    selected = out.selected_photo_indices
+    if not selected or len(set(selected)) != len(selected):
+        return f"selected_photo_indices must be non-empty unique indices; got {selected}"
+    if any(idx < 1 or idx > max_idx for idx in selected):
+        return f"selected_photo_indices must be within 1..{max_idx}; got {selected}"
+    got_captions = [item.photo_index for item in out.photo_captions]
+    if len(got_captions) != len(selected) or set(got_captions) != set(selected):
+        return (
+            f"photo_captions must match selected_photo_indices {list(selected)} "
+            f"exactly once; got {got_captions}"
+        )
+    return None
 
 
 def _format_discovery_prompt(
@@ -135,71 +189,86 @@ class MuseumObjectModifier:
     def auto_provide(self) -> bool:
         return False
 
-    async def run(self, ctx: PipelineContext) -> None:
-        excluded_ids = ctx.history.values_for("museum_object_id", limit=_RECENT_OBJECTS_WINDOW)
-        excluded_categories = ctx.history.values_for(
-            "museum_leaf_category",
-            limit=_RECENT_CATEGORIES_WINDOW,
+    async def _discover_and_curate(
+        self,
+        ctx: PipelineContext,
+    ) -> tuple[
+        MuseumDiscovery,
+        tuple[tuple[CommonsMediaItem, bytes], ...],
+        set[str],
+        MuseumObjectSubagentOutput,
+    ] | None:
+        excluded_ids = set(
+            ctx.history.values_for("museum_object_id", limit=_RECENT_OBJECTS_WINDOW)
         )
-        discovery = await self._museum.discover_random_object(
-            excluded_ids=excluded_ids,
-            excluded_categories=excluded_categories,
-            region_counts=ctx.history.counts_for("museum_region_bucket"),
-            root_counts=ctx.history.counts_for("museum_root_category"),
-            region_multipliers=ctx.history.multipliers_for("museum_region_bucket"),
-            root_multipliers=ctx.history.multipliers_for("museum_root_category"),
+        excluded_categories = set(
+            ctx.history.values_for("museum_leaf_category", limit=_RECENT_CATEGORIES_WINDOW)
         )
-        downloaded_tuple = await self._museum.download_discovery_images(discovery.items)
-        labeled_images = tuple(
-            (f"Фото {idx} ({item.title[:60]}):", img_bytes)
-            for idx, (item, img_bytes) in enumerate(downloaded_tuple, start=1)
-        )
-        max_idx = len(downloaded_tuple)
+        region_counts = ctx.history.counts_for("museum_region_bucket")
+        root_counts = ctx.history.counts_for("museum_root_category")
+        region_multipliers = ctx.history.multipliers_for("museum_region_bucket")
+        root_multipliers = ctx.history.multipliers_for("museum_root_category")
+        category_multipliers = ctx.history.multipliers_for("museum_category_node")
 
-        def _validate_output(out: MuseumObjectSubagentOutput) -> str | None:
-            selected = out.selected_photo_indices
-            if len(set(selected)) != len(selected):
-                return f"selected_photo_indices must not contain duplicates; got {selected}"
-            if any(idx < 1 or idx > max_idx for idx in selected):
-                return f"selected_photo_indices must be within 1..{max_idx}; got {selected}"
-            got_captions = [item.photo_index for item in out.photo_captions]
-            if len(got_captions) != len(selected) or set(got_captions) != set(selected):
-                return (
-                    f"photo_captions must match selected_photo_indices {list(selected)} "
-                    f"exactly once; got {got_captions}"
-                )
-            return None
-
-        verified_urls: set[str] = {discovery.category_url}
-        for item, _ in downloaded_tuple:
-            verified_urls.add(item.page_url)
-
-        tools = (
-            (
-                make_searxng_search_tool(
-                    self._searxng,
-                    verified_urls=verified_urls,
-                    max_calls=_MAX_SEARCH_CALLS,
+        for attempt in range(_MAX_CURATOR_REROLLS + 1):
+            candidate = await self._museum.discover_random_object(
+                excluded_ids=excluded_ids,
+                excluded_categories=excluded_categories,
+                region_counts=region_counts,
+                root_counts=root_counts,
+                region_multipliers=region_multipliers,
+                root_multipliers=root_multipliers,
+                category_multipliers=category_multipliers,
+            )
+            downloaded = await self._museum.download_discovery_images(candidate.items)
+            labeled_images = tuple(
+                (f"Фото {idx} ({item.title[:60]}):", img_bytes)
+                for idx, (item, img_bytes) in enumerate(downloaded, start=1)
+            )
+            max_idx = len(downloaded)
+            can_reject = attempt < _MAX_CURATOR_REROLLS
+            cand_urls: set[str] = {candidate.category_url, *(item.page_url for item, _ in downloaded)}
+            tools = (
+                (make_searxng_search_tool(self._searxng, verified_urls=cand_urls, max_calls=_MAX_SEARCH_CALLS),)
+                if self._searxng is not None
+                else ()
+            )
+            spec = SubagentSpec(
+                name=self.id,
+                prompt_name=_SUBAGENT_PROMPT_NAME,
+                output_schema=MuseumObjectSubagentOutput,
+                tools=tools,
+                max_steps=_MAX_SUBAGENT_STEPS,
+                post_validate=partial(
+                    _validate_museum_output,
+                    max_idx=max_idx,
+                    can_reject=can_reject,
                 ),
             )
-            if self._searxng is not None
-            else ()
-        )
-        spec = SubagentSpec(
-            name=self.id,
-            prompt_name=_SUBAGENT_PROMPT_NAME,
-            output_schema=MuseumObjectSubagentOutput,
-            tools=tools,
-            max_steps=_MAX_SUBAGENT_STEPS,
-            post_validate=_validate_output,
-        )
-        result = await ctx.subagent.run(
-            spec,
-            user_prompt=_format_discovery_prompt(discovery, downloaded_tuple),
-            labeled_images=labeled_images,
-            on_step=ctx.on_progress,
-            on_llm_call=ctx.on_llm_call,
-        )
+            cand_result = await ctx.subagent.run(
+                spec,
+                user_prompt=_format_discovery_prompt(candidate, downloaded),
+                labeled_images=labeled_images,
+                on_step=ctx.on_progress,
+                on_llm_call=ctx.on_llm_call,
+            )
+            if cand_result.reject_reason.strip() and can_reject:
+                excluded_categories.add(candidate.leaf_category)
+                excluded_ids.update(f"commons:{item.page_id}" for item, _ in downloaded)
+                if ctx.on_progress is not None:
+                    await ctx.on_progress(
+                        f"museum_object: отбракован «{candidate.leaf_category}» "
+                        f"({cand_result.reject_reason.strip()[:80]}), перевыбираю..."
+                    )
+                continue
+            return candidate, downloaded, cand_urls, cand_result
+        return None
+
+    async def run(self, ctx: PipelineContext) -> None:
+        curated = await self._discover_and_curate(ctx)
+        if curated is None:
+            return
+        discovery, downloaded_tuple, verified_urls, result = curated
 
         caption_by_idx = {item.photo_index: item.caption for item in result.photo_captions}
         media_assets: list[MediaAsset] = []
@@ -261,6 +330,11 @@ class MuseumObjectModifier:
             HISTORY_TAGS,
             HistoryTag(modifier_id=self.id, key="museum_region_bucket", value=discovery.region_bucket),
         )
+        for category_node in discovery.category_path:
+            ctx.bus.publish(
+                HISTORY_TAGS,
+                HistoryTag(modifier_id=self.id, key="museum_category_node", value=category_node),
+            )
         ctx.bus.publish(
             COMPOSER_BRIEFS,
             ComposerBrief(

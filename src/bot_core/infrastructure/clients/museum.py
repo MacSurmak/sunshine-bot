@@ -35,7 +35,7 @@ import html
 import io
 import re
 import secrets
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 from urllib.parse import quote
@@ -150,6 +150,34 @@ _SUBCAT_BLOCKLIST: Final[tuple[str, ...]] = (
     "proverbs",
     "chastushka",
     "ded moroz",
+    "crucifix",
+    "crucifixion",
+    "passion of christ",
+    "funeral",
+    "funerary",
+    "tomb",
+    "grave",
+    "cemetery",
+    "skull",
+    "skeleton",
+    "reliquary",
+    "relic",
+    "martyr",
+    "torture",
+    "weapon",
+    "weapons",
+    "armor",
+    "armour",
+    "military",
+    "war",
+    "battle",
+    "ecclesiastical",
+    "liturgical",
+    "altar",
+    "altarpiece",
+    "death",
+    "mourning",
+    "coffin",
 )
 
 
@@ -293,6 +321,31 @@ def pick_balanced_root(
         if draw < acc:
             return cat
     return roots[-1]
+
+
+def pick_weighted_category(
+    candidates: Sequence[str],
+    *,
+    category_multipliers: Mapping[str, float] | None = None,
+) -> str:
+    """Cryptographic weighted subcategory pick driven by universal `feedback_multiplier`."""
+    tickets = [
+        max(
+            1,
+            round(
+                (category_multipliers.get(cat, 1.0) if category_multipliers is not None else 1.0)
+                * _WEIGHT_TICKET_SCALE
+            ),
+        )
+        for cat in candidates
+    ]
+    draw = secrets.randbelow(sum(tickets))
+    acc = 0
+    for cat, ticket in zip(candidates, tickets, strict=True):
+        acc += ticket
+        if draw < acc:
+            return cat
+    return candidates[-1]
 
 
 def _parse_commons_page(
@@ -449,6 +502,7 @@ class MuseumClient:
         root_category: str,
         excluded_ids: frozenset[str],
         excluded_categories: frozenset[str],
+        category_multipliers: Mapping[str, float] | None = None,
     ) -> MuseumDiscovery | None:
         trail: list[str] = [root_category]
         target_depth = _MIN_WALK_DEPTH + secrets.randbelow(_MAX_WALK_DEPTH - _MIN_WALK_DEPTH + 1)
@@ -460,7 +514,7 @@ class MuseumClient:
             ]
             if not fresh:
                 break
-            current = fresh[secrets.randbelow(len(fresh))]
+            current = pick_weighted_category(fresh, category_multipliers=category_multipliers)
             trail.append(current)
 
         # Backtrack up the trail if the deepest leaf has no eligible images.
@@ -496,6 +550,7 @@ class MuseumClient:
         root_counts: Mapping[str, int] | None = None,
         region_multipliers: Mapping[str, float] | None = None,
         root_multipliers: Mapping[str, float] | None = None,
+        category_multipliers: Mapping[str, float] | None = None,
     ) -> MuseumDiscovery:
         """Runs a balanced cryptographic random walk over Wikimedia Commons categories."""
         ex_ids = frozenset(excluded_ids)
@@ -518,6 +573,7 @@ class MuseumClient:
                     root_category=root_cat,
                     excluded_ids=ex_ids,
                     excluded_categories=ex_cats,
+                    category_multipliers=category_multipliers,
                 )
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning(
